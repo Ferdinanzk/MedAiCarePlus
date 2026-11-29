@@ -959,6 +959,380 @@ The frames are variants of one photo, not separate sessions, so this checks the 
 
 **Not done:** the conversion has not been run on the real database; semgrep was not run (not installed on this PC).
 
+## 18. A LINE photo is one session, and the web app over the tunnel (14-15 November 2026)
+
+**State:** branch `version-4-competition`, last commit `9885044`. Everything below was **uncommitted** when this was
+written; it was committed on 30 Nov 2026 with section 20's work (21 changed
+files, 4 new: `LineDraftPopup.tsx`, `lib/line-drafts.ts`, `tests/test_web_proxy_conf.py`,
+`docs/workflows/web-app-over-tunnel.md`). The app **was rebuilt** with it on 14 Nov and runs it. The same facts,
+with file and line, are in `CLAUDE.md` under "LINE medicine photo (Nov 2026)", and step by step in
+`docs/workflows/line-medicine-photo.md` (its first section) and `docs/workflows/web-app-over-tunnel.md`.
+
+**What changed, 14 Nov: one photo is one session.**
+
+- The list on LINE has up to three buttons, each its own signed postback: 「全部儲存 Save all」 (only when something
+  is ready), 「修改 Change items」 and 「全部刪除 Discard all」. It also says how long it stays open
+  (`LINE_PHOTO_SESSION_HOURS`, 24).
+- Change items changes nothing. LINE answers with a message that sends the patient to the app, with a button
+  「打開 App Open the app」 when `APP_LINK_URL` is set.
+- After login the dashboard shows a small pop-up when a list waits (`LineDraftPopup.tsx`, rendered by `Layout.tsx`).
+  "Review now" opens the Scan page with that list; "Later" hides it for the browser session.
+- On the Scan page an open LINE list can be changed, lose a medicine, gain one, be saved, or be discarded after
+  one confirmation (`POST /api/line-drafts/{id}/discard`, status `discarded`).
+- Discard all, the edits and Save all touch only that photo's list, never the medicines the patient already has.
+- Save all on LINE that leaves medicines out for a check keeps the session open, and the draft then keeps only
+  those medicines, so nothing can be saved twice.
+- Once the session is over (saved, discarded, timed out), every LINE button only answers that it is finished.
+- A review by 8 agents (4 reviewers, each finding checked by a second one) confirmed about 12 distinct problems;
+  all were fixed the same day. The main one: after a partial Save all, a medicine could be saved again later if
+  the patient had renamed or archived it.
+
+**What changed, 15 Nov: the web app over the tunnel.**
+
+- The tunnel's proxy has a second server on port 8081 for the whole web app (not the robot's API, not the API
+  description pages). The tunnel has a second hostname, `medcareplus.ferexpro.my.id`, routed to
+  `http://line-webhook-proxy:8081`. The LINE hostname is unchanged.
+- Cloudflare Access is in front of it: login method One-time PIN, an Allow policy by email address. Only
+  addresses in that policy get in; add each tester there (Cloudflare dashboard).
+- `.env` has `APP_LINK_URL=https://medcareplus.ferexpro.my.id`, so LINE's 「打開 App」 button works from any network
+  and the phone's camera works (https).
+
+**Checked:**
+
+- Backend tests: 3828 passed, 1 skipped (15 Nov, throwaway app container).
+- Browser tests (`scan`, `overdose`, `line-admin`, `consent` specs): 51 passed, 1 failed. The failing one ("a
+  course that already ended starts unticked...") fails the same way without these changes.
+- After the rebuild: the database's status check includes `discarded`; the running app has the Change items code.
+- From outside on 15 Nov: every path of the app hostname answers 302 to the Cloudflare Access login; the LINE
+  hostname still answers 401 on an unsigned webhook call and 404 elsewhere.
+- The user logged in on a phone through the https address with an email code and confirmed it works (15 Nov).
+- Two sample lists with made-up medicines were pushed to the linked LINE account, the second one a working session.
+- **Real photos, 15 Nov 18:03-18:06 Taipei:** the user sent three photos of one hospital medicine bag. All three
+  were read (`[LINE] photo: read`); Discard all worked from LINE (`photo save: discarded`) and from the app
+  (`POST .../discard` 200); presses on a discarded list answered `gone`. With the dates readable the course had
+  ended (dispensed 30 Oct + 14 days = 12 Nov), so there was no Save all button, as designed. With the dates
+  covered the last day was 28 Nov: the course then starts today. The rule and a table are in
+  `docs/workflows/line-medicine-photo.md`, "How the last day of a course is worked out". Save all on a real
+  photo was not pressed in this test.
+
+**Watch out when restarting the app.** `.env` has `DEVICE_BIND` set to a LAN address the laptop no longer has. On
+14 Nov `rebuild-app.ps1` built the image and recreated the container, but Docker could not publish port 8001 and
+the app stayed down for about a minute. It was started with a one-time override, which leaves `.env` as it is:
+`DEVICE_BIND=127.0.0.1 docker compose -p medcareai2 up -d --no-build app`. With it the robot cannot reach the
+server. Compare `ipconfig` with `DEVICE_BIND` before any restart, and ask the user before changing it.
+
+**Other settings left as they are:** LINE medicine reminders to the patient are paused since 14 Nov 14:58 Taipei
+(section 14's switch; family alerts continue). `ADMIN_USER_IDS` is empty. A code-only graphify graph of the
+repository is in `graphify-out/` (local, git-ignored; `CLAUDE.md`, "Finding code").
+
+**Not done:**
+
+- Not committed, not pushed.
+- Save all has not been pressed on a real photo yet (the real photos of 15 Nov were discarded).
+- **The user's decision:** when no date can be read from the paper, the course starts today. Keep that, leave the
+  last day empty, or have the patient pick the first day? Asked 15 Nov, not answered.
+- The robot is not connected: `DEVICE_BIND`, and how the robot reaches the laptop when their networks differ (a
+  fixed LAN address or a private network such as Tailscale), wait for the user's decision.
+- The older failing Scan browser test.
+- semgrep was not run (not installed on this PC).
+- The release gates of sections 15 to 17 are unchanged: the notice still has to name medicine photos and the OCR
+  service before real patients use this.
+
+## 19. The robot: back on 0.17.3, a 20 fps trial, and a door through the tunnel (15 November 2026)
+
+**State (15 Nov; the server part was committed on 30 Nov 2026 with section 20's work):** nothing committed (server
+`version-4-competition` @ `9885044`; robot app `quickfix-intake-voice` @
+`4c03ccd`). The robot is on a phone hotspot, its app is **not running** and it is **not linked** to the server.
+
+**Robot.**
+
+- The robot had app 0.15.0 from the app store on 15 Nov; 0.17.3 was put back with `tools/deploy_to_robot.py`.
+  Reinstalling from the phone app or the dashboard brings 0.15.0 back.
+- SSH from the laptop works when both are on one network (the password is in `REACHY_SSH_PASSWORD` on this PC).
+- **20 fps trial, half done.** Daemon `IPC_FPS` 10 -> 20 (backup next to `media_server.py`, name
+  `.bak-trial20-...`), daemon restarted; measured 20.0 fps twice, no gap over 100 ms, robot about 80 % idle. The
+  robot app's limit is 20 in the working tree (`MAX_FPS`, the page's `max`, one new test; 1696 tests pass) and on
+  the robot. The saved rate is still 15 and no dose session has run at 20. The detector has never been measured
+  above 15 fps, and with `auto_record` on a confirmed event records the dose: test with a test medicine first.
+  To go back: restore the daemon backup and restart the daemon; `git checkout` the three files and deploy.
+
+**The robot's door (15 Nov).** The tunnel's proxy has a third server on port 8082: only `/api/device/*`, to
+`app:8001`, behind a key-shape filter, a 2 MB limit and a rate limit. Built, `nginx -t` passed, reloaded, checked
+from inside the proxy; `tests/test_web_proxy_conf.py` covers it and the new
+`tests/test_device_routes_need_the_key.py` walks every device route. **Open since 16 Nov 00:00 Taipei:** the owner
+added the robot's hostname (its name is not written in this public repo, see `docs/workflows/robot-over-tunnel.md`);
+the robot has it as its server address, its app runs and is linked (heartbeat 200, the
+25 s task poll completes). Measured on a phone hotspot: about 13 frame uploads a second with the app's 3 in flight,
+about 20 with 6. No dose session or live chat through it yet. "Always Use HTTPS" is off for the zone. The
+flow, the checks, how to open it and everything the review found: `docs/workflows/robot-over-tunnel.md`.
+
+**Planned (asked by the user on 16 Nov, not built):**
+
+1. **The MedCare app starts by itself when the robot restarts.** Today nothing starts it: after both restarts of
+   15 Nov no app was running until it was started through the daemon
+   (`POST http://<robot>:8000/api/apps/start-app/medcare_reachy`). The laptop's `scripts/medcare-boot.ps1` used to
+   start it, but only with robot and laptop on one network, and it is not installed on this laptop. With the robot
+   on its cloud address the start has to happen on the robot itself. To find out first: whether the Reachy Mini
+   daemon (1.14.0) has its own "start this app at boot" setting; if not, a small systemd unit on the robot that
+   waits for the daemon and calls the start route. Either way: test a power cycle on a phone hotspot with the
+   laptop on another network, and say in the robot app's README how to switch it off.
+
+**The owner's decisions:**
+
+- The robot hostname is added (16 Nov). To close the door again: delete it in the Cloudflare dashboard.
+- Is the pairing key alone enough for supervised tests? Before real patients: a second lock (robot app change),
+  a lock on the robot's settings page, and the notice (it says camera and speech stay in the home).
+- Keep 20 fps, try 15, or go back to 10, after one dose session with a test medicine.
+- Commit: the work of 14 and 15 Nov is uncommitted in both repositories.
+
+## 20. Medicine photos: a new bag renews a medicine; expired, ended and repeated ones stay out (29-30 November 2026)
+
+**State:** branch `version-4-competition`. This work was committed on 30 Nov 2026 at the user's word, in one commit
+with the work of 14-16 Nov it builds on (sections 18 and 19; before that commit the branch stood at `9885044`), and
+pushed to GitHub. The running app was **rebuilt with this working tree on 30 Nov at 02:32** (the user's
+OK on Telegram; the image from before is kept as `medcareai2-app:before-renewal-2026-11-30`). This
+section describes the working tree of 30 Nov, after the final fix wave. The same facts with file and line are in
+`CLAUDE.md` under "LINE medicine photo (Nov 2026)", and step by step in the first section of
+`docs/workflows/line-medicine-photo.md`.
+
+**Where it is written down.** Design (approved): `docs/superpowers/specs/2026-11-29-line-photo-renewal-and-blocks-design.md`;
+its section 12, "Amendments of 29 and 30 November", overrides the earlier sections. Plan:
+`docs/superpowers/plans/2026-11-29-line-photo-renewal-and-blocks.md` (Tasks 1 to 7; the built code differs from the
+task texts where the design's section 12 says so). The build ledger, with every ruling of the build and the review
+rounds: `.superpowers/sdd/2026-11-29-line-photo-renewal-and-blocks/progress.md` (the reports `task-N-report.md`, the
+fix rulings `task-N-fix-K.md`, the final review `final-review-result.json` and the final fix wave `final-fix.md` are
+in the same folder). That folder is local to this PC and not in git: `.superpowers/` is excluded through
+`.git/info/exclude`.
+
+**What was built.**
+
+- **The rules** (Task 1; `frontend_source/src/lib/scan.ts` and its twin `app/services/scan_rules.py`). Every medicine
+  read from a paper gets a kind: `new` (not in the patient's list), `repeated` (printed twice on the paper),
+  `same_bag` (this bag was already counted: the paper's dispensing date is not later than the one stored with the
+  medicine), `renew` (a newer bag of a medicine in the list, taken the same way) or `renew_check` (a newer bag that
+  needs a look: the way of taking changed or cannot be told, a date is missing, or several medicines have the
+  name). On top come two blocks: `expired` (the medicine's own use-before date has passed) and `ended` (the
+  course's last day has passed). Repeated, same-bag and blocked medicines are never stored. Since the final fix wave
+  a line whose strength was not read is the repeated one next to a line of the same name whose strength was read,
+  and never makes a read one repeated (ruling R1 as corrected), and a dose limit the newer bag states that differs
+  from the stored one makes a renewal check-first (ruling R2).
+- **The reader** (Task 2; `app/services/ocr_service.py`, `docs/OCR.md`). `use_before` is now only the medicine's own
+  date; the prescription's fill-by date is a field of its own, `fill_by`, which nothing uses to block; a date
+  printed on a medicine's own line is `med_use_before`.
+- **The renewal on the server** (Task 3; `app/routers/api_medications.py`, `renew_medication` and
+  `POST /api/medications/{med_id}/renew?apply_way=`). It adds the bag's pills, moves the last day, replaces the
+  paper's facts and writes a refill record, under the medicine's row lock. It refuses the same bag again when both
+  dispensing dates are known, or when the post carries the Scan page card's token that the medicine already holds
+  (`same_bag`, 409), an archived medicine (409), another patient's medicine (404), no pills, 10 000 pills or more in
+  one renewal, and a bad date (422), before writing anything. A plain renewal never changes how the medicine is
+  taken; only a check-first card the patient confirmed in the app (`apply_way=true`) does, and even then the dose
+  days are kept; when that card changes the dose times or the as-needed mark, a limit it does not give goes back to
+  the default worked out from the new dose times (ruling S1). The dose generator now never makes a second dose row
+  for a time that already has one.
+- **LINE** (Task 4; `app/services/line_photo.py`). The list marks each line (「（照片上重複）」, 「（已在清單中）」,
+  「（藥品已過期）」, 「（療程已結束）」, 「（請在 App 檢查）」) or writes it as a renewal
+  (「1. Metformin：續藥，加 56 顆，吃到 12/28」), and has up to four buttons: 「全部儲存 Save all」 (new medicines only,
+  never a renewal), 「續藥 Renew」 (every plain renewal line of that list), Change items and Discard all. Each press
+  takes a lock per patient and sorts the paper again against the medicines as they are at the press. What is left
+  keeps the session open, and the list of what is left follows the answer when it has a button; that list no longer
+  repeats how long the list stays open (ruling L1). A renewal line names the year when the new last day is in
+  another year (ruling L2). The owner approved the wording on Telegram (29 Nov 23:12).
+- **The Scan page** (Task 6 with its fix rounds 1 and 2, and Part 2 of the final fix wave with its two correction
+  rounds;
+  `frontend_source/src/pages/Scan.tsx`, `frontend_source/src/i18n.ts`). Each card says its kind or block; blocked,
+  repeated and same-bag cards cannot be ticked; a renewal card shows pills and last day old and new and is never
+  ticked for the patient. A list that cannot be read is never taken for an empty one and stops the save. The press
+  stops, with nothing posted, when a ticked card changed under the patient (its tick, kind or figures) or when two
+  cards would renew one medicine. Every card sends a token with its post (random for a camera scan's card and a
+  card added by hand; for a LINE list's line the list's id from the server's answer and a fingerprint of the
+  line's own fields as read, with `#2`, `#3`, ... for a second or third line of the list with the same
+  fingerprint, so the same line has the same token each time the list is opened, also after a LINE press cut the
+  list down). At each list the page reads for a save (before saving and after the saves), a card
+  whose answer was lost but whose token is on its medicine goes back to what it sent and is shown as saved; when
+  the patient had edited it after that post, it also says so (`scan.savedAsSent`), so no edit that was never
+  stored is shown as saved. A renewal refused as the same bag is settled, not failed; any other failed renewal is unticked and never posted again by
+  itself. While a card is failed the page says so and shows no "all added" box. A LINE list opened in the app is
+  finished only when nothing failed and no renewal card waits for a tick (ruling P3); the green box counts the
+  renewals that wait.
+  - **What a check-first card shows**, old and new, each only where the confirmation changes it: the strength (when
+    the card has one), the dose form, the amount each time, when to take it (the as-needed mark, the dose times and
+    meal marks), and the two dose limits as the confirmation writes them (ruling P4); plus a line that the weekdays
+    are kept, for a medicine taken on some weekdays. It does not
+    show the instructions, the warning or the pill description, which a confirmation also replaces with the new
+    paper's (parked in the ledger: they are the paper's printed facts). A renewal card shows the last refill day, or
+    the day the medicine was added when it was never refilled (ruling P5).
+  - **A 403 `consent_required`** at the page's read before saving is answered by the app's own terms gate
+    (`watchConsentRequired` in `App.tsx`), which replaces the page; nothing is posted.
+- **The documents** (Task 7): this section, `CLAUDE.md`, the workflow document, `docs/OCR.md`, and the comment above
+  the call of `line_photo.handle_save` in `app/routers/api_notify.py` (it now names Renew).
+
+**How it was reviewed (from the ledger).**
+
+- Seven tasks, each reviewed by several reviewers with a second check of each serious finding, and fixed in rounds:
+  Task 1 two rounds, Task 2 one, Task 3 two, Task 4 one, Task 6 two, Task 7 one (Task 5 is the suite run).
+- Then the final review of the whole change: four reviewers (the promises across the layers, everything put off,
+  security and privacy, the tests and documents) and an independent pass by Codex (OpenAI's coding agent), whose
+  nine points were each ruled in the ledger (C1 to C9).
+- Then one final fix wave in three parts (`final-fix.md`): Part 1 the server, the rules and LINE (rulings S1 to
+  S3, R1, R2, L1, L2, and the LINE test fake); Part 2 the Scan page (P1 to P5); Part 3 these documents. The final
+  review of the whole change (four reviewers and the independent read-only Codex pass) is done.
+  - Part 1 was re-checked and got one correction: the printed-twice rule (R1) as first worded dropped a read
+    strength between two others (5mg / unread / 10mg). It was corrected and re-checked: the two rule files agree on
+    29,424 generated sequences.
+  - Part 3 (the documents) was re-checked: every fact right.
+  - Part 2 (the Scan page) was re-reviewed and got three short corrections, each re-checked by one reader. The
+    re-check of the second found both of its points right and one new problem: two identical lines of a list shared
+    a token, so a twin corrected by hand could be shown as saved when nothing was stored. The third correction
+    gives the k-th identical line `#k`; its re-check found no serious problem (whole tree `f3f2be6`). The minors
+    these re-checks left are parked in the ledger.
+- What was put off is listed in the ledger (its "minor (deferred)" and "parked" lines), among them Codex C2, C4,
+  C5, C6, C8 and C9.
+
+**Checked (from the build reports):**
+
+- The whole backend suite in the local venv (times in Taipei): 3994 passed, 0 failed, twice before the final fix
+  wave, the first run on 29 Nov and the second on 30 Nov at 00:23 (before this work: 3828 passed and 1 skipped,
+  15 Nov). At the final code: 4049 passed, 0 failed, on 30 Nov at 01:46 (whole tree `732c27c`; the backend files
+  have not changed since). Two more runs at the very last tree on 30 Nov: at 02:16, 4048 passed and 1 failed,
+  `tests/test_conversation.py::test_after_a_429_the_late_check_waits_before_asking_again` (an older timing test in
+  code this work does not touch: it measured 0.391 s where it asks for at least 0.4 s; run alone it passed 5 times
+  of 5); at 02:18, 4049 passed, 0 failed. **Run it again before any commit.**
+- At the tree of 30 Nov 01:59: the rule tests (`scan.unit.ts`) 61 pass, the parity file has 83 cases,
+  `npx tsc -b` exits 0 and `npx vite build` is clean. The twins also gave equal results on about 89,000 generated
+  cases in a review (ledger, Task 1), and on 29,424 generated sequences after the R1 correction.
+- The new dose insert was planned on the real PostgreSQL with `PREPARE` and `EXPLAIN EXECUTE`: the database built a
+  query plan for it; the statement itself was never executed there, and nothing was written.
+- After the page's last change (the occurrence number of the LINE token), checked by the controller on 30 Nov at
+  02:12: the rule tests 61 pass, `npx tsc -b` exits 0, `npx vite build` is clean, and the parity file still has 83
+  cases. After the backend run of 01:46 only three page files changed (`i18n.ts`, `Scan.tsx`, `scan.spec.ts`).
+- The browser tests at the final page code, run by the page's builder: `scan.spec.ts` 64, `overdose` 6,
+  `line-admin` 6, `consent` 16 (`task-6-report.md`, section "Occurrence number").
+- semgrep 1.180.0 (installed in `~/.local/bin`) was run by the controller on 30 Nov at about 02:04:
+  `PYTHONUTF8=1 semgrep scan --config p/default --metrics=off` over the 17 changed or new code and config files of
+  the working tree (this build and the uncommitted work of 14-16 Nov; tests and documents left out; code already
+  committed on the branch was not scanned). 497 rules, 11 findings, no scan errors, none needs a fix:
+  - 4 asyncpg-sqli (`api_line_drafts.py:46`, `api_medications.py:172`, `:282`, `:313`): the f-strings add only
+    SQL fragments from the server's own constants and functions; every value is a bound parameter.
+  - 1 sqlalchemy-execute-raw-query (`api_medications.py:731`, new in this build): two module constants and a
+    literal WHERE, every value a bound parameter.
+  - 4 missing-internal (`scripts/line-webhook/nginx.conf:13`, `:59`, `:96`, `:112`): each `proxy_pass` variable is
+    set to a literal address on the line above.
+  - 2 possible-nginx-h2c-smuggling (`nginx.conf:60`, `:97`): the Upgrade header is passed on for WebSockets; the
+    attack needs a backend that accepts HTTP/2 without TLS, and the app's server (uvicorn 0.30.6) has only HTTP/1.1
+    and WebSocket code. The hardening is in the owner's list below.
+
+**How to test it by hand.**
+
+1. The automated tests, from the repo root (PowerShell):
+   - `.venv\Scripts\python -m pytest tests/test_scan_rules.py tests/test_medication_renew.py tests/test_line_photo_receive.py tests/test_line_photo_save.py tests/test_line_photo_db.py tests/test_line_drafts_api.py tests/test_ocr_service.py -q -p no:cacheprovider`
+   - the whole suite: `.venv\Scripts\python -m pytest tests -q -p no:cacheprovider`
+2. From `frontend_source`: `npx tsc -b`, `npx vite build`, and the rule tests
+   `node --experimental-strip-types --test --test-isolation=none tests/scan.unit.ts` (the flag is needed in Git Bash
+   on this PC). The browser specs (`tests/scan.spec.ts`, `overdose.spec.ts`, `line-admin.spec.ts`,
+   `consent.spec.ts`) need a server at `localhost:8000`: Task 6 ran them through a temporary Playwright config whose
+   web server is `npx vite preview --port 8000 --strictPort`, deleted afterwards (`task-6-report.md`).
+3. **A real LINE test** needs the user's word first, because every push uses LINE's monthly quota:
+   - rebuild the app (`.\scripts\rebuild-app.ps1`, only outside dose times and while no dose session runs), with the
+     `DEVICE_BIND` caution of section 18 (compare `ipconfig` with `DEVICE_BIND` in `.env` before the restart);
+   - the patient's own LINE linked to the patient account, the current terms accepted, the webhook reachable;
+   - one made-up sample of each case: a new medicine, a newer bag of a medicine in the list (Renew), the same bag
+     again, a changed dose (check in the app), an ended course, an expired medicine, a medicine printed twice. Press
+     Save all and Renew on LINE, and open one list in the app to tick a renewal there.
+   - Expect `[LINE] photo save: renewed`, `partial` or `saved` in the log, the pills and last day on the Medications
+     page, and a refill record of the bag.
+4. Before any commit, when the code has changed since 30 Nov 02:04: semgrep is installed (1.180.0 in
+   `~/.local/bin`). Run it with metrics off, `PYTHONUTF8=1 semgrep scan --config p/default --metrics=off <the
+   changed files>`; `--config auto` sends usage data and cannot be combined with `--metrics=off`.
+
+**Not done:**
+
+- The sync with other branches: the user names them (asked on 30 Nov, not answered yet). `version-4-competition`
+  is never merged back into `version-4-jingsi`.
+- The running app runs this working tree since 30 Nov 02:32 (rebuilt with the user's OK by
+  `scripts/rebuild-app.ps1`, with `DEVICE_BIND=127.0.0.1` set for that one command as on 14 Nov, because `.env`
+  still names an address this PC does not have; `.env` untouched). The image from before is kept as
+  `medcareai2-app:before-renewal-2026-11-30`. To go back (not tried): tag it `medcareai2-app:latest` again and
+  recreate the app with `docker compose -p medcareai2 up -d --no-build app`, with the same `DEVICE_BIND` caution.
+  Remove the kept image once the new code has proven itself.
+- A LINE test with made-up sample lists ran on 30 Nov (see "The LINE sample test of 30 Nov" below). No real photo
+  of a medicine bag has been read with the new code yet.
+- semgrep scanned only the 17 changed or new code and config files of the working tree (see "Checked"), not the
+  tests, the documents or the code already committed on the branch. Run it again before a commit if the code
+  changes.
+- The dose guard's SQL (the generator's `WHERE NOT EXISTS`) was planned on the real PostgreSQL but never executed
+  there.
+- Two limits of the Scan page's last correction, parked: (a) the copy of what a card sent lives only in the page's
+  memory, so after a reload (or when a LINE list is opened again) a card whose answer was lost is not found by its
+  token; the cards are then sorted as before, and the stored medicine shows as the same bag or a renewal; (b) a
+  renewal card that loses two answers in a row, where the server in fact refused the second post, would show the
+  second post's values.
+- Parked from the last re-check: on a card with several matching medicines, when the patient picks another
+  medicine after a lost answer, the card goes back to the medicine it was sent for without the "saved as sent"
+  note (the screen then shows the true medicine).
+
+**The LINE sample test of 30 Nov** (with the user's OK on Telegram; times in Taipei; from the app's log, the
+database and the user's screenshot).
+
+- The app was rebuilt at 02:32. Then seven made-up papers ("Sample-A" to "Sample-D": no real medicine, no real
+  person) went through the app's own path for the one linked patient, by a one-off script inside the app container
+  (kept in no repo): for each paper one `line_photo_draft` row with the paper as its result, the list from
+  `line_photo.list_messages`, and one `notification_outbox` row of kind `line_photo` without a reply token, so the
+  dispatcher pushed it. A first text 【測試 Sample】 named each list. LINE accepted all seven; they used 7 of the
+  month's pushes (68 to 75 of 200). The answers to the presses went by reply token and were not counted.
+- What the running app made of the papers: a new medicine (Save all); a course that has ended (「（療程已結束）」, no
+  Save all); a medicine past its own date (「（藥品已過期）」, no Save all); one medicine on two lines (the second
+  「（照片上重複）」). Then, against the saved Sample-A: a newer bag (`renew`, the 續藥 Renew button, the line
+  「續藥，加 14 顆，吃到 12/14」), the same bag again (「（已在清單中）」), a newer bag with a changed dose
+  (「（請在 App 檢查）」).
+- The user's own presses on the phone, each through LINE, the tunnel and the webhook (200):
+  - Save all on the new medicine: saved (14 pills, last day 30 Nov). Pressed again: 「已經儲存過了」 (`already`).
+  - Save all on the paper with one medicine twice: 1 saved, the second line named as twice on the photo.
+  - Renew on the newer bag: 14 to 28 pills, the last day from 30 Nov to 14 Dec, the stored dispensing date 29 Nov,
+    one refill record (「續藥 2026-11-29，14 天」), 15 dose rows (one a day, no time twice). Pressed again:
+    `already`, nothing added.
+  - Discard all on the changed-dose list: `discarded`, its result cleared, the medicines untouched.
+- Not tried: the check-first card in the app on the real stack (its list was discarded), Change items, and a real
+  photo of a medicine bag.
+- Cleaned up at 02:49: the two test medicines were archived with the app's own archive steps (their 28 future dose
+  rows removed) and the three lists still open were discarded. They stay in the patient's archive as
+  "Sample-A 測試藥" and "Sample-D 測試藥" until someone deletes them.
+
+**The owner's decisions and known limits** (each recorded in the ledger as a ruling that stands until the owner
+says otherwise):
+
+1. **A paper with no readable days whose paper-level date has passed is `ended`**, also on a paper with several
+   medicines (where that date may not block as `expired`). If the date was read wrong, the patient corrects one date
+   on the card.
+2. **A taper's second line** (same name and strength, other instructions, a dose that steps down) counts as "twice on
+   the photo" and is not saved; the patient has to add it by hand.
+3. **Emptying the last-day field by hand lifts the `ended` block** of a new card. The page no longer suggests it;
+   before this work, a tick emptied the field by itself.
+4. **A confirmed as-needed card keeps the medicine's stored dose times**, because an empty schedule on the card never
+   erases a stored one. The Medications edit form changes a medicine to as-needed without times.
+5. **An old short bag can still renew a medicine that has no last day** (Codex C2): its pills are added. By design a
+   renewal counts the new days after the old last day because the patient still has the pills, and a medicine with
+   no last day has none to move.
+6. **One name printed in two strengths, while the list has one medicine of that name** (Task 6's known limit): on a
+   dated paper, after the first card renews the medicine, the second card is the same bag; its pills are added by
+   hand.
+7. **A stored limit that the newer bag no longer states is kept by a plain renewal** (ruling R2's known limit): it
+   cannot be told from a limit typed by hand.
+8. **A line wrongly marked "twice on the photo"** (ruling R1 as corrected): typing the missing strength in the app
+   frees the card only before another card of that name is saved, and on LINE a repeated line is dropped from the
+   session at the first Save all or Renew press. So when LINE marks a line 「（照片上重複）」 wrongly, the patient opens
+   the list in the app before pressing.
+9. **The medicine remembers only its last card's token** (parked): card A, then card B, then card A again on a
+   paper with no dispensing date is not refused as the same bag.
+10. **The 10 000-pill bound is checked on the server only**: on LINE such a line still shows Renew, and the press
+    keeps it as a line to check in the app.
+11. **A hardening of the tunnel's proxy** (from the semgrep run): `scripts/line-webhook/nginx.conf` passes the
+    visitor's Upgrade header on in two locations (semgrep's findings at `:60` and `:97`, the header lines `:64` and
+    `:101`) for WebSockets. It is not exploitable today (the
+    app's server speaks no HTTP/2 without TLS), but the proxy could pass the header on only when it says
+    `websocket`. The owner decides (it is the proxy work of 15 Nov, not this build).
+12. **Still open from 15 Nov:** a course with no readable date starts today (section 18). Keep that, leave the last
+    day empty, or have the patient pick the first day?
+
 ---
 
 # History: handoff of 2 October 2026

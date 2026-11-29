@@ -4,6 +4,7 @@ import BottomNav from './BottomNav';
 import Sidebar from './Sidebar';
 import LanguageSwitcher from './LanguageSwitcher';
 import LinePausedBanner from './LinePausedBanner';
+import LineDraftPopup from './LineDraftPopup';
 import { faceLogout, type FaceAuthUser } from '../lib/face-auth';
 import { LogOut, Settings } from 'lucide-react';
 
@@ -70,6 +71,9 @@ export default function Layout({ faceUser }: LayoutProps) {
         {/* Page Content */}
         <main className="flex-1 px-4 py-6 pb-28 lg:px-6 lg:py-8 lg:pb-8 max-w-5xl mx-auto w-full">
           <LinePausedBanner />
+          {/* On the dashboard only: medicines read from a LINE photo wait to be checked and saved. Here, not in
+              the page, so it does not wait for the dashboard's own loading. */}
+          {location.pathname === '/dashboard' && <LineDraftPopup />}
           <Outlet />
         </main>
 

@@ -113,9 +113,25 @@ and ask the user to check every medicine against the paper before adding it.
      the paper has one medicine; its meal marks win when it checks one. On a paper with several medicines the row
      only fills in a medicine whose own text gives no time, because one row can't tell which medicine a mark is for.
    - **Dates** become ISO `YYYY-MM-DD`: 1150928, 115/09/28, 115.9.28, 115年9月28日, 2026-09-28, 20260928. A visit or
-     dispensing date must be within the last 5 years and not in the future; a use-before date within 5 years back and
-     10 years ahead. A use-before date equal to or before the visit or dispensing date is that date copied, and is
-     dropped.
+     dispensing date must be within the last 5 years and not in the future; a use-before or fill-by date within 5
+     years back and 10 years ahead. A use-before or fill-by date (the paper's, or one on a medicine's line) equal to
+     or before the visit or dispensing date is that date copied, and is dropped.
+   - **Two kinds of "until" date** (29 Nov 2026). The medicine's own date (有效期限, 使用期限, 保存期限, 用藥期限:
+     until when the medicine may be used) is `use_before`; a date printed on one medicine's line is that medicine's
+     `med_use_before`. The prescription's date (處方期限, 調劑期限, 領藥期限, or a 有效期限 printed for the
+     prescription itself: until when the pharmacy may fill it) is `fill_by`; it says nothing about the medicine.
+     Before, all four labels went into `use_before`, and a prescription's fill-by date read as the medicine's expiry.
+     In the model's answer the per-medicine key is `use_before` inside each medication; the result stores it as
+     `med_use_before`, so it never meets the paper's `use_before` at the top level. A `use_before` or
+     `med_use_before` that parses to the same date as `fill_by` is the prescription's date read twice and is dropped
+     (`N/A`), so a fill-by date never blocks a medicine; `fill_by` keeps it (`ocr_service.py:356-360` for the
+     paper's date, `:443-445` for a medicine's). `fill_by` is saved with the paper's facts
+     (`prescription_meta.fill_by`, `scan.ts:595`) and no rule uses it. Which use-before date may block a medicine
+     as expired is the Scan rules' choice (`blockingUseBefore`, `frontend_source/src/lib/scan.ts:184-191`, and
+     its twin `blocking_use_before`, `app/services/scan_rules.py:181-189`): the medicine's own `med_use_before`,
+     or the paper's `use_before` only on a `medicine_bag` with exactly one medicine. A date on a prescription, a
+     receipt, or a paper with several medicines that is not on a medicine's line never blocks as expired; it is
+     shown, and with no readable days it is still the card's last day (`useBeforeOf`, `scan.ts:174-177`).
    - **Names**: a physician, pharmacist or patient name that has 3+ digits, no letters, or words such as 費, 藥事,
      健保, 代號, 醫院, 藥局 is dropped. In a hospital or pharmacy name, codes are removed first (健保代碼:S945001122,
      or a stand-alone code of 6+ digits), then an address or phone after it and a document title (藥品明細收據); what
@@ -152,17 +168,20 @@ fields (so older clients keep working), and these additions:
 | `pharmacy` | The pharmacy's name as printed, or `N/A` |
 | `visit_date` | 就醫日, ISO, or `N/A` |
 | `document_type` | `medicine_bag`, `prescription`, `pharmacy_receipt` or `other` |
+| `fill_by` | The prescription's fill-by date (處方期限, 調劑期限, 領藥期限), ISO, or `N/A` |
 
-`date_dispensed` and `use_before` are ISO dates or `N/A`. `schedule_time` has the six booleans, plus `custom_times`
-only when a medicine needs more than four times a day.
+`date_dispensed`, `use_before` and `fill_by` are ISO dates or `N/A`. `use_before` is only the medicine's own date
+(有效期限, 使用期限, 保存期限, 用藥期限), never the prescription's. `schedule_time` has the six booleans, plus
+`custom_times` only when a medicine needs more than four times a day.
 
 Each `medications` entry has the per-medicine fields of the top level (`med_name`, `dosage`, `quantity`,
 `pill_count`, `amount_each_intake`, `total_intake`, `schedule_time`, `instructions`, `intake_time_label`, `warning`,
 `pill_description`, `clinical_uses`, `manufacturer`) and: `unit`, `frequency_text` (the usage as printed),
 `times_per_day`, `max_per_day` (the upper end of a printed range, else `null`), `interval_hours`, `days`,
 `units_per_dose`, `form` (tablet, capsule, ear_drops, eye_drops, topical, oral_liquid, …), `dose_form` (the
-medication API's value), `as_needed`, `schedule_source` (`icons`, `text` or `none`) and `stock` (the suggested amount
-on hand, or `null`).
+medication API's value), `as_needed`, `schedule_source` (`icons`, `text` or `none`), `stock` (the suggested amount
+on hand, or `null`) and `med_use_before` (the use-before date printed on that medicine's own line, ISO, or `N/A`;
+the top level never carries it).
 
 ## The Scan page
 
@@ -175,9 +194,9 @@ on hand, or `null`).
   `printed_use_before`; the Medications page then says "Course ends …" instead of "Expires …", and `/today` gives
   no expiry warning for it (the Schedule page shows that warning).
 - **A course that already ended** by the paper's dates (the receipt above, dispensed 28 Sep for 5 days, scanned
-  4 Oct) starts **unticked**, and a ticked one can't be saved until its last day is changed or cleared: saving it
-  would have created reminders for the rest of the day. The server also generates no doses for a `use_before`
-  before today (`schedule.occurrences`).
+  4 Oct) starts **unticked**. Since 29 Nov it is blocked (`ended`): it cannot be ticked until its days or last day
+  are corrected, and a medicine past its own date (`expired`) cannot be ticked at all. The server also generates
+  no doses for a `use_before` before today (`schedule.occurrences`).
 - **Amount on hand**: the server's `stock`, never the printed count of bottles. Less than one dose on hand blocks
   the save ("no dose can be recorded with none"): the camera, Reachy and Take Now all refuse a dose without stock.
 - A medicine that is not one tablet or capsule a dose shows "Reachy cannot record this medicine by itself". Drops
@@ -186,12 +205,29 @@ on hand, or `null`).
   "Times a day"; editing it never ticks dose times. It is saved unscheduled (unless the user ticks times), with
   `max_daily_doses` and the printed interval as `min_interval_minutes`. A scheduled medicine with a range
   (一天3-4次) is saved with the upper count as `max_daily_doses`.
-- **Already in the list**: after the scan and again just before saving, the page reads `GET /api/medications`. A card
-  whose name matches an active medicine (ignoring case, spaces and dots) is unticked once with a note; the user can
-  tick it again. The check before saving also catches a save whose answer was lost but which the server stored.
-- "Add N medicines" saves each ticked card through `POST /api/medications`, one after the other. A card that fails
-  says so in the page's language (sign in again, accept the terms, or "could not be saved"); the server's text goes
-  to the browser console only. It stays ticked; pressing the button again saves only what is not saved yet.
+- **Already in the list**: after the scan or a LINE list opens, the page reads `GET /api/medications` and sorts the
+  cards (`sortDrafts`); it sorts them again after every change with the list it holds, and reads the list again
+  just before saving (no list read, no save) and after the saves. Since 29 Nov a card whose name matches an active
+  medicine (ignoring case, spaces and dots) is never saved as a second medicine: it is the same bag (cannot be
+  ticked), a renewal the patient may tick (pills added, last day moved, through
+  `POST /api/medications/{id}/renew`), or a renewal to check first. How each is decided:
+  `docs/workflows/line-medicine-photo.md`, first section. The check before saving also catches a save whose
+  answer was lost but which the server stored.
+- "Add N medicines" saves each ticked new card through `POST /api/medications` and each ticked renewal card through
+  `POST /api/medications/{id}/renew`, one after the other. Each card sends a token of its own with its post
+  (`prescription_meta.scan_token`, since 30 Nov): random for a camera scan's card, and for a line of a LINE list
+  the list's id and a fingerprint of the line as read (with `#2`, `#3`, ... for a second or third line of the list
+  read the same), the same each time the list is opened. A card that fails says so in the page's language (sign in again,
+  accept the terms, or "could not be saved"); the server's text goes to the browser console only. A new card stays
+  ticked; pressing the button again saves only what is not saved yet. A renewal card whose answer is not OK is
+  unticked instead (since 29 Nov), so it is never posted again by itself; one refused as the same bag says so and
+  counts as settled, not failed. After the saves, and before the next save, the page reads the list again: a card
+  whose token is now on its own medicine was stored after all and is shown as saved, as it was sent (with a note
+  when the patient changed it after that post). Only when that list cannot be read does a
+  renewal with no answer say that its outcome is unknown and ask the patient to check the pills before ticking
+  again. A renewal ticked again sends the same token, which the server refuses as the same bag when the first post
+  was stored (`app/routers/api_medications.py:656-660`); a second camera scan of an undated bag gives new tokens,
+  and then only both dispensing dates let the server refuse it (`:652-655`).
 - All labels are in English and 繁體中文 (`scan.*` in `frontend_source/src/i18n.ts`); the logic is in
   `frontend_source/src/lib/scan.ts`.
 - The old Jinja page `/ocr` still shows and saves only the first medicine (it now says how many more the paper
@@ -236,11 +272,16 @@ Scan page shows its own sentence for each code in the page's language (`scan.err
 - `tests/test_ocr_service.py`: Gemini requests and the fallback, the defaults, and whole scans with mocked answers
   modelled on the receipt (made-up names, codes and ID): every medicine, no invented fields, no ID or birth date,
   the icon rule and the 422 rule.
-- `frontend_source/tests/scan.unit.ts` (`node --experimental-strip-types --test tests/scan.unit.ts`): drafts, last
-  day, ended courses, stock, as-needed limits, ranges and QOD, duplicates, error keys and the save payload.
+- `frontend_source/tests/scan.unit.ts` (from `frontend_source`:
+  `node --experimental-strip-types --test --test-isolation=none tests/scan.unit.ts`; the flag is needed in Git Bash
+  on this PC): drafts, last day, ended courses, stock, as-needed limits, ranges and QOD, the kinds and blocks of
+  29 Nov, renewals, error keys and the save payload.
   `frontend_source/tests/scan.spec.ts` (Playwright, API mocked, a canvas as the camera): the cards, saving the
-  ticked ones, a course that already ended (unticked, saved only with a new last day), a failed save retried, and a
-  medicine already in the list.
+  ticked ones, an ended course that cannot be ticked until its days are corrected ('an ended course cannot be
+  ticked, and after the days are corrected it can'), a failed save retried, a renewal saved by the renew route ('a
+  new bag of a medicine in the list is a renewal: unticked, old and new shown, saved by the renew route'), and a
+  renewal whose answer was lost after it was stored ('a renewal whose answer was lost after it was stored ends as
+  saved', run for a dated and an undated paper).
 - `tests/test_schedule_adherence.py` and `tests/test_medication_fields.py`: no doses for a last day that passed, and
   no expiry warning for a scanned course's end.
 

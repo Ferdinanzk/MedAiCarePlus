@@ -227,6 +227,8 @@ The same excerpt (lines 104-109) writes `logs\line-tunnel.stamp`. `fixed=1` is a
 
 ### Step 8a: the proxy lets only two paths through
 
+Since 15 Nov 2026 the same file has a second server on port 8081, for the web app on phones. It is reached only through a second tunnel hostname, behind Cloudflare Access, and does not change what the LINE hostname reaches: [web-app-over-tunnel.md](web-app-over-tunnel.md). The excerpt below is the LINE server (port 8080).
+
 `scripts/line-webhook/nginx.conf:1-17`
 
 ```nginx
@@ -494,7 +496,7 @@ Get-Content .\logs\line-tunnel.stamp
   - `test_public_base_url_is_still_taken_as_configured`: an `https://` `PUBLIC_BASE_URL` is used with no network call; an `http://` one gives `PUBLIC_BASE_URL is not https`.
   - `test_the_startup_report_names_the_reason`, `test_the_startup_report_gives_no_tunnel_hint_without_a_line_token`: the `[STARTUP] line` wording.
   - `test_the_probe_token_has_the_shape_of_a_real_link_token_so_the_line_proxy_forwards_it`: the probe matches the nginx video-link pattern.
-- There is no automated test for `Get-TunnelDrift`, `line-tunnel.ps1` or `nginx.conf`. Use the manual check below.
+- There is no automated test for `Get-TunnelDrift` or `line-tunnel.ps1`. Use the manual check below. Since 15 Nov 2026 `tests/test_web_proxy_conf.py` reads `nginx.conf`: the LINE server still forwards only its two paths, and the web app's server (below) is separate.
 
 **Manual check** (PowerShell, in the repo folder):
 

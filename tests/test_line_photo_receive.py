@@ -14,6 +14,7 @@ import threading
 import time
 import types
 import uuid
+from decimal import Decimal
 
 import pytest
 from starlette.requests import Request
@@ -32,6 +33,33 @@ PATIENT = "U-patient-4711"
 TOKEN = "RT-token-0815"
 MESSAGE = "MSG-90210"
 MAIN_THREAD = threading.get_ident()
+EVERY_MEAL = {"morning": True, "noon": True, "night": True, "bedtime": False, "before_meals": False,
+              "after_meals": True}
+# What `_active_medicines` selects: the medicine row's keys of scan_rules.active_medicine_of.
+SELECTED = ("med_id AS id", "med_name AS name", "dosage", "dose_form", "units_per_dose", "schedule_time",
+            "use_before", "pills_remaining", "prescription_meta", "min_interval_minutes", "max_daily_doses")
+
+
+def _active(name, **changes):
+    """A medicine the patient has, as the medication table holds it (JSONB as text, NUMERIC as Decimal): 6 left,
+    a course from a bag dispensed 26 Sep that ends 7 Oct, taken as `_med` says."""
+    med = {"u_id": 7, "med_id": 5, "med_name": name, "dosage": "500mg", "dose_form": "solid_oral",
+           "units_per_dose": Decimal("1.00"), "schedule_time": json.dumps(EVERY_MEAL), "use_before": "2026-10-07",
+           "pills_remaining": Decimal("6.00"), "is_active": True, "min_interval_minutes": None,
+           "max_daily_doses": None,
+           "prescription_meta": json.dumps({"date_dispensed": "2026-09-26", "days": 6, "course_end": "2026-10-07"})}
+    med.update(changes)
+    return med
+
+
+def _selected(med):
+    """The row `_active_medicines` gets for a medicine (a name alone stands for a medicine added by hand)."""
+    return {"id": med.get("med_id", 1), "name": med["med_name"], "dosage": med.get("dosage"),
+            "dose_form": med.get("dose_form"), "units_per_dose": med.get("units_per_dose", Decimal("1.00")),
+            "schedule_time": med.get("schedule_time"), "use_before": med.get("use_before"),
+            "pills_remaining": med.get("pills_remaining", Decimal("0.00")),
+            "prescription_meta": med.get("prescription_meta"),
+            "min_interval_minutes": med.get("min_interval_minutes"), "max_daily_doses": med.get("max_daily_doses")}
 
 
 # ── fakes ────────────────────────────────────────────────────────────────────
@@ -64,8 +92,10 @@ class FakeDB:
             return [{"u_id": u["u_id"]} for u in self.users if u["line_id"] == args[0] and u["user_active"]]
         if "FROM medication" in query:
             assert "u_id = $1" in query and "is_active IS NOT FALSE" in query
-            return [{"med_name": m["med_name"]} for m in self.meds
-                    if m["u_id"] == args[0] and m.get("is_active") is not False]
+            assert "FOR UPDATE" not in query   # the list at reading time locks nothing
+            for column in SELECTED:
+                assert column in query, column
+            return [_selected(m) for m in self.meds if m["u_id"] == args[0] and m.get("is_active") is not False]
         raise AssertionError(query)
 
     async def fetchval(self, query, *args):
@@ -74,7 +104,9 @@ class FakeDB:
             return 1 if any(c["line_id"] == args[0] and c["relationship"] != "user" for c in self.contacts) else None
         if "INSERT INTO line_photo_draft" in query:
             assert "ON CONFLICT (line_message_id) DO NOTHING" in query
-            draft_id, u_id, message_id = args
+            assert "NOW() + make_interval(hours => $4)" in query
+            draft_id, u_id, message_id, hours = args
+            assert hours == line_photo.LINE_PHOTO_SESSION_HOURS == 24
             if any(d["line_message_id"] == message_id for d in self.drafts.values()):
                 return None
             self.drafts[draft_id] = {"draft_id": draft_id, "u_id": u_id, "line_message_id": message_id,
@@ -448,13 +480,23 @@ def test_good_read_stores_the_result_and_answers_with_the_list_and_button(env):
                     "我讀到 2 種藥：/ I read 2 medicines:\n"
                     "1. PANADOL：1錠，一天 3 次（早上、中午、晚上），5 天\n"
                     "2. IBU：每次 2，需要時服用\n"
-                    + line_photo.FOOTER_TEXT}
+                    + line_photo.FOOTER_TEXT + "\n"
+                    "這份清單保留 24 小時。/ This list stays open for 24 hours."}
     assert template["type"] == "template" and template["altText"] == line_photo.BUTTON_TEXT
     assert template["template"]["type"] == "buttons" and template["template"]["text"] == line_photo.BUTTON_TEXT
-    (action,) = template["template"]["actions"]
+    action, change, discard = template["template"]["actions"]
+    assert change == {"type": "postback", "label": line_photo.CHANGE_LABEL, "displayText": line_photo.CHANGE_LABEL,
+                      "data": line_photo.sign_change(draft["draft_id"])}
+    assert line_photo.verify_change(change["data"]) == draft["draft_id"]
+    assert line_photo.verify_save(change["data"]) is None and line_photo.verify_discard(change["data"]) is None
+    assert line_photo.verify_change(action["data"]) is None and line_photo.verify_change(discard["data"]) is None
     assert action == {"type": "postback", "label": line_photo.SAVE_LABEL, "displayText": line_photo.SAVE_LABEL,
                       "data": line_photo.sign_save(draft["draft_id"])}
     assert line_photo.verify_save(action["data"]) == draft["draft_id"]
+    assert discard == {"type": "postback", "label": line_photo.DISCARD_LABEL,
+                       "displayText": line_photo.DISCARD_LABEL, "data": line_photo.sign_discard(draft["draft_id"])}
+    assert line_photo.verify_discard(discard["data"]) == draft["draft_id"]
+    assert line_photo.verify_save(discard["data"]) is None and line_photo.verify_discard(action["data"]) is None
     assert env.wakes == [1]
     # Every LINE call and the reader ran off the event loop; the loading animation came first.
     assert [c[0] for c in env.calls] == ["start_loading", "get_content"]
@@ -471,8 +513,10 @@ def test_late_read_goes_by_push(env):
 
 
 def test_duplicates_and_problems_are_marked_in_the_list(env):
-    env.ocr = FakeOCR(result=_result(_med("Panadol"), _med("NO STOCK", stock=0), _med("GOOD")))
-    env.db.meds.append({"u_id": 7, "med_name": "PANA DOL", "is_active": True})
+    env.ocr = FakeOCR(result=_result(_med("Panadol"), _med("NO STOCK", stock=0), _med("GOOD"),
+                                     date_dispensed="2026-10-03"))
+    # The same bag as the medicine the patient already has: both dispensed on 3 Oct.
+    env.db.meds.append(_active("PANA DOL", prescription_meta=json.dumps({"date_dispensed": "2026-10-03"})))
     assert _read(env) == "read"
     (row,) = env.db.outbox
     text, template = row["payload"]["messages"]
@@ -483,21 +527,47 @@ def test_duplicates_and_problems_are_marked_in_the_list(env):
     assert template["type"] == "template"
 
 
-def test_a_course_that_already_ended_is_marked_for_checking():
+def test_a_course_that_already_ended_is_marked_as_ended():
     result = _result(_med("OLD"), date_dispensed="2026-01-01")
     (text, nothing) = line_photo.list_messages(result, TODAY.isoformat(), [], str(uuid.uuid4()))
-    assert text["text"].split("\n")[1].endswith("（請在 App 檢查）")
-    assert nothing == {"type": "text", "text": line_photo.NOTHING_TEXT}
+    assert text["text"].split("\n")[0] == "我讀到 1 種藥：/ I read 1 medicine:"
+    assert text["text"].split("\n")[1].endswith("（療程已結束）")
+    assert nothing["template"]["text"] == nothing["altText"] == line_photo.NOTHING_TEXT
+    assert [a["label"] for a in nothing["template"]["actions"]] == [line_photo.CHANGE_LABEL,
+                                                                    line_photo.DISCARD_LABEL]
 
 
-def test_nothing_savable_has_no_button(env):
+@pytest.mark.parametrize("address", ["", "http://medcare.lan:8080"])
+def test_change_items_is_always_a_button_and_never_a_link_in_the_list(monkeypatch, address):
+    monkeypatch.setattr(line_photo, "APP_LINK_URL", address)
+    draft_id = str(uuid.uuid4())
+    (_, template) = line_photo.list_messages(_result(_med("GOOD")), TODAY.isoformat(), [], draft_id)
+    assert [(a["type"], a["label"]) for a in template["template"]["actions"]] == [
+        ("postback", line_photo.SAVE_LABEL), ("postback", line_photo.CHANGE_LABEL),
+        ("postback", line_photo.DISCARD_LABEL)]
+    for action in template["template"]["actions"]:
+        assert len(action["data"]) <= 300   # LINE's limit on postback data
+
+
+def test_the_buttons_fit_line_limits():
+    for label in (line_photo.SAVE_LABEL, line_photo.RENEW_LABEL, line_photo.CHANGE_LABEL, line_photo.DISCARD_LABEL,
+                  line_photo.OPEN_APP_LABEL):
+        assert len(label) <= 20
+    for text in (line_photo.BUTTON_TEXT, line_photo.RENEW_BUTTON_TEXT, line_photo.NOTHING_TEXT,
+                 line_photo.OPEN_APP_TEXT):
+        assert len(text) <= 160   # a buttons template without a title or an image
+
+
+def test_nothing_savable_has_no_save_button(env):
     env.ocr = FakeOCR(result=_result(_med("PANADOL"), _med("NO STOCK", stock=0)))
     env.db.meds.append({"u_id": 7, "med_name": "PANADOL"})
     assert _read(env) == "read"
     (row,) = env.db.outbox
     messages = row["payload"]["messages"]
-    assert [m["type"] for m in messages] == ["text", "text"]
-    assert messages[1]["text"] == line_photo.NOTHING_TEXT
+    assert [m["type"] for m in messages] == ["text", "template"]
+    assert messages[1]["template"]["text"] == line_photo.NOTHING_TEXT
+    assert [a["label"] for a in messages[1]["template"]["actions"]] == [line_photo.CHANGE_LABEL,
+                                                                        line_photo.DISCARD_LABEL]
     assert _only_draft(env)["status"] == "pending"
 
 
@@ -507,6 +577,138 @@ def test_custom_times_and_bedtime_are_listed():
                times_per_day=6, days=None)
     (text, _) = line_photo.list_messages(_result(med), TODAY.isoformat(), [], str(uuid.uuid4()))
     assert text["text"].split("\n")[1] == "1. Q4H：1錠，一天 6 次（早上、中午、晚上、睡前、16:00、06:00）"
+
+
+# ── kinds, blocks and the Renew button ───────────────────────────────────────
+
+def _labels(template):
+    return [action["label"] for action in template["template"]["actions"]]
+
+
+def test_a_renewal_line_and_four_buttons(env):
+    # A newer bag (3 Oct) of a medicine whose course ends 7 Oct, and a medicine the patient does not have yet.
+    env.ocr = FakeOCR(result=_result(_med("VITACOBAL CAPSULES 0"), _med("GOOD"), date_dispensed="2026-10-03"))
+    env.db.meds.append(_active("VITACOBAL CAPSULES 0"))
+    assert _read(env) == "read"
+    draft_id = _only_draft(env)["draft_id"]
+    (row,) = env.db.outbox
+    text, template = row["payload"]["messages"]
+    assert text["text"].split("\n")[:3] == [
+        "我讀到 2 種藥：/ I read 2 medicines:",
+        "1. VITACOBAL CAPSULES 0：續藥，加 15 顆，吃到 10/12",     # the new days start after the old course
+        "2. GOOD：1錠，一天 3 次（早上、中午、晚上），5 天"]
+    assert _labels(template) == ["全部儲存 Save all", "續藥 Renew", "修改 Change items", "全部刪除 Discard all"]
+    save, renew, change, discard = template["template"]["actions"]
+    assert renew == {"type": "postback", "label": line_photo.RENEW_LABEL, "displayText": line_photo.RENEW_LABEL,
+                     "data": line_photo.sign_renew(draft_id)}
+    assert line_photo.verify_renew(renew["data"]) == draft_id and len(renew["data"]) <= 300
+    for other in (save, change, discard):
+        assert line_photo.verify_renew(other["data"]) is None
+    assert line_photo.verify_save(renew["data"]) is None and line_photo.verify_discard(renew["data"]) is None
+    assert line_photo.verify_change(renew["data"]) is None
+    words = line_photo.BUTTON_TEXT + "\n" + line_photo.RENEW_BUTTON_TEXT
+    assert template["template"]["text"] == template["altText"] == words and len(words) <= 160
+
+
+def test_only_a_renewal_shows_no_save_all():
+    result = _result(_med("VITACOBAL CAPSULES 0"), date_dispensed="2026-10-03")
+    medicines = [_selected(_active("VITACOBAL CAPSULES 0"))]
+    (text, template) = line_photo.list_messages(result, TODAY.isoformat(), medicines, str(uuid.uuid4()))
+    assert text["text"].split("\n")[1] == "1. VITACOBAL CAPSULES 0：續藥，加 15 顆，吃到 10/12"
+    assert _labels(template) == ["續藥 Renew", "修改 Change items", "全部刪除 Discard all"]
+    assert template["template"]["text"] == template["altText"] == line_photo.RENEW_BUTTON_TEXT
+
+
+def test_a_renewal_without_a_new_last_day_and_not_in_tablets():
+    # No course end (a printed date ahead) and a paper without one: only pills are added, so no last day is named.
+    result = _result(_med("SYRUP", dose_form="liquid"), date_dispensed="2026-10-03")
+    medicines = [_selected(_active("SYRUP", dose_form="liquid", use_before="2026-12-31",
+                                   prescription_meta=json.dumps({"date_dispensed": "2026-09-26"})))]
+    (text, template) = line_photo.list_messages(result, TODAY.isoformat(), medicines, str(uuid.uuid4()))
+    assert text["text"].split("\n")[1] == "1. SYRUP：續藥，加 15"
+    assert _labels(template) == ["續藥 Renew", "修改 Change items", "全部刪除 Discard all"]
+
+
+def test_marks_for_every_blocked_kind(env):
+    env.ocr = FakeOCR(result=_result(
+        _med("SAMEBAG"), _med("SAMEBAG"), _med("ENDED", days=5),
+        _med("EXPIRED", days=30, med_use_before="2026-10-01"), date_dispensed="2026-09-20"))
+    env.db.meds.append(_active("SAMEBAG", prescription_meta=json.dumps({"date_dispensed": "2026-09-20"})))
+    assert _read(env) == "read"
+    (row,) = env.db.outbox
+    text, template = row["payload"]["messages"]
+    lines = text["text"].split("\n")
+    assert lines[1].startswith("1. SAMEBAG：") and lines[1].endswith("（已在清單中）")      # the same bag
+    assert lines[2].startswith("2. SAMEBAG：") and lines[2].endswith("（照片上重複）")      # twice on the photo
+    assert lines[3].startswith("3. ENDED：") and lines[3].endswith("（療程已結束）")        # ended 24 Sep
+    assert lines[4].startswith("4. EXPIRED：") and lines[4].endswith("（藥品已過期）")      # its own date passed
+    assert _labels(template) == ["修改 Change items", "全部刪除 Discard all"]
+    assert template["template"]["text"] == template["altText"] == line_photo.NOTHING_TEXT
+
+
+@pytest.mark.parametrize("line, medicine, mark", [
+    (_med("VITACOBAL CAPSULES 0", med_use_before="2026-10-01"), {}, "（藥品已過期）"),   # its own date passed
+    (_med("VITACOBAL CAPSULES 0", days=1, stock=3), {                                 # the new course ends 3 Oct
+        "use_before": "2026-09-20",
+        "prescription_meta": json.dumps({"date_dispensed": "2026-09-10", "days": 6, "course_end": "2026-09-20"})},
+     "（療程已結束）"),
+])
+def test_a_blocked_renewal_has_its_mark_and_no_renew_button(line, medicine, mark):
+    result = _result(line, date_dispensed="2026-10-03")
+    medicines = [_selected(_active("VITACOBAL CAPSULES 0", **medicine))]
+    (text, template) = line_photo.list_messages(result, TODAY.isoformat(), medicines, str(uuid.uuid4()))
+    first = text["text"].split("\n")[1]
+    assert first.startswith("1. VITACOBAL CAPSULES 0：") and first.endswith(mark) and "續藥" not in first
+    assert _labels(template) == ["修改 Change items", "全部刪除 Discard all"]
+    assert template["template"]["text"] == template["altText"] == line_photo.NOTHING_TEXT
+
+
+def test_a_renewal_into_another_year_names_the_year():
+    # Dispensed 27 Dec for 5 days after a course that ends 30 Dec: the new last day is 4 Jan of the next year.
+    result = _result(_med("VITACOBAL CAPSULES 0"), date_dispensed="2026-12-27")
+    medicines = [_selected(_active("VITACOBAL CAPSULES 0", use_before="2026-12-30", prescription_meta=json.dumps(
+        {"date_dispensed": "2026-12-20", "days": 6, "course_end": "2026-12-30"})))]
+    (text, _) = line_photo.list_messages(result, "2026-12-28", medicines, str(uuid.uuid4()))
+    assert text["text"].split("\n")[1] == "1. VITACOBAL CAPSULES 0：續藥，加 15 顆，吃到 2027/1/4"
+    # The same year keeps the short form.
+    (text, _) = line_photo.list_messages(result, "2026-12-28", [_selected(_active(
+        "VITACOBAL CAPSULES 0", use_before="2026-12-25", prescription_meta=json.dumps(
+            {"date_dispensed": "2026-12-20", "days": 6, "course_end": "2026-12-25"})))], str(uuid.uuid4()))
+    assert text["text"].split("\n")[1] == "1. VITACOBAL CAPSULES 0：續藥，加 15 顆，吃到 12/31"
+
+
+def test_the_open_sentence_can_be_left_out():
+    result = _result(_med("GOOD"))
+    (made, _) = line_photo.list_messages(result, TODAY.isoformat(), [], str(uuid.uuid4()))
+    (fresh, _) = line_photo.list_messages(result, TODAY.isoformat(), [], str(uuid.uuid4()), open_text=False)
+    open_line = line_photo.OPEN_TEXT.format(hours=line_photo.LINE_PHOTO_SESSION_HOURS)
+    assert made["text"].split("\n")[-2:] == [line_photo.FOOTER_TEXT, open_line]
+    assert fresh["text"].split("\n")[-1] == line_photo.FOOTER_TEXT and open_line not in fresh["text"]
+    assert made["text"].replace("\n" + open_line, "") == fresh["text"]
+
+
+def test_a_limit_the_paper_states_again_is_read_from_the_medicine(env):
+    # 一天3-4次: with the stored maximum of 4 (read by _active_medicines) a plain renewal; with the default, a check.
+    env.ocr = FakeOCR(result=_result(_med("VITACOBAL CAPSULES 0", max_per_day=4), date_dispensed="2026-10-03"))
+    env.db.meds.append(_active("VITACOBAL CAPSULES 0", max_daily_doses=4))
+    assert _read(env) == "read"
+    (row,) = env.db.outbox
+    assert row["payload"]["messages"][0]["text"].split("\n")[1] == "1. VITACOBAL CAPSULES 0：續藥，加 15 顆，吃到 10/12"
+    result = _result(_med("VITACOBAL CAPSULES 0", max_per_day=4), date_dispensed="2026-10-03")
+    (text, template) = line_photo.list_messages(result, TODAY.isoformat(), [_selected(_active("VITACOBAL CAPSULES 0"))],
+                                                str(uuid.uuid4()))
+    assert text["text"].split("\n")[1].endswith("（請在 App 檢查）")
+    assert _labels(template) == ["修改 Change items", "全部刪除 Discard all"]
+
+
+def test_two_medicines_with_the_name_never_get_a_renew_button():
+    result = _result(_med("VITACOBAL CAPSULES 0"), _med("GOOD"), date_dispensed="2026-10-03")
+    medicines = [_selected(_active("VITACOBAL CAPSULES 0", med_id=5)),
+                 _selected(_active("VITACOBAL CAPSULES 0", med_id=6))]
+    (text, template) = line_photo.list_messages(result, TODAY.isoformat(), medicines, str(uuid.uuid4()))
+    assert text["text"].split("\n")[1] == "1. VITACOBAL CAPSULES 0：1錠，一天 3 次（早上、中午、晚上），5 天（請在 App 檢查）"
+    assert _labels(template) == ["全部儲存 Save all", "修改 Change items", "全部刪除 Discard all"]
+    assert template["template"]["text"] == line_photo.BUTTON_TEXT
 
 
 # ── reads a restart or a shutdown cut off ────────────────────────────────────

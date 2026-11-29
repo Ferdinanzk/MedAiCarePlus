@@ -1,4 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate, Outlet, Link } from 'react-router-dom';
+import { rememberWantedLineDraft } from './lib/line-drafts';
 import { useState, useEffect, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
@@ -24,6 +25,9 @@ import ConsentGate from './components/ConsentGate';
 import LanguageSwitcher from './components/LanguageSwitcher';
 import LegalPage from './pages/LegalPage';
 import PrivacySettings from './pages/PrivacySettings';
+
+// Once, when the app loads: before a logged-out browser is sent to the login page and the address is lost.
+rememberWantedLineDraft(window.location.pathname, window.location.search);
 
 function App() {
   const { t } = useTranslation();

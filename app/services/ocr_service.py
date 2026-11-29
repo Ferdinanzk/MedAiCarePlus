@@ -31,8 +31,9 @@ _LEGACY_MEDICINE_FIELDS = {
     "warning": ("warning",),
     "pill_count": ("pill_count",),
 }
+# "use_before" here is the date on the medicine's own line; the result stores it as "med_use_before".
 _MEDICINE_TEXT_FIELDS = ("name", "strength", "quantity", "unit", "usage", "amount_each_intake", "days",
-                         "clinical_uses", "manufacturer", "pill_appearance", "warning", "pill_count")
+                         "clinical_uses", "manufacturer", "pill_appearance", "warning", "pill_count", "use_before")
 _MEDICINE_ALIASES = {
     "name": ("name", "medication_name", "med_name", "drug_name"),
     "strength": ("strength", "dosage", "dose"),
@@ -67,7 +68,8 @@ Return ONLY one JSON object with these keys:
   "prescription_no": "number printed after 領藥號 / 處方箋號 / 處方號",
   "visit_date": "date printed after 就醫日 / 就診日期 / 看診日期, exactly as printed",
   "date_dispensed": "date printed after 調劑日期 / 調劑日 / 給藥日期, exactly as printed",
-  "use_before": "date printed after 處方期限 / 有效期限 / 使用期限 / 用藥期限, exactly as printed",
+  "use_before": "the date until which the MEDICINE may be used, printed after 有效期限 / 使用期限 / 保存期限 / 用藥期限, exactly as printed",
+  "fill_by": "the date until which the PRESCRIPTION may be filled, printed after 處方期限 / 調劑期限 / 領藥期限, or a 有效期限 printed for the prescription itself, exactly as printed",
   "days": "number printed after 日份 / 給藥日數 / 天數 for the whole paper",
   "warning": "text printed under 注意事項 / 警語 for the whole paper",
   "medications": [
@@ -79,6 +81,7 @@ Return ONLY one JSON object with these keys:
       "usage": "this medicine's usage text exactly as printed (用法 / 用法用量), e.g. 一天3次, 每日兩次 早晚飯後, TID PC, 需要時",
       "amount_each_intake": "amount per dose if printed, e.g. 每次1顆",
       "days": "number of days printed for this medicine (日 / 日數 / 天數)",
+      "use_before": "this medicine's own 有效期限 / 使用期限 / 保存期限 when printed on its line",
       "clinical_uses": "printed 主要用途 / 適應症",
       "manufacturer": "printed 廠牌 / 藥商",
       "pill_appearance": "printed 外觀, e.g. 白色圓形",
@@ -106,7 +109,10 @@ Rules:
    the prescribing institution, NOT a hospital name and NOT a physician. 藥費, 藥事費, 合計, 健保申請額 and 部分負擔
    are fees. 調劑者 is the dispensing pharmacist. 就醫日 is the visit date and 調劑日期 the dispensing date. Dates are
    often compact ROC dates: 1150928 is ROC year 115, month 09, day 28. Copy dates exactly as printed, do not
-   convert them, and never put one date in another date's field. 日份 is the number of days.
+   convert them, and never put one date in another date's field;
+   never put a prescription's date in a medicine's date field. 日份 is the number of days.
+   On a medicine bag (藥袋) a 有效期限 / 使用期限 is the MEDICINE's date and goes in "use_before"; only on a
+   prescription (處方箋) is a 有效期限 the prescription's own date, in "fill_by". Never put the same date in both.
 6. Never return a national ID number (身分證) or a date of birth (生日 / 出生日期) in any field.
 7. Return ONLY valid JSON."""
 
@@ -286,6 +292,7 @@ class OCRService:
             "hospital":           document["hospital"],
             "prescription_no":    document["prescription_no"],
             "use_before":         document["use_before"],
+            "fill_by":            document["fill_by"],
             "physician":          document["physician"],
             "pharmacist":         document["pharmacist"],
             "patient_name":       document["patient_name"],
@@ -346,9 +353,10 @@ class OCRService:
             hospital, pharmacy = "", hospital      # a pharmacy is not a hospital or clinic
         visit = parsing.normalize_date(self._value(text_data.get("visit_date")), "past", today)
         dispensed = parsing.normalize_date(self._value(text_data.get("date_dispensed")), "past", today)
-        use_before = parsing.normalize_date(self._value(text_data.get("use_before")), "until", today)
-        # A "use before" equal to (or before) the visit or dispensing date is that date copied, not an expiry.
-        if use_before and any(use_before <= other for other in (visit, dispensed) if other):
+        use_before = self._until(text_data.get("use_before"), today, visit, dispensed)   # the medicine's date
+        fill_by = self._until(text_data.get("fill_by"), today, visit, dispensed)         # the prescription's
+        # The same date in both is the prescription's date read twice: a wrong medicine date would block the medicine.
+        if use_before and use_before == fill_by:
             use_before = None
         document_type = self._value(text_data.get("document_type")).lower()
         return {
@@ -361,11 +369,22 @@ class OCRService:
             "visit_date": visit or _NA,
             "date_dispensed": dispensed or _NA,
             "use_before": use_before or _NA,
+            "fill_by": fill_by or _NA,
             "days": self._days(text_data.get("days")),
             "warning": self._value(text_data.get("warning")),
             "document_type": document_type if document_type in (
                 "medicine_bag", "prescription", "pharmacy_receipt", "other") else "other",
         }
+
+    def _until(self, value, today: datetime.date, *earlier: str | None) -> str | None:
+        """A use-before or fill-by date as ISO, or None.
+
+        One equal to (or before) the visit or dispensing date is that date copied, not a limit, and is dropped.
+        """
+        until = parsing.normalize_date(self._value(value), "until", today)
+        if until and any(until <= other for other in earlier if other):
+            return None
+        return until
 
     @staticmethod
     def _days(value) -> int | None:
@@ -420,6 +439,10 @@ class OCRService:
         schedule_time = dict(schedule)
         if custom_times:
             schedule_time["custom_times"] = custom_times
+        paper_dates = [date for date in (document["visit_date"], document["date_dispensed"]) if date != _NA]
+        own_use_before = self._until(entry["use_before"], self._today(), *paper_dates)
+        if own_use_before and own_use_before == document["fill_by"]:   # the prescription's date, not the medicine's
+            own_use_before = None
         return {
             "med_name": entry["name"],
             "dosage": entry["strength"] or _NA,
@@ -446,6 +469,7 @@ class OCRService:
             "pill_description": entry["pill_appearance"] or _NA,
             "clinical_uses": entry["clinical_uses"] or _NA,
             "manufacturer": entry["manufacturer"] or _NA,
+            "med_use_before": own_use_before or _NA,
             "has_schedule": has_schedule,
         }
 
@@ -716,7 +740,7 @@ class OCRService:
         string_fields = (
             "medication_name", "dosage", "quantity", "administration_text",
             "amount_each_intake", "clinical_uses", "manufacturer", "hospital",
-            "prescription_no", "use_before", "physician", "pharmacist",
+            "prescription_no", "use_before", "fill_by", "physician", "pharmacist",
             "patient_name", "date_dispensed", "pill_appearance", "warning",
             "pharmacy", "visit_date", "document_type", "days",
         )

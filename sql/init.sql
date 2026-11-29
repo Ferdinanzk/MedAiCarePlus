@@ -627,6 +627,10 @@ CREATE TABLE IF NOT EXISTS line_photo_draft (
 );
 CREATE INDEX IF NOT EXISTS idx_line_photo_draft_user ON line_photo_draft(u_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_user_line_id ON "user"(line_id);
+-- 14 Nov 2026: Discard all (LINE or the Scan page) ends a photo's session without saving anything.
+ALTER TABLE line_photo_draft DROP CONSTRAINT IF EXISTS line_photo_draft_status_check;
+ALTER TABLE line_photo_draft ADD CONSTRAINT line_photo_draft_status_check
+    CHECK (status IN ('reading', 'pending', 'saved', 'failed', 'refused', 'discarded'));
 
 -- Face vectors (8 Nov 2026): face login keeps the 256 numbers of each registration photo, never the photo.
 CREATE TABLE IF NOT EXISTS face_vector (

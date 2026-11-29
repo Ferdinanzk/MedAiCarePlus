@@ -19,7 +19,8 @@ const COUNT_SLOTS: Record<number, TimeSlot[]> = {
 };
 const EXTRA_TIMES = ['16:00', '06:00', '10:00', '14:00'];
 
-export type ScanSchedule = Partial<Record<Slot, boolean>> & { custom_times?: string[] };
+/** `weekdays`: a stored medicine's dose days (ISO day numbers; absent means every day). A paper never has them. */
+export type ScanSchedule = Partial<Record<Slot, boolean>> & { custom_times?: string[]; weekdays?: number[] | null };
 
 /** One medicine line as /api/ocr/parse returns it in `medications`. */
 export interface ScannedMedicine {
@@ -49,6 +50,8 @@ export interface ScannedMedicine {
   pill_description: string;
   clinical_uses: string;
   manufacturer: string;
+  /** The use-before date printed on this medicine's own line (ISO or 'N/A'); an older answer has none. */
+  med_use_before?: string;
 }
 
 /** The whole answer: the first medicine at the top level (older clients), every medicine in `medications`. */
@@ -63,10 +66,35 @@ export interface ScanResult extends ScannedMedicine {
   pharmacy?: string;
   visit_date?: string;
   document_type?: string;
+  /** The prescription's fill-by date (處方期限, ISO or 'N/A'): only kept with the paper's facts, no rule uses it. */
+  fill_by?: string;
+  /** How many medicines the paper had, kept when a stored result is cut down to the medicines left. */
+  medicine_count?: number;
   medications?: ScannedMedicine[];
 }
 
 export type DraftStatus = 'idle' | 'saving' | 'saved' | 'failed';
+
+/** How a medicine on the paper relates to the patient's list (sortDrafts). */
+export type DraftKind = 'new' | 'repeated' | 'same_bag' | 'renew' | 'renew_check';
+/** Why a medicine cannot be saved: its course ended, or the medicine itself is past its date. */
+export type DraftBlock = 'ended' | 'expired';
+
+/** A medicine the patient has, with the keys GET /api/medications returns. */
+export interface ActiveMedicine {
+  id: number; name: string; dosage: string | null; dose_form: DoseForm | null; units_per_dose: number | null;
+  schedule_time: ScanSchedule | null; use_before: string | null; pills_remaining: number;
+  prescription_meta: Record<string, unknown> | null;
+  /** The stored dose limits; null is the default worked out from the dose times. */
+  min_interval_minutes: number | null; max_daily_doses: number | null;
+}
+
+/** What a renewal would change: the pills added to those left, and the last day before and after. */
+export interface Renewal {
+  medId: number; addPills: number; oldPills: number; oldLastDay: string; newLastDay: string;
+  /** The new last day was worked out from the paper's days, so it is a course end (not a printed date). */
+  fromDays: boolean;
+}
 
 /** One editable medicine card. Number fields are kept as the text the user typed. */
 export interface MedicineDraft {
@@ -85,10 +113,14 @@ export interface MedicineDraft {
   slots: Record<Slot, boolean>;
   customTimes: string[];
   asNeeded: boolean;
-  /** An active medicine with the same name is already saved: unticked until the user ticks it again. */
-  duplicate?: boolean;
-  /** The paper's last day, cleared because the user ticked a course that had already ended (shown as a note). */
-  clearedLastDay?: string;
+  /** Set by sortDrafts from the card's current values, with the block, the matches and the renewal. */
+  kind?: DraftKind;
+  block?: DraftBlock | null;
+  /** The ids of the active medicines with this name. */
+  matchIds?: number[];
+  /** With several matches: the one the patient picked to renew. */
+  targetId?: number;
+  renewal?: Renewal | null;
   source: ScannedMedicine;
   status: DraftStatus;
   /** The i18n key of why the last save failed (never the server's raw text). */
@@ -99,6 +131,7 @@ export const na = (value: string | null | undefined): string | undefined =>
   !value || value.trim() === '' || value.trim() === 'N/A' ? undefined : value;
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const isIso = (value: unknown): value is string => typeof value === 'string' && ISO_DATE.test(value);
 
 export function isoDate(date: Date): string {
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -137,6 +170,26 @@ export function courseStart(result: Pick<ScanResult, 'date_dispensed' | 'visit_d
   return today;
 }
 
+/** The medicine's use-before date: the one on its own line, else the paper's; '' when none. */
+export function useBeforeOf(med: ScannedMedicine, result: ScanResult): string {
+  if (isIso(med.med_use_before)) return med.med_use_before;
+  return isIso(result.use_before) ? result.use_before : '';
+}
+
+/**
+ * The use-before date that may block a medicine: only one that surely belongs to it, the date on its own line or
+ * the paper's date on a medicine bag that had exactly one medicine, for that very medicine (never a card added by
+ * hand); '' when none may block.
+ */
+export function blockingUseBefore(med: ScannedMedicine, result: ScanResult): string {
+  if (isIso(med.med_use_before)) return med.med_use_before;
+  const medicines = medicinesOf(result);
+  const stored = result.medicine_count;
+  const count = typeof stored === 'number' && Number.isInteger(stored) && stored >= 1 ? stored : medicines.length;
+  const onlyMedicine = result.document_type === 'medicine_bag' && count === 1 && med === medicines[0];
+  return isIso(result.use_before) && onlyMedicine ? result.use_before : '';
+}
+
 /** The last day of reminders: start + days − 1 when the days are known, else the printed use-before date. */
 export function lastDayFor(start: string, days: number | null, useBefore?: string): string {
   if (days && days > 0) return addDays(start, days - 1);
@@ -159,7 +212,7 @@ export function draftFrom(med: ScannedMedicine, result: ScanResult, today: strin
   // count of a bottle is bottles, not doses.
   const stock = med.stock !== undefined ? med.stock : doseForm === 'solid_oral' ? med.pill_count : null;
   const asNeeded = med.as_needed === true;
-  const lastDay = lastDayFor(courseStart(result, today), days, result.use_before);
+  const lastDay = lastDayFor(courseStart(result, today), days, useBeforeOf(med, result));
   const maximum = printedMaximum(med);
   return {
     // A course that ended by the paper's dates starts unticked: saving it would only remind for the rest of today.
@@ -222,20 +275,213 @@ export function withDays(draft: MedicineDraft, text: string, start: string): Med
 }
 
 /** A medicine name compared without case, spaces or dots ("Gastro F.C. tablets" = "GASTRO FC TABLETS"). */
+const nameKey = (name: string) => name.normalize('NFKC').toUpperCase().replace(/[\s.．·・]+/g, '');
+
 export function sameName(a: string, b: string): boolean {
-  const key = (name: string) => name.normalize('NFKC').toUpperCase().replace(/[\s.．·・]+/g, '');
-  return key(a) !== '' && key(a) === key(b);
+  return nameKey(a) !== '' && nameKey(a) === nameKey(b);
+}
+
+/** A strength compared without case or spaces; its dots are kept, so 2.5mg is not 25mg. */
+const strengthKey = (text: string) => text.normalize('NFKC').toUpperCase().replace(/\s+/g, '');
+
+/** Two strengths compared without case or spaces. Both empty is the same; one empty cannot be told. */
+export function sameStrength(a: string, b: string): 'same' | 'different' | 'unknown' {
+  const first = na(a);
+  const second = na(b);
+  if (first === undefined && second === undefined) return 'same';
+  if (first === undefined || second === undefined) return 'unknown';
+  return strengthKey(first) === strengthKey(second) ? 'same' : 'different';
+}
+
+const CLOCK = /^\d{2}:\d{2}$/;
+
+/** A JSON column as the server gives it (text) or as an object: that object, or null when it is not one. */
+function jsonObject(value: unknown): Record<string, unknown> | null {
+  let parsed = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+}
+
+const finiteOr = <T>(value: unknown, fallback: T): number | T =>
+  typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+const textOrNull = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+
+/**
+ * One medicine row made safe for the rules: the JSON columns parsed (they arrive as text), the custom times only
+ * HH:MM texts, numbers only finite numbers, and anything else of the wrong kind null.
+ */
+export function activeMedicineOf(row: unknown): ActiveMedicine {
+  const source = (row !== null && typeof row === 'object' ? row : {}) as Record<string, unknown>;
+  const schedule = jsonObject(source.schedule_time);
+  const times = schedule?.custom_times;
+  return {
+    id: source.id as number,
+    name: source.name as string,
+    dosage: textOrNull(source.dosage),
+    dose_form: DOSE_FORMS.includes(source.dose_form as DoseForm) ? source.dose_form as DoseForm : null,
+    units_per_dose: finiteOr(source.units_per_dose, null),
+    schedule_time: schedule && {
+      ...schedule,
+      custom_times: Array.isArray(times) ? times.filter((time): time is string => typeof time === 'string' && CLOCK.test(time)) : [],
+    },
+    use_before: textOrNull(source.use_before),
+    pills_remaining: finiteOr(source.pills_remaining, 0),
+    prescription_meta: jsonObject(source.prescription_meta),
+    min_interval_minutes: finiteOr(source.min_interval_minutes, null),
+    max_daily_doses: finiteOr(source.max_daily_doses, null),
+  };
 }
 
 /**
- * Drafts after a look at the user's active medicines: an unsaved draft whose name is already among them is marked
- * a duplicate and unticked, once. Ticking it again keeps it (the user decided). Saved drafts are left alone.
+ * Whether a card takes the medicine as the patient's list does: form, amount, as needed, times, dose days,
+ * strength, and a limit the paper states (a number other than the stored one; a stored null is the default). A
+ * limit the card does not state changes nothing. A medicine taken only on some days of the week is always
+ * 'changed': a paper cannot say so.
  */
-export function markDuplicates(drafts: MedicineDraft[], activeNames: string[]): MedicineDraft[] {
-  return drafts.map((draft) => {
-    if (draft.status === 'saved' || draft.duplicate) return draft;
-    if (!activeNames.some((name) => sameName(name, draft.name))) return draft;
-    return { ...draft, duplicate: true, include: false };
+export function sameWay(draft: MedicineDraft, medicine: ActiveMedicine): 'same' | 'changed' | 'unknown' {
+  const schedule = medicine.schedule_time;
+  const strength = sameStrength(draft.dosage, medicine.dosage ?? '');
+  const times = (list: string[]) => JSON.stringify([...list].sort());
+  const weekdays = schedule?.weekdays;
+  const someDays = Array.isArray(weekdays) && ![1, 2, 3, 4, 5, 6, 7].every((day) => weekdays.includes(day));
+  const limits = doseLimits(draft);
+  const otherLimit = (['max_daily_doses', 'min_interval_minutes'] as const).some((key) =>
+    typeof limits[key] === 'number' && limits[key] !== medicine[key]);
+  const changed = draft.doseForm !== (medicine.dose_form ?? 'solid_oral')
+    || Number(draft.unitsPerDose || 1) !== (medicine.units_per_dose ?? 1)
+    || draft.asNeeded !== (medicine.prescription_meta?.as_needed === true)
+    || SLOTS.some((slot) => draft.slots[slot] !== (schedule?.[slot] === true))
+    || times(draft.customTimes) !== times(schedule?.custom_times ?? [])
+    || someDays
+    || strength === 'different'
+    || otherLimit;
+  if (changed) return 'changed';
+  return strength === 'unknown' ? 'unknown' : 'same';
+}
+
+/** A medicine's course end: its last day when that came from a number of days; '' when none. */
+export function courseEndOf(medicine: ActiveMedicine): string {
+  return isIso(medicine.use_before) && medicine.use_before === medicine.prescription_meta?.course_end
+    ? medicine.use_before : '';
+}
+
+/** The days of a card as a whole number from 1 to 365, or null. */
+function wholeDays(text: string): number | null {
+  const days = Number(text);
+  return text.trim() !== '' && Number.isInteger(days) && days >= 1 && days <= 365 ? days : null;
+}
+
+/**
+ * Whether a renewal's last day comes from the paper's days: the medicine has a course end, or its last day has
+ * already passed (a stale date: the new bag's days start a course).
+ */
+function lastDayFromDays(medicine: ActiveMedicine, today: string): boolean {
+  const old = isIso(medicine.use_before) ? medicine.use_before : '';
+  return courseEndOf(medicine) !== '' || (old !== '' && old < today);
+}
+
+/**
+ * What renewing `medicine` from this card would change. The new pills follow the old ones: with a course end they
+ * start the day after it, or on the dispensing date when the old course is over. A medicine whose last day has
+ * passed starts a course on the dispensing date, or without days takes the new paper's printed date. Otherwise only
+ * pills are added, and the last day is the paper's use-before date ('' when none). A course end without days gives
+ * no last day ('').
+ */
+export function renewalFor(draft: MedicineDraft, medicine: ActiveMedicine, result: ScanResult, today: string): Renewal {
+  const stock = Number(draft.stock);
+  const end = courseEndOf(medicine);
+  const days = wholeDays(draft.days);
+  let newLastDay = useBeforeOf(draft.source, result);
+  let fromDays = false;
+  if (lastDayFromDays(medicine, today)) {
+    if (days !== null) {
+      const start = courseStart(result, today);
+      const first = end !== '' && addDays(end, 1) > start ? addDays(end, 1) : start;
+      newLastDay = addDays(first, days - 1);
+      fromDays = true;
+    } else if (end !== '') {
+      newLastDay = '';
+    }
+  }
+  return {
+    medId: medicine.id,
+    addPills: Number.isFinite(stock) && stock > 0 ? stock : 0,
+    oldPills: medicine.pills_remaining,
+    oldLastDay: medicine.use_before ?? '',
+    newLastDay,
+    fromDays,
+  };
+}
+
+/**
+ * Every card's kind, block, matches and renewal, worked out again from its current values (sorting twice changes
+ * nothing). A card that turns into a renewal, or whose renewal now names another medicine, is unticked: the
+ * patient chooses every renewal. Repeated, same-bag and blocked cards can never be ticked. Saved cards are left as
+ * they are, but still count as earlier lines of the paper.
+ */
+export function sortDrafts(
+  drafts: MedicineDraft[], medicines: ActiveMedicine[], result: ScanResult, today: string,
+): MedicineDraft[] {
+  const known = medicines.map(activeMedicineOf);
+  return drafts.map((draft, index) => {
+    if (draft.status === 'saved') return draft;
+    // Printed twice: a read strength when an earlier line has the same read strength; an unread one when an
+    // earlier line of the name exists or a later one has a read strength (the read lines are the ones kept).
+    const named = (other: MedicineDraft) => sameName(other.name, draft.name);
+    const read = (other: MedicineDraft) => na(other.dosage) !== undefined;
+    const earlierLines = drafts.slice(0, index).filter(named);
+    const repeated = read(draft)
+      ? earlierLines.some((earlier) => read(earlier) && sameStrength(earlier.dosage, draft.dosage) === 'same')
+      : earlierLines.length > 0 || drafts.slice(index + 1).some((later) => named(later) && read(later));
+    const matches = known.filter((medicine) => sameName(medicine.name, draft.name));
+    const matchIds = matches.map((medicine) => medicine.id);
+    let kind: DraftKind;
+    let renewal: Renewal | null = null;
+    if (repeated) {
+      kind = 'repeated';
+    } else if (matches.length === 0) {
+      kind = 'new';
+    } else if (matches.length > 1) {
+      kind = 'renew_check';
+      const target = matches.find((medicine) => medicine.id === draft.targetId);
+      renewal = target ? renewalFor(draft, target, result, today) : null;
+    } else {
+      const medicine = matches[0];
+      const paperDate = result.date_dispensed;
+      const medicineDate = medicine.prescription_meta?.date_dispensed;
+      const bothDates = isIso(paperDate) && isIso(medicineDate);
+      if (bothDates && paperDate <= medicineDate) {
+        kind = 'same_bag';
+      } else {
+        renewal = renewalFor(draft, medicine, result, today);
+        const plain = bothDates && paperDate > medicineDate
+          && sameWay(draft, medicine) === 'same'
+          && renewal.addPills > 0
+          && cardProblem({ ...draft, kind: 'renew' }, today) === null
+          && !(lastDayFromDays(medicine, today) && renewal.newLastDay === '');
+        kind = plain ? 'renew' : 'renew_check';
+      }
+    }
+    let block: DraftBlock | null = null;
+    if (kind !== 'repeated' && kind !== 'same_bag') {
+      const useBefore = blockingUseBefore(draft.source, result);
+      // A renewal without a new last day keeps the medicine's old one.
+      const kept = renewal && isIso(renewal.oldLastDay) ? renewal.oldLastDay : '';
+      const lastDay = kind === 'new' ? draft.lastDay : renewal?.newLastDay || kept;
+      if (useBefore !== '' && useBefore < today) block = 'expired';
+      else if (lastDay !== '' && lastDay < today) block = 'ended';
+    }
+    const unconsented = (kind === 'renew' || kind === 'renew_check')
+      && (draft.kind !== kind || draft.renewal?.medId !== renewal?.medId);
+    const include = kind === 'repeated' || kind === 'same_bag' || block !== null || unconsented
+      ? false : draft.include;
+    return { ...draft, kind, block, matchIds, renewal, include };
   });
 }
 
@@ -263,6 +509,12 @@ export function draftProblem(draft: MedicineDraft, today?: string): DraftProblem
   if (draft.lastDay !== '' && !ISO_DATE.test(draft.lastDay)) return 'lastDay';
   if (today && draft.lastDay !== '' && draft.lastDay < today) return 'lastDayPast';
   return null;
+}
+
+/** What keeps a sorted card from being saved: a renewal card's own last day is not used, so it is not judged. */
+export function cardProblem(draft: MedicineDraft, today: string): DraftProblem | null {
+  const renewal = draft.kind === 'renew' || draft.kind === 'renew_check';
+  return draftProblem(renewal ? { ...draft, lastDay: '' } : draft, today);
 }
 
 /** The i18n key for a failed save: the page's own words, never the server's raw text. */
@@ -312,7 +564,7 @@ export function medicationPayload(draft: MedicineDraft, result: ScanResult) {
   const hasSchedule = timesPerDayOf(draft) > 0 || MEAL_SLOTS.some((slot) => draft.slots[slot]);
   const days = draft.days.trim() === '' ? null : Number(draft.days);
   const timesPerDay = timesPerDayOf(draft) || (med.times_per_day ?? null);
-  const printedUseBefore = result.use_before && ISO_DATE.test(result.use_before) ? result.use_before : undefined;
+  const printedUseBefore = useBeforeOf(med, result) || undefined;
   return {
     name: draft.name.trim(),
     dosage: draft.dosage.trim() || null,
@@ -336,8 +588,11 @@ export function medicationPayload(draft: MedicineDraft, result: ScanResult) {
     prescription_meta: {
       // use_before above ends the reminders. course_end says it is the course's last day, not an expiry date (the
       // Medications and Schedule pages word it so); the paper's own use-before date is kept apart.
-      course_end: draft.lastDay && draft.lastDay !== printedUseBefore ? draft.lastDay : undefined,
+      // A last day worked out from the days is a course end even when it falls on the printed date.
+      course_end: draft.lastDay && (draft.lastDay !== printedUseBefore || wholeDays(draft.days) !== null)
+        ? draft.lastDay : undefined,
       printed_use_before: printedUseBefore,
+      fill_by: na(result.fill_by),
       as_needed: draft.asNeeded || undefined,
       clinical_uses: na(med.clinical_uses),
       manufacturer: na(med.manufacturer),
@@ -359,4 +614,15 @@ export function medicationPayload(draft: MedicineDraft, result: ScanResult) {
       intake_time_label: na(med.intake_time_label),
     },
   };
+}
+
+/**
+ * The card as the medicine would stand after its renewal: its new last day in place of the paper's, marked a course
+ * end only when it was worked out from the days (a printed date is never one, though the card has days).
+ */
+export function renewalPayload(draft: MedicineDraft, result: ScanResult): ReturnType<typeof medicationPayload> {
+  const renewal = draft.renewal;
+  const body = medicationPayload({ ...draft, lastDay: renewal?.newLastDay ?? '' }, result);
+  const courseEnd = renewal?.fromDays ? renewal.newLastDay : undefined;
+  return { ...body, prescription_meta: { ...body.prescription_meta, course_end: courseEnd } };
 }

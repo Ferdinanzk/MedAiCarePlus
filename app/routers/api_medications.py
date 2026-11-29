@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from app.dependencies import get_consented_user
 from app.database import get_pool
 from app.config import MEDCARE_TIMEZONE
-from app.services import dose_emotion, dose_safety, schedule
+from app.services import dose_emotion, dose_safety, scan_rules, schedule
 
 router = APIRouter(prefix="/api/medications", tags=["medications-api"])
 _MEDCARE_TZ = ZoneInfo(MEDCARE_TIMEZONE)
@@ -23,7 +23,10 @@ async def _generate_intake_schedule(
     use_before: str | None,
     start_at: datetime.datetime | None = None,
 ):
-    """Generate future intake rows for the next 30 days (or until use_before)."""
+    """Generate future intake rows for the next 30 days (or until use_before).
+
+    A time that already has a row (taken early, skipped ahead, waiting for family) gets none: `intake` has no unique
+    constraint, so the check is in the statement."""
     now = start_at or datetime.datetime.now(_MEDCARE_TZ)
     if now.tzinfo is None:
         now = now.replace(tzinfo=_MEDCARE_TZ)
@@ -33,8 +36,8 @@ async def _generate_intake_schedule(
         await conn.executemany(
             """
             INSERT INTO intake (u_id, med_id, intake_time_stamp, intake_stats, notify_stats)
-            VALUES ($1, $2, $3, 'pending', 'pending')
-            ON CONFLICT DO NOTHING
+            SELECT $1::int, $2::int, $3::timestamptz, 'pending', 'pending'
+            WHERE NOT EXISTS (SELECT 1 FROM intake WHERE u_id = $1 AND med_id = $2 AND intake_time_stamp = $3)
             """,
             values,
         )
@@ -582,6 +585,172 @@ async def update_medication(
         return JSONResponse({"detail": "Medication not found"}, status_code=404)
     return {"id": updated["med_id"], "min_interval_minutes": updated["min_interval_minutes"],
             "max_daily_doses": updated["max_daily_doses"]}
+
+
+class RenewError(Exception):
+    """code: 'not_found' (404), 'archived' (409), 'same_bag' (409), 'no_pills' (422), 'bad_date' (422)."""
+    STATUS = {"not_found": 404, "archived": 409, "same_bag": 409, "no_pills": 422, "bad_date": 422}
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+_RENEW_SQL = "UPDATE medication SET pills_remaining=$3, use_before=$4, prescription_meta=$5"
+_RENEW_WAY_SQL = (", dosage=$6, dose_form=$7, units_per_dose=$8, schedule_time=$9, min_interval_minutes=$10,"
+                  " max_daily_doses=$11, instructions=$12, warning=$13, pill_description=$14")
+
+
+# The keys scan_rules.medication_payload writes: a renewal takes these from the new paper. Any other stored key
+# (such as the demo medicine's `demo`) is kept.
+_PAPER_KEYS = frozenset((
+    "course_end", "printed_use_before", "fill_by", "as_needed", "clinical_uses", "manufacturer", "hospital",
+    "pharmacy", "prescription_no", "physician", "pharmacist", "patient_name", "date_dispensed", "visit_date",
+    "quantity", "amount_each_intake", "frequency_text", "times_per_day", "days", "form", "total_intake_calc",
+    "intake_time_label"))
+
+
+def _renew_note(meta: dict) -> str:
+    """The refill record's note: the dispensing date and the days when known, nothing about the patient."""
+    note = "續藥"
+    if scan_rules._is_iso(meta.get("date_dispensed")):
+        note += f" {meta['date_dispensed']}"
+    days = meta.get("days")
+    if isinstance(days, float) and days.is_integer():   # inf and nan are not
+        days = int(days)
+    if isinstance(days, int) and not isinstance(days, bool) and 0 < days < 10_000:
+        note += f"，{days} 天"
+    return note
+
+
+async def renew_medication(conn, u_id: int, med_id: int, payload: MedicationPayload, *,
+                           apply_way: bool = False) -> dict:
+    """Renew one medicine from a new bag. The caller owns the transaction. Returns
+    {"id": int, "pills_remaining": float, "use_before": str | None}.
+
+    The pills are added, the last day moves when the payload gives one, and the paper's facts are replaced. Only
+    with `apply_way` (a "Renew, check first" card the patient confirmed) is the way of taking replaced too. Every
+    RenewError is raised before the first write."""
+    stored = await conn.fetchrow(
+        """
+        SELECT pills_remaining, use_before, is_active, schedule_time, prescription_meta, dosage, dose_form,
+               units_per_dose, min_interval_minutes, max_daily_doses, instructions, warning, pill_description
+        FROM medication
+        WHERE med_id=$1 AND u_id=$2
+        FOR UPDATE
+        """,
+        med_id,
+        u_id,
+    )
+    if not stored:
+        raise RenewError("not_found")
+    if stored["is_active"] is False:
+        raise RenewError("archived")
+    # No codec is registered: the JSONB columns arrive as JSON text.
+    stored_meta = schedule.load(stored["prescription_meta"])
+    stored_schedule = schedule.load(stored["schedule_time"])
+    old_day = stored_meta.get("date_dispensed")
+    new_day = (payload.prescription_meta or {}).get("date_dispensed")
+    if scan_rules._is_iso(old_day) and scan_rules._is_iso(new_day) and new_day <= old_day:
+        raise RenewError("same_bag")   # ISO dates compare as text
+    # The Scan page's token for one card: the same card posted again (a lost answer) is the same bag.
+    token = (payload.prescription_meta or {}).get("scan_token")
+    token = token if isinstance(token, str) and 1 <= len(token) <= 100 else None
+    if token is not None and stored_meta.get("scan_token") == token:
+        raise RenewError("same_bag")
+    pills = payload.pills_remaining if payload.pills_remaining is not None else Decimal(payload.total_pills)
+    total = Decimal(stored["pills_remaining"] or 0) + pills
+    if pills <= 0 or pills >= 10_000 or total >= 1_000_000:   # 10 000: the refill route's bound
+        raise RenewError("no_pills")
+    kept_last_day = not (payload.use_before or "").strip()
+    use_before = stored["use_before"] if kept_last_day else payload.use_before.strip()
+    if not kept_last_day:
+        # The dose generator reads the last day with this parser after the writes: a bad one is refused first.
+        try:
+            parsed = schedule.parse_date(use_before)
+        except (ValueError, OverflowError):
+            parsed = None
+        if parsed is None:
+            raise RenewError("bad_date")
+
+    # Everything that can fail on bad data is worked out before the first write.
+    if payload.prescription_meta:
+        new_meta = {key: value for key, value in stored_meta.items() if key not in _PAPER_KEYS}
+        new_meta.update(payload.prescription_meta)
+    else:
+        new_meta = dict(stored_meta)
+    # The token is no paper fact: only a good one replaces the stored one.
+    new_meta.pop("scan_token", None)
+    if token is not None:
+        new_meta["scan_token"] = token
+    elif "scan_token" in stored_meta:
+        new_meta["scan_token"] = stored_meta["scan_token"]
+    if kept_last_day:
+        # The kept last day stays a course end only if it was one.
+        new_meta.pop("course_end", None)
+        if stored_meta.get("course_end") and stored_meta["course_end"] == (stored["use_before"] or "").strip():
+            new_meta["course_end"] = stored_meta["course_end"]
+    if not apply_way:
+        # Whether it is taken only when needed belongs to the way of taking.
+        new_meta.pop("as_needed", None)
+        if "as_needed" in stored_meta:
+            new_meta["as_needed"] = stored_meta["as_needed"]
+    new_schedule = stored_schedule
+    args = [med_id, u_id, total, use_before, json.dumps(new_meta) if new_meta else None]
+    query = _RENEW_SQL
+    if apply_way:
+        # Only a value the card really has replaces the medicine's.
+        if schedule.dose_times(payload.schedule_time):
+            new_schedule = dict(payload.schedule_time)
+            if not new_schedule.get("weekdays") and stored_schedule.get("weekdays"):
+                new_schedule["weekdays"] = stored_schedule["weekdays"]   # a paper cannot say the dose days
+        # When the way of taking really changes, each limit is the card's: NULL is the default from the new times.
+        way_changed = schedule.signature(new_schedule) != schedule.signature(stored_schedule) \
+            or (new_meta.get("as_needed") is True) != (stored_meta.get("as_needed") is True)
+
+        def limit(key: str):
+            value = getattr(payload, key)
+            return value if value is not None or way_changed else stored[key]
+
+        args += [
+            payload.dosage if (payload.dosage or "").strip() else stored["dosage"],
+            payload.dose_form or stored["dose_form"],
+            payload.units_per_dose if payload.units_per_dose is not None else stored["units_per_dose"],
+            json.dumps(new_schedule) if new_schedule else None,
+            limit("min_interval_minutes"),
+            limit("max_daily_doses"),
+            payload.instructions or stored["instructions"],
+            payload.warning or stored["warning"],
+            payload.pill_description or stored["pill_description"],
+        ]
+        query += _RENEW_WAY_SQL
+    note = _renew_note(payload.prescription_meta or {})
+    remake = (schedule.signature(stored_schedule), (stored["use_before"] or "").strip()) != \
+        (schedule.signature(new_schedule), (use_before or "").strip())
+
+    await conn.execute(query + " WHERE med_id=$1 AND u_id=$2", *args)
+    await conn.execute(
+        "INSERT INTO medication_supply (u_id, med_id, quantity, note) VALUES ($1,$2,$3,$4)",
+        u_id, med_id, pills, note)
+    if remake:
+        await _clear_future_doses(conn, med_id, u_id)
+        await _generate_intake_schedule(conn, med_id, u_id, new_schedule, use_before)
+    return {"id": med_id, "pills_remaining": float(total), "use_before": use_before}
+
+
+@router.post("/{med_id}/renew")
+async def renew(med_id: int, payload: MedicationPayload, apply_way: bool = False,
+                user: dict = Depends(get_consented_user)):
+    """The Scan page's renewal of one medicine from a new bag (renew_medication)."""
+    u_id = await _get_u_id(user)
+    if not u_id:
+        return JSONResponse({"detail": "not_found"}, status_code=404)
+    try:
+        async with get_pool().acquire() as conn:
+            async with conn.transaction():
+                return await renew_medication(conn, u_id, med_id, payload, apply_way=apply_way)
+    except RenewError as exc:
+        return JSONResponse({"detail": exc.code}, status_code=RenewError.STATUS[exc.code])
 
 
 @router.post("/{med_id}/archive")

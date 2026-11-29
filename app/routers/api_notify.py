@@ -101,7 +101,8 @@ async def line_webhook(request: Request):
     for event in events:
         log.info("[LINE] webhook event: %s", event.get("type"))   # the type only: never an ID or a text
         if event.get("type") == "postback":
-            # A patient's Save all under a medicine photo's list (services/line_photo.py), else caregiver
+            # A patient's Save all, Renew, Change items or Discard all under a medicine photo's list
+            # (services/line_photo.py), else caregiver
             # confirmation buttons. Invalid or unauthorised postbacks
             # change nothing and get no reply (the reason is logged); replies go through the outbox.
             try:

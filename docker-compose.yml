@@ -26,7 +26,8 @@ services:
       # Keep the app's host port clear of the Reachy Mini daemon (8000).
       - "${WEB_PORT:-8080}:8000"
       # Robot device API. Localhost only by default; to let a Reachy Mini on the home network reach it, set
-      # DEVICE_BIND in .env to this laptop's LAN IP (never 0.0.0.0 on an untrusted network, never tunnel it).
+      # DEVICE_BIND in .env to this laptop's LAN IP (never 0.0.0.0 on an untrusted network). From another network
+      # the robot comes through the tunnel proxy's own door (8082, below), never through a route to this port.
       - "${DEVICE_BIND:-127.0.0.1}:8001:8001"
     env_file: .env
     environment:
@@ -53,10 +54,17 @@ services:
     restart: unless-stopped
     stop_grace_period: 10s
 
-  # LINE webhook, the app's only public entry point. Opt-in: scripts/line-tunnel.ps1
-  # The tunnel reaches only this proxy, and the proxy forwards only POST /api/notify/webhook/line
-  # (signed by LINE; the app verifies X-Line-Signature) and GET of dose-video links
-  # (/api/media/line/<43-character token>.mp4|.jpg). The rest of the app stays on the LAN.
+  # The tunnel's proxy. Opt-in: scripts/line-tunnel.ps1. The tunnel reaches only this proxy, which has two doors:
+  # - port 8080, for the LINE hostname: only POST /api/notify/webhook/line (signed by LINE; the app verifies
+  #   X-Line-Signature) and GET of dose-video links (/api/media/line/<43-character token>.mp4|.jpg);
+  # - port 8081 (15 Nov 2026), for the web app on phones over https: the whole app except the robot's API and the
+  #   API description pages. Nothing reaches it until the tunnel gets a second hostname routed to
+  #   http://line-webhook-proxy:8081; put Cloudflare Access in front of that hostname.
+  # - port 8082 (15 Nov 2026, a trial), for a Reachy Mini on another network: only /api/device/*, to the app's
+  #   device port, behind a key-shape filter, a 2 MB limit and a rate limit. Nothing reaches it until the tunnel
+  #   gets a third hostname routed to http://line-webhook-proxy:8082 (no Cloudflare Access on that one). Never
+  #   route a hostname straight to app:8001: that skips the proxy. docs/workflows/robot-over-tunnel.md.
+  # Without those hostnames the rest of the app stays on the LAN.
   line-webhook-proxy:
     image: nginx:1.27-alpine
     profiles: ["line"]

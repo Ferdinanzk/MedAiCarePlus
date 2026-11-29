@@ -27,3 +27,13 @@ def test_draft_table_is_idempotent_and_cascades():
     assert sql.index(STATEMENT) > sql.index('CREATE TABLE IF NOT EXISTS "user"')
     assert sql.count("CREATE TABLE IF NOT EXISTS line_photo_draft") == 1
     assert sql.count("idx_user_line_id") == 1
+
+
+def test_discarded_is_a_status_after_the_table_exists():
+    sql = (REPO / "sql" / "init.sql").read_text(encoding="utf-8").replace("\r\n", "\n")
+    drop = "ALTER TABLE line_photo_draft DROP CONSTRAINT IF EXISTS line_photo_draft_status_check;"
+    add = ("ALTER TABLE line_photo_draft ADD CONSTRAINT line_photo_draft_status_check\n"
+           "    CHECK (status IN ('reading', 'pending', 'saved', 'failed', 'refused', 'discarded'));")
+    assert sql.count(drop) == 1 and sql.count(add) == 1
+    assert sql.index(STATEMENT) < sql.index(drop) < sql.index(add)
+    assert len("discarded") <= 10   # status is VARCHAR(10)

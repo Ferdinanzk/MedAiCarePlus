@@ -1,10 +1,538 @@
 # Medicine photos over LINE
 
-Built on 8 Nov 2026 on branch `version-4-competition`, in 7 commits: `0e2a14e` (scan rules in Python), `039bc0e` (draft table, loading animation, download), `3f7ff46` (who sent it, hourly limit, reading, the list), `db0dcfe` (Save all), `cbd95e7` (Scan page "From LINE" rows), `10bb757` (export, nightly clean-up, docs), `20c14f6` (an answer for every failure, the start-up sweep). Line numbers below are at HEAD `e96ecf6`.
+Built on 8 Nov 2026 on branch `version-4-competition`, in 7 commits: `0e2a14e` (scan rules in Python), `039bc0e` (draft table, loading animation, download), `3f7ff46` (who sent it, hourly limit, reading, the list), `db0dcfe` (Save all), `cbd95e7` (Scan page "From LINE" rows), `10bb757` (export, nightly clean-up, docs), `20c14f6` (an answer for every failure, the start-up sweep). Line numbers below are at HEAD `e96ecf6`, except in the first section (29 Nov) and in the sentences and notes marked with 29 Nov in the older parts (the corrections of "How the last day of a course is worked out" and the "Replaced on 29 Nov" notes), whose line numbers are those of the working tree on 30 Nov 2026, after the final fix wave.
+
+## Update of 29 Nov 2026: a new bag renews a medicine; expired, ended and repeated medicines stay out
+
+This part is the newest. Where the parts below it say something else (a medicine already in the list skipped as a
+duplicate, three buttons, an ended course that only lacks a Save all button), this part is right. It was committed on
+branch `version-4-competition` on 30 Nov 2026; the running app was rebuilt with it on 30 Nov at 02:32, and a LINE
+test with made-up sample lists ran right after (`HANDOFF.md` section 20, "The LINE sample test of 30 Nov"). It describes the working tree of 30 Nov 2026, after the final fix wave (`final-fix.md` in
+the build folder: the rulings S1 to S3 on the server, R1 and R2 in the rules, L1 and L2 on LINE, P1 to P5 on the
+Scan page). Design: `docs/superpowers/specs/2026-11-29-line-photo-renewal-and-blocks-design.md` (its
+section 12, "Amendments of 29 and 30 November", overrides its earlier sections). Plan:
+`docs/superpowers/plans/2026-11-29-line-photo-renewal-and-blocks.md`. Every ruling made during the build is in the build ledger,
+`.superpowers/sdd/2026-11-29-line-photo-renewal-and-blocks/progress.md`. The ledger is a local file on this PC and
+is not in git (`.superpowers/` is excluded through `.git/info/exclude`).
+
+**In short.** Every medicine read from a photo now gets a *kind* (how it relates to the patient's list) and maybe a
+*block* (why it may not be stored at all). A new bag of a medicine the patient already takes *renews* that medicine:
+its pills are added and its last day moves, in the same medicine record. A renewal happens only when the patient
+chooses it: on LINE with a fourth button 「續藥 Renew」, on the Scan page by ticking the renewal card. Save all never
+renews. An expired medicine, a course that has ended, the same bag photographed again and a medicine printed twice
+on one paper are never stored.
+
+### 1. The kinds and how each is decided
+
+The rules are in `frontend_source/src/lib/scan.ts` and its Python twin `app/services/scan_rules.py` (held equal by
+`tests/scan_parity.json`, see the golden file below). `sortDrafts` (`scan.ts:428-486`) / `sort_drafts`
+(`scan_rules.py:393-451`) gives every card its kind, its block, the ids of the matching medicines and the renewal.
+LINE sorts against the patient's medicines that are not archived (`_active_medicines`, `line_photo.py:463-471`,
+`is_active IS NOT FALSE`); the Scan page against the active rows of `GET /api/medications`. Each stored row is first
+made safe by `activeMedicineOf` / `active_medicine_of` (`scan.ts:319-339`, `scan_rules.py:300-320`): the JSONB
+columns may arrive as text, and nothing in them can make the rules fail. Since the final fix wave the row also
+carries the medicine's two stored dose limits, `min_interval_minutes` and `max_daily_doses` (null is the default
+worked out from the dose times; `scan.ts:336-337`, and `_active_medicines` selects both, `line_photo.py:468-469`).
+
+Words used below:
+
+- **The same name** (`sameName`, `scan.ts:278-282`): equal after Unicode NFKC and upper-casing, with spaces and the
+  dots . ． · ・ removed. Similar names are never matched.
+- **The same strength** (`sameStrength`, `scan.ts:285-294`): equal after Unicode NFKC and upper-casing, with spaces
+  removed; the dots stay, so the decimal point counts (2.5 mg is not 25 mg). Both empty is the same; one empty is "cannot tell".
+- **A read strength:** a card whose strength field is not empty and not `N/A` (`na(dosage)`, `_read` in
+  `scan_rules.py:388-390`).
+- **A match:** a medicine of the patient's (not archived) with the same name.
+- **The dispensing date:** the paper's `date_dispensed` (調劑日期), and the medicine's
+  `prescription_meta.date_dispensed`, kept from the paper it was saved or last renewed from. A visit date is never
+  used to tell bags apart.
+- **A course end** (`courseEndOf`, `scan.ts:369-372`): the medicine's last day (`use_before`) when it equals
+  `prescription_meta.course_end`, which the save body sets when the card's last day came from a number of days or
+  differs from the paper's printed use-before date, for example a date typed by hand (`medicationPayload`,
+  `scan.ts:592-593`).
+- **The same way of taking** (`sameWay`, `scan.ts:347-366`, `scan_rules.py:323-344`): the same dose form, amount
+  each time, as-needed mark, the four dose times and two meal marks, other times (in any order) and strength, and
+  no dose limit the card states that differs from the stored one (ruling R2, `scan.ts:353-355`). A limit the card
+  states is a number from `doseLimits` (an as-needed card's limits, the upper end of a printed range such as
+  一天3-4次, or the gap for an interval of more than a day such as QOD); a stored null counts as different from it.
+  A limit the card does not state changes nothing, so a stored limit that the newer bag no longer states is kept by
+  a plain renewal (a known limit of ruling R2: it cannot be told from a limit typed by hand). A medicine taken only
+  on some days of the week is always "changed", because a paper cannot say that. One empty strength gives "cannot
+  tell".
+
+Tested in this order (`scan.ts:433-470`):
+
+| Kind | When | Code |
+|---|---|---|
+| (left alone) | A card already saved on the Scan page keeps everything; it still counts as a line of the paper. | `scan.ts:433` |
+| `repeated` | Printed twice, among the lines of one name on the paper (ruling R1 as corrected after its re-review). A line with a read strength is `repeated` only when an earlier line of the name has a read strength that is the same. A line whose strength was not read is `repeated` when an earlier line of the name exists, or a later line of the name has a read strength. So an unread line never makes a read one `repeated`, and the medicine is kept with its read strength: 5mg / unread / 10mg gives new, repeated, new; unread / 5mg gives repeated, new. | `scan.ts:434-441`, `scan_rules.py:400-408` |
+| `new` | No match. | `scan.ts:448-449` |
+| `renew_check` (several) | More than one match. The renewal is worked out only once the patient picks which one (`targetId`). | `scan.ts:450-453` |
+| `same_bag` | One match, both dispensing dates are known, and the paper's is not later than the medicine's. | `scan.ts:455-460`, `scan_rules.py:420-425` |
+| `renew` | One match, both dispensing dates known and the paper's later, the same way of taking, pills to add, no other problem on the card (`cardProblem`, which ignores a renewal card's own last day, `scan.ts:515-518`), and a new last day whenever one has to be worked out. | `scan.ts:462-468`, `scan_rules.py:427-433` |
+| `renew_check` | Any other single match: the way of taking changed or cannot be told, a dispensing date is missing on either side, no pills, or a last day that has to be worked out cannot be. | `scan.ts:468` |
+
+What the corrected R1 costs: on the Scan page, typing the missing strength frees a `repeated` card only while no
+other card of that name is saved (a saved card still counts as a line); on LINE a `repeated` line is dropped from
+the session at the first Save all or Renew press, so when a line is wrongly marked 「（照片上重複）」 the patient
+opens the list in the app before pressing (ledger, final fix wave part 1).
+
+**The blocks** (`scan.ts:471-479`, `scan_rules.py:434-443`) apply to every kind except `repeated` and `same_bag`:
+
+| Block | When |
+|---|---|
+| `expired` | The medicine's own use-before date that may block (`blockingUseBefore`, `scan.ts:184-191`) is before today. Only a date that surely belongs to the medicine may block: the date on that medicine's own line (`med_use_before`), or the paper's `use_before` when the paper is a medicine bag (`document_type` `medicine_bag`) that had exactly one medicine and this card is that very medicine. The count of medicines travels with a cut-down list as `medicine_count` (see the presses), so the bag's date never starts blocking the last one left of several; a card added by hand is never blocked by the paper's date. |
+| `ended` | The last day is before today: for a new card its own last day field, for a renewal the new last day, or the medicine's old last day when the renewal keeps it. |
+
+`expired` is tested first, so a medicine with both is "expired" (unit test 'expired wins over ended' in
+`frontend_source/tests/scan.unit.ts`). On a paper with no readable days the last day of a new card is the paper's
+printed use-before date (`lastDayFor`, `scan.ts:194-197`), so such a card whose paper-level date has passed is
+`ended`, also on a paper with several medicines where that date cannot block as `expired` (the owner's decision 1
+in `HANDOFF.md` section 20).
+
+**The tick** (`scan.ts:480-483`): `repeated`, `same_bag` and any block are never ticked. A card that has just become
+a renewal, or whose renewal now names another medicine, is unticked: a tick is consent for one medicine, and the
+rules never tick a renewal. Every other card keeps its tick; a new card starts unticked only when its last day has
+passed (`draftFrom`, `scan_rules.py:226`).
+
+### 2. What a renewal would change (the rules)
+
+`renewalFor` (`scan.ts:396-420`, `scan_rules.py:364-385`) gives `{medId, addPills, oldPills, oldLastDay, newLastDay,
+fromDays}`:
+
+- **Pills to add:** the card's amount on hand (the bag's pills), when it is a number above 0; else 0, which makes
+  the card `renew_check`.
+- **The last day is worked out from the paper's days** when the medicine has a course end, or when its last day has
+  already passed (a stale date; `lastDayFromDays`, `scan.ts:384-387`). With readable days (a whole number from 1 to
+  365) the new pills start the day after the course end if that is later than the course's first day (the
+  dispensing date, else the visit date, else today, `courseStart`, `scan.ts:166-171`), else on that first day; the
+  new last day is that day + days - 1, and `fromDays` is true. A refill picked up early is therefore added after the
+  old pills.
+- Without readable days: a course end gives no new last day, so the card is `renew_check`; in the app the patient
+  can type the days on the card (a renewal card hides its last-day field), and a renewal confirmed without them
+  keeps the old last day. A stale last day that is no course end takes the new paper's printed use-before date when it prints one;
+  with none the card is `renew_check` and `ended` (it keeps the old, passed last day).
+- **Otherwise** (no course end, a last day in the future or none): only pills are added, and the last day becomes
+  the new paper's printed use-before date when it prints one, else stays.
+- **The body sent** is `renewalPayload` (`scan.ts:623-628`, `scan_rules.py:560-567`): the card's save body with the
+  new last day, marked `course_end` only when it came from the days. The Scan page adds the card's token to it
+  (part 7); LINE sends none.
+
+### 3. The renewal on the server
+
+`renew_medication` (`app/routers/api_medications.py:626-738`) does one renewal inside the caller's transaction,
+under the medicine's row lock (`FOR UPDATE`, `:634-644`). LINE's Renew press and the route
+`POST /api/medications/{med_id}/renew?apply_way=` (`:741-753`, `get_consented_user`, the Scan page) both call it.
+
+**Refusals**, all raised before the first write, so a refused line leaves nothing half-written (`RenewError`,
+`:590-596`; the route answers `{"detail": <code>}` with the status of `RenewError.STATUS`):
+
+| Code | Status | When |
+|---|---|---|
+| `not_found` | 404 | The medicine does not exist or is not the caller's (`:645-646`; the route also for an unknown user, `:746-747`). |
+| `archived` | 409 | The medicine is archived (`:647-648`). |
+| `same_bag` | 409 | Both dispensing dates are known and the new one is not later (`:652-655`), or the payload carries the card token the medicine already holds (`prescription_meta.scan_token`, `:656-660`; ruling S2). With both dates known, a double press or two photos of one bag can never add pills twice. The token closes the case of a lost answer on the Scan page: the same card posted again is refused when its first post was stored. A token counts only when it is a text of 1 to 100 characters; anything else is ignored. With a dispensing date missing on either side the server still cannot tell a new bag from an old one: a second scan of the same undated bag gives new cards with new tokens and renews again (such a card is only a check-first card in the app, which shows the last refill). The medicine keeps only the token of the last card that renewed or created it, so card A, then card B, then card A again on a paper without a dispensing date is not refused (parked in the ledger). |
+| `no_pills` | 422 | No pills to add, 10 000 pills or more in one renewal (the bound of the refill route; ruling S3), or a total that would reach 1,000,000 (`:661-664`). The 10 000 bound is checked on the server only: on LINE such a line still shows Renew, and the press keeps it as a check line. |
+| `bad_date` | 422 | A new last day that the dose generator cannot read (`:667-674`). |
+
+**A plain renewal** (`apply_way` false, the default) writes only three columns (`_RENEW_SQL`, `:599`):
+
+- `pills_remaining`: the pills left plus the bag's pills (`:661-662`);
+- `use_before`: the payload's new last day, or the stored one when the payload has none (`:665-666`);
+- `prescription_meta`: the new paper's facts replace the stored ones (`_PAPER_KEYS`, `:606-610`, `:677-681`); any
+  other stored key (such as the demo medicine's `demo`) stays. The card's token is no paper fact: a good one
+  replaces the stored one, and without one the stored one stays (`:682-687`). A kept last day stays a course end
+  only if it was one (`:688-692`), and the stored as-needed mark is kept (`:693-697`). A new paper without a
+  dispensing date leaves the medicine without one, so the next bag of it needs the app (ledger ruling of Task 3 fix
+  round 2).
+
+It never changes how the medicine is taken: strength, dose form, amount, dose times, dose days, the two limits,
+instructions. LINE always calls it so (`apply_way=False`, `line_photo.py:520`; tests
+`test_renew_never_changes_how_a_medicine_is_taken`, `test_a_plain_renewal_never_writes_the_limits_even_with_other_times`).
+
+**With `apply_way=true`** (only a "check first" card the patient confirmed on the Scan page) it also writes the way
+of taking (`_RENEW_WAY_SQL`, `api_medications.py:600-601`; the values `:715-725`): strength, dose form, amount each time, dose times,
+the two limits, instructions, warning and pill description; and the as-needed mark comes from the new paper's
+facts (a plain renewal keeps the stored one, `:693-697`). The dose times are replaced only when the card has at
+least one (`:703-704`), so a confirmed as-needed card keeps the medicine's stored dose times (the owner's decision
+4 in `HANDOFF.md` section 20); the stored dose days (`weekdays`) are kept (`:705-706`). In the strength, form,
+amount and text columns an empty value never erases a stored one (`:716-718`, `:722-724`). **The two limits**
+(ruling S1, `:707-713`, `:720-721`): a number the card gives is written; when the card gives none, the limit becomes
+NULL (the default worked out from the new dose times) when the way of taking changes, that is when the dose times
+are replaced by different ones (compared with `schedule.signature`, which also counts the weekdays) or the
+as-needed mark changes, and the stored limit stays otherwise. So a confirmed card that changes the dose times no
+longer keeps a stored limit that would refuse a scheduled dose (tests
+`test_apply_way_with_other_dose_times_and_no_limits_resets_both_to_the_default`,
+`test_apply_way_with_the_same_times_and_mark_keeps_the_stored_limits`,
+`test_apply_way_writes_the_cards_own_limits_in_every_case`).
+
+**A new medicine** saved from the Scan page (`POST /api/medications`, `insert_medication`, `:443`) stores its
+`prescription_meta` whole, the card's token included, so a renewal posted later with that token is the same bag
+(tests `test_a_created_medicine_keeps_its_cards_token`,
+`test_a_renewal_with_the_token_the_medicine_was_created_with_is_the_same_bag`).
+
+**Every renewal** writes a refill record in `medication_supply` (`sql/init.sql:256`) with the bag's pills and the
+note `_renew_note` (`api_medications.py:613-623`): 「續藥」, the dispensing date and the days, nothing about the patient. When the dose
+times or the last day changed, the future doses still pending or missed are cleared (`_clear_future_doses`, `:46-57`)
+and made again (`_generate_intake_schedule`, `:18-43`). The generator inserts a dose time only when no `intake` row
+exists for that patient, medicine and time (`:36-43`, `WHERE NOT EXISTS`), so a dose already taken early, skipped or
+waiting for family never gets a second row; this also holds for new medicines, edits and reactivation, which use the
+same generator.
+
+### 4. The LINE list
+
+`list_messages` (`app/services/line_photo.py:259-286`) sorts the paper's medicines against the patient's (`_sorted_drafts`,
+`:249-252`) and gives each line a mark (`_mark`, `:230-246`, in this order):
+
+| Line | Mark (`:103-107`) | Save all | Renew |
+|---|---|---|---|
+| `repeated` | 「（照片上重複）」 | no | no |
+| `same_bag` | 「（已在清單中）」 | no | no |
+| `expired` block | 「（藥品已過期）」 | no | no |
+| `ended` block | 「（療程已結束）」 | no | no |
+| `renew` | none; the line itself is a renewal line (`_renewal_line`, `:218-227`): `{n}. {name}：續藥，加 {pills} 顆，吃到 {M/D}` (「 顆」 only for tablets and capsules, 「吃到」 only when the last day moves; 「吃到 {YYYY/M/D}」 with the year when the new last day is in another year than today, ruling L2, test `test_a_renewal_into_another_year_names_the_year`) | no | yes |
+| `renew_check`, or a new card with a problem or unticked | 「（請在 App 檢查）」 | no | no |
+| `new` | none | yes | no |
+
+After the lines come `FOOTER_TEXT` and, when the list is first made, `OPEN_TEXT` (「這份清單保留 24 小時。/ This list
+stays open for 24 hours.」, with `LINE_PHOTO_SESSION_HOURS`; only with `open_text`, `:274-275`, which the fresh list
+after a partial press leaves out, part 5). The second message holds up to four buttons, LINE's limit for this
+message (`:276-282`): 「全部儲存 Save all」 when a `new` line can be saved, 「續藥 Renew」 when a `renew` line can be
+renewed, then always 「修改 Change items」 and 「全部刪除 Discard all」. Its text is `BUTTON_TEXT`
+「按「全部儲存」就會加入您的藥物清單。」, `RENEW_BUTTON_TEXT` 「按「續藥」會把新藥加到原本的藥，並延長服藥日。」, both on two lines,
+or `NOTHING_TEXT` when neither button is there (`:283-284`). The Renew button is a signed postback of its own,
+`action=line_photo_renew` (`RENEW_ACTION`, `:48`; `sign_renew` / `verify_renew`, `:170-176`, the same HMAC as the
+other three, `_signature`, `:134-136`). Pressing it is the patient's consent: the line above already says how many
+pills are added and the new last day.
+
+Two lists from `list_messages` with made-up medicines on 29 Nov (Task 4's preview, `task-4-report.md` in the build
+folder; the owner approved this wording on Telegram, 29 Nov 23:12):
+
+```
+我讀到 2 種藥：/ I read 2 medicines:
+1. Metformin：續藥，加 56 顆，吃到 12/28
+2. Amlodipine：1錠，一天 1 次（早上），28 天
+要修改的話，請打開 App 的掃描頁。/ To change them, open the Scan page in the app.
+這份清單保留 24 小時。/ This list stays open for 24 hours.
+[全部儲存 Save all] [續藥 Renew] [修改 Change items] [全部刪除 Discard all]
+
+我讀到 1 種藥：/ I read 1 medicine:
+1. Aspirin：1錠，一天 1 次（早上），14 天（療程已結束）
+要修改的話，請打開 App 的掃描頁。/ To change them, open the Scan page in the app.
+這份清單保留 24 小時。/ This list stays open for 24 hours.
+沒有可以直接儲存的藥，請打開 App 的掃描頁檢查。/ Nothing can be saved directly. Please check on the Scan page in the app.
+[修改 Change items] [全部刪除 Discard all]
+```
+
+### 5. What each button press does
+
+The webhook hands every postback to `line_photo.handle_save` first (`app/routers/api_notify.py:114`); only what is
+none of the four photo postbacks goes on to the dose confirmation handler. `handle_save` (`line_photo.py:555-637`)
+runs one transaction, locks the draft row (`FOR UPDATE OF d`, `:572-574`) and answers a finished session as before
+(`ALREADY_TEXT`, `GONE_TEXT`, `EXPIRED_TEXT`, `:579-584`).
+
+- **Change items** changes nothing and sends the patient to the app (`:585-586`), as since 14 Nov.
+- **Discard all** sets the draft `discarded` and clears its result; the patient's medicines are not touched
+  (`:587-591`).
+- **Save all** and **Renew** check consent again (`:592-593`), then take the patient's press lock,
+  `pg_advisory_xact_lock(PRESS_LOCK, u_id)` (`PRESS_LOCK = 4711`, `:51`, `:597`), held until the transaction ends,
+  so two presses of one patient (two photos of one bag pressed at once, two presses of one list) run one after the
+  other. `_press_drafts` (`:481-536`) then reads the patient's medicines locked `FOR UPDATE` in `med_id` order
+  (`:486`, `:471`) and sorts the stored paper again: a press acts on what each line is at the press.
+  - `repeated` and `same_bag` lines are named and **dropped** from the session (`_DROPPED`, `:111`; `:499-501`).
+  - Blocked and check lines are named with their reason and **kept** (`:502-504`): 「{name}（藥品已過期 / past its
+    date）」, 「{name}（療程已結束 / course ended）」, 「{name}（請在 App 檢查 / check in the app）」.
+  - A line for the other button is named and kept (`:505-508`): after Save all a renewal line gets
+    「{name}（等您按「續藥」/ waits for Renew）」, after Renew a new line 「{name}（等您按「全部儲存」/ waits for Save all）」.
+  - **Save all** inserts every `new` line through `insert_medication` (`:515-518`) and renews nothing.
+  - **Renew** calls `renew_medication(..., apply_way=False)` for every `renew` line (`:519-520`) and saves nothing
+    new. A refusal skips that line only: `same_bag` (renewed from this bag meanwhile, another photo or the Scan
+    page) is named 「（已在清單中 / already saved）」 and dropped; any other code is a check line, kept (`:521-526`).
+  - A body the medication model refuses is a check line, kept (`:510-514`).
+  - The answer starts with how many were saved (`SAVED_*`) or renewed (`RENEWED_TEXT`, `RENEWED_ONE_TEXT`,
+    `RENEWED_NONE_TEXT` 「沒有可以續藥的藥。/ Nothing to renew.」, `:71-73`), then the named lines, then
+    `LEFT_TEXT` 「還有 {n} 種藥等您在 App 的掃描頁檢查。」 counting only the lines that need the app (not those waiting
+    for a button), with `APP_LINK_URL/scan` when that is set (`:528-535`).
+- **What is left keeps the session open** (`:602-616`). The draft's result is cut down to the lines left
+  (`_remaining`, `:544-552`, which also keeps the paper's first count of medicines as `medicine_count`), the outcome
+  is `partial`, and nothing on it can be saved or renewed twice. In the same transaction the list is built again
+  from what is left, against the medicines as they are after this press's writes; when it has a Save all or a Renew
+  button (`_pressable`, `:539-541`) it is sent after the answer, so a line that now waits for a button always has
+  that button. Its count says only what is left ("I read 1 medicine" under a photo of two), and it leaves out the
+  sentence on how long the list stays open (`open_text=False`, `:612-613`; ruling L1, test
+  `test_the_open_sentence_can_be_left_out`). The earlier buttons stay valid.
+- **Nothing left** ends the session: status `saved`, outcome `saved` (Save all) or `renewed` (Renew), `:617-621`. A
+  second Renew on a list still open for other lines answers `RENEWED_NONE_TEXT` and what still waits, and adds no
+  pills (ledger ruling before Task 4; test `test_a_second_renew_press_adds_nothing`).
+- **A failure** rolls the whole press back and answers `SAVE_FAILED_TEXT` (Save all and Renew) or `PRESS_FAILED_TEXT`
+  (Change items and Discard all), `:568`, `:624-632`.
+
+Log outcomes of a press (`[LINE] photo save: <outcome>`, no names): `refused`, `already`, `gone`, `expired`,
+`change`, `discarded`, `consent`, `partial`, `saved`, `renewed`, `failed`.
+
+### 6. The two dates from the reader
+
+The reader (`app/services/ocr_service.py`) now tells the medicine's date from the prescription's (details in
+`docs/OCR.md`, "Two kinds of until date"):
+
+- `use_before` is only the medicine's own date (有效期限, 使用期限, 保存期限, 用藥期限; the prompt, `:71`).
+- `fill_by` is the prescription's date (處方期限, 調劑期限, 領藥期限, or a 有效期限 printed for the prescription;
+  `:72`). It is stored with the paper's facts (`prescription_meta.fill_by`, `scan.ts:595`) and no rule uses it.
+- `med_use_before` is a date printed on one medicine's own line (`ocr_service.py:84`, stored at `:472`).
+- A date equal to `fill_by` is the prescription's date read twice and is dropped from `use_before` (`:356-360`) and
+  from `med_use_before` (`:443-445`), so a fill-by date never blocks a medicine. On a medicine bag a 有效期限 is the
+  medicine's (`:114-115`).
+
+### 7. The Scan page's cards
+
+`frontend_source/src/pages/Scan.tsx` and `frontend_source/src/i18n.ts` (keys `scan.*`) as Task 6, its two fix
+rounds and Part 2 of the final fix wave left them (the rulings are in the build folder: `task-6-fix-1.md`, letters
+A to E; `task-6-fix-2.md`, letters G to J; `final-fix.md`, P1 to P5). Checked against the code on 30 Nov, while the
+re-review of Part 2 was still running. Functions and keys are named; their lines are not given.
+
+- **The list.** `readMedicines` reads `GET /api/medications`, keeps the rows that are not archived and makes each
+  one safe with `activeMedicineOf`. It answers no list (null) when the read fails (no login, a failed request, a
+  refusal, a body that is not a list), with the refusal's status and detail, and an empty list only for a list that
+  was read and is empty. It also gives the day each medicine was added (its `created_at`); the page keeps both
+  (`holdMedicines`).
+- **When the cards are sorted** with `sortDrafts`. When a scan or a LINE list loads (`showPaper`), first with the
+  list the page holds, then with the list read now; a failed read keeps the held list and the cards as they are.
+  An answer for a paper no longer on screen is dropped, and so is one that comes back after a save began (the
+  press raises the same load counter). After every change to a card, with the held list (`updateDraft` through
+  `sortCards`; also Add a medicine and Remove). Just before saving, with a list read then: no list read means no
+  save, and the page says why next to the button: `scan.notLoggedIn` for a 401, `scan.errors.consent_required` for
+  a 403 `consent_required`, else `scan.listUnread`. In practice the 403 is answered by the app's own terms gate
+  (`watchConsentRequired` in `App.tsx`), which replaces the page; nothing is posted either way. After the saves,
+  with the list read again.
+- **The guard before posting.** A ticked card (not saved) that the sort before saving unticked, whose kind
+  changed, or a renewal whose figures changed (`sameRenewal`: the medicine, the pills to add, the old pills, the old
+  and the new last day), is unticked; nothing is posted in that press and the page says `scan.listChanged`. Only
+  one renewal of a medicine is posted per press: a later ticked card that would renew the same medicine as an
+  earlier one is unticked, nothing is posted, and the page says `scan.oneRenewalEach` (`scan.listChanged` wins when
+  both apply). The page scrolls to the first such card.
+- **A token per card** (ruling P1, with the corrections made after Part 2's re-review). `tokenOf` keeps one token
+  per card, keyed by the paper's medicine object the card was made from. A card of a LINE list has a stable token,
+  `<the list's id>:<fingerprint>`, set when the list loads (`showPaper`). The id is the one in the server's answer
+  to `GET /api/line-drafts/{id}` (the id in the address only when the answer has none). The fingerprint
+  (`lineFingerprint`) is 16 hex characters worked out from the line's own fields as the reader gave them (the
+  name, strength, quantity, the usage text and the days), not from its place in the list and not from the card's
+  later edits. Two lines of one list with the same five fields would share it, so the k-th line with the same
+  fingerprint (k from 2, in the list's order) gets `<the list's id>:<fingerprint>#<k>`; the first keeps the token
+  without the suffix. So the same line carries the same token whenever the list is opened again, also after a LINE
+  press cut the stored list down to the lines left (`_remaining`), and the server refuses a renewal of a medicine
+  that this line already created or renewed. The suffix depends on the twins' order, but a press never removes an
+  earlier twin and keeps a later one: a later line with the same name and strength is `repeated`
+  (`scan_rules.py:400-408`) and every press drops it (`line_photo.py:499-501`), and two lines with no readable name
+  (which match no name, `scan_rules.py:248-249`) are never `repeated` and both stay kept for the app, in their
+  order. A camera scan's card gets a random token at its first post (`newToken`:
+  `crypto.randomUUID`, or the same form from `crypto.getRandomValues` where `randomUUID` is missing, as on plain
+  http on the home network), kept after. A card added by hand (`addBlankDraft`) gets a medicine object of its own,
+  so a random token of its own. `withToken` puts the token in `prescription_meta.scan_token` of both bodies. What
+  the server does with it: part 3.
+- **What each card says.** `repeated`: `scan.kindRepeated`; `same_bag`: `scan.kindSameBag`; `renew`:
+  `scan.kindRenew`; `renew_check`: `scan.kindRenewCheck`, or `scan.renewPickFirst` while several medicines match
+  and none is picked; `ended`: `scan.blockEnded` (`scan.blockEndedRenew` on a renewal card); `expired`:
+  `scan.blockExpired`. The tick box is disabled for `repeated`, `same_bag`, every block and an unpicked
+  several-match card. Amber with the warning icon is only for `repeated`, `same_bag` and the two blocks. The renew,
+  check-first and pick-first notices are blue with an information icon, and those cards are not faded while
+  unticked. A blocked renewal card stays faded and has no blue invitation sentence: its blue box keeps only the
+  figures and the refill line, and the amber block text is its notice.
+- **A renewal card.** The tick is labelled `scan.renewTick` and is never set by the page. The last-day field is
+  hidden (the days field stays); the amount field is labelled `scan.renewBagPills` for tablets and capsules, else
+  `scan.renewBagDoses`. The blue box shows `scan.renewPills` or `scan.renewDoses` (old + added → new),
+  `scan.renewLastDay` when the renewal gives a new last day, and `scan.lastRefill`, the day of the newest row of
+  `GET /api/medications/{id}/supply` (`api_medications.py:820-821`; `lastRefillDay`). For a medicine with no refill
+  record it shows `scan.addedOn` (「加入日期：{{date}}」), the day the medicine was added (ruling P5). A check-first
+  card also shows `scan.renewChange` lines (`renewalChanges`) for what the confirmed renewal really replaces when
+  it differs: the strength (only when the card has one), the dose form, the amount each time, one line for when to
+  take it (the as-needed mark with the dose times and meal marks; a card with no dose time keeps the stored ones),
+  and the two limits as the confirmation writes them (ruling P4): `medications.minGapHours` (the gap in hours) and
+  `medications.maxDaily`, with `scan.limitDefault` (「依服用時間計算」) for the default. The new limit is the number
+  the card states; with none, the default when the way of taking changes (the card has dose times whose clock
+  times differ from the stored ones, worked out with a copy of the server's four preset dose times, `PRESET_TIMES`,
+  or the as-needed mark differs); else the stored limit, and then no line. `scan.renewDaysKept` is added for a
+  medicine taken only on some weekdays. With several matches a select (`scan.renewWhich`) sets which medicine the
+  bag is for.
+- **Saving.** A ticked `new` card posts `medicationPayload` to `POST /api/medications`; a ticked `renew` card posts
+  `renewalPayload` to `POST /api/medications/{id}/renew`; a confirmed `renew_check` card adds `?apply_way=true`.
+  Both carry the card's token. What a post hears back:
+  - OK: the card is saved.
+  - 409 `same_bag` on a renewal: the card is *settled* (`isSettled`), not failed: unticked, and it says
+    `scan.renewSameBag` until the sort makes it a `same_bag` card, whose amber notice then says it (unless the read
+    after the loop shows that its own token is on the medicine; then it is saved, below).
+  - Any other refusal, no answer or a 5xx: the card is failed, with the page's own words (`saveErrorKey`). A
+    renewal's tick is cleared, so it is never posted again by itself; a new card keeps its tick.
+  - After the loop the list is read again (`readMedicines`). The token is looked at first (`savedByToken`,
+    `storedByToken`): a card posted in this press that did not answer OK, a 409 `same_bag` included, or a card
+    that failed earlier, whose token is now on its own medicine (for a renewal the medicine it renews, for a new
+    card a medicine of the same name) was stored after all: it becomes saved (ruling P2, which replaced Task 6's
+    G.3). The same check runs on the list read just before saving, for the cards that failed earlier, before the
+    guard compares the cards: a dropped connection loses the answer and the read after it together, and the next
+    press finds out. Such a card goes back to what it sent: the page keeps a copy of each card as it was posted
+    when the post may have stored it (an OK answer, no answer or a 5xx; a refusal stored nothing), and that copy
+    is shown as saved. When the patient edited the card after that post, the card also says `scan.savedAsSent`
+    (「這個藥已經儲存了，內容是第一次送出時的樣子。您之後的修改沒有儲存；要修改請到「我的藥物」。」), so no edit that was
+    never stored is shown as saved. Then the cards are sorted with that list, and
+    the refill day of every medicine a renewal was posted to is asked again (`forgetRefills`; the refill days are
+    also cleared when a paper loads). Only when this list cannot be read does a renewal with no answer or a 5xx
+    say `scan.renewUnknown`, which asks the patient to check the pills and the last refill day before ticking
+    again. A renewal ticked again posts the same token, so a first post that was stored after all is refused as
+    the same bag.
+  - While any card is failed, the page says `scan.someFailed` next to the button and does not show the green
+    "all added" box.
+- **A LINE list opened in the app** is finished (`POST /api/line-drafts/{id}/saved`) when `listDone` holds: some
+  card is saved or settled, no card is failed, no ticked card is left unsaved, and no renewal card waits for a tick
+  (`waitsForTick`: a `renew` or `renew_check` card that is not blocked, not saved and not settled). It is checked
+  after a press, and after a card is removed or unticked (`finishIfAllSaved`). When renewal cards wait, the green
+  box says `scan.renewalsWaiting` (「還有 {{count}} 個藥可以續藥，等您勾選。」). This is ruling P3: it took back the
+  earlier call that a list was finished while a renewal card was never ticked, because LINE's Renew then answered
+  "Already saved" for a renewal that never happened.
+- **A hint removed.** `scan.courseEnded`, which invited clearing a passed last day, is gone in both languages
+  (ruling E.1): a past last day always has the `ended` block once the cards are sorted (a page left open past
+  midnight is sorted again at the next change and before saving), and no hint shows under the last-day field of a
+  repeated, same-bag or blocked card. Emptying the last-day field by hand still lifts the `ended` block of a new
+  card (the owner's decision 3 in `HANDOFF.md` section 20).
+
+### 8. Tests and what is not done
+
+| Tests | What they hold |
+|---|---|
+| `tests/test_scan_rules.py`, `tests/scan_parity.json` (83 cases on 30 Nov), `frontend_source/tests/scan.unit.ts` (61 rule tests) | The kinds, blocks and renewals; both twins equal; R1 (`test_r1_corrected_an_unread_strength_never_makes_a_read_one_repeated`) and R2 |
+| `tests/test_medication_renew.py` | `renew_medication` and the route: refusals, plain and `apply_way`, the limits under `apply_way` (S1), the token (S2), the 10 000-pill bound (`test_a_renewal_of_ten_thousand_pills_or_more_is_refused`), the dose rows |
+| `tests/test_line_photo_receive.py` | The list: marks, renewal line, buttons (`test_a_renewal_line_and_four_buttons`, `test_marks_for_every_blocked_kind`), the year (`test_a_renewal_into_another_year_names_the_year`), the open sentence (`test_the_open_sentence_can_be_left_out`), a stated limit (`test_a_limit_the_paper_states_again_is_read_from_the_medicine`) |
+| `tests/test_line_photo_save.py` | The presses: `test_save_all_renews_nothing`, `test_renew_renews_and_leaves_the_new_ones`, `test_only_the_plain_renewal_of_four_is_renewed`, `test_two_photos_of_one_bag_saved_at_the_same_moment_save_once`, `test_an_unread_strength_between_two_read_ones_never_drops_a_read_one`, the fresh list (`test_the_fresh_list_is_read_after_the_press_writes`). Its fake database deletes and inserts dose rows as PostgreSQL does and keeps the two limits of a saved medicine (`test_a_saved_medicine_keeps_its_limits_for_the_next_read`) |
+| `tests/test_ocr_service.py` | The two dates |
+| `frontend_source/tests/scan.spec.ts` | The Scan page's cards (64 tests after the page's last change, `task-6-report.md`, "Occurrence number") |
+
+Not done: no real photo of a medicine bag read with the new code (the running app was rebuilt
+on 30 Nov 02:32 and tested on LINE with made-up sample lists). semgrep was run on 30 Nov over the
+17 changed or new code and config files of the working tree, with metrics off: 11 findings, none needs a fix (the
+triage is in `HANDOFF.md` section 20). How to test by hand, and the owner's decisions: `HANDOFF.md` section 20.
+
+## Update of 14 Nov 2026: one photo is one session
+
+This part is newer than the rest of the document. Where the steps and code excerpts below say something else, this
+part is right (not committed when it was written; branch `version-4-competition`).
+
+1. **The list on LINE has up to three buttons** (since 29 Nov up to four: 「續藥 Renew」 comes after Save all, see the
+   first section). 「全部儲存 Save all」 (only when something can be saved),
+   「修改 Change items」 and 「全部刪除 Discard all」. The list also says how long it stays open:
+   `LINE_PHOTO_SESSION_HOURS`, 24 by default. A list of one medicine now says "1 medicine".
+   **Change items** changes nothing by itself. The bot answers with a second message that sends the patient to the
+   app: 「要修改這份清單，請打開 App。首頁會出現「LINE 傳來的新藥」，按「現在檢查」就可以修改、新增或移除藥物，再儲存。」.
+   The same message also names the fallback: the Scan page's "From LINE" row. When `APP_LINK_URL` is set, the
+   answer also has a button 「打開 App Open the app」 that opens the Scan page with this list. A phone that is not
+   logged in there (LINE's own browser usually is not) logs in first and lands on the dashboard, where the pop-up
+   offers that same list. On a finished session Change items answers like the other buttons (see 6).
+2. **The dashboard announces it.** After login, when a list waits, a small pop-up says how many medicines on
+   the LINE list wait to be checked and how much time is left. 「現在檢查 Review now」 opens the Scan page with the list open; 「稍後 Later」
+   hides the pop-up for this browser session (the list still waits on the Scan page).
+3. **The Scan page is the review page.** While a LINE list is open, each card has a Remove button, there is
+   「新增一種藥 Add a medicine」 for one the photo missed, the time left is shown, and every field can be changed as
+   before. Saving the cards ends the session.
+4. **Discard all** (LINE, or the Scan page after one confirmation) ends the session without saving anything
+   more. It only drops this list and its OCR result. The medicines the patient already has, including ones saved
+   from this list by an earlier Save all, are never deleted or changed, and the answer says so: 「已刪除這份清單。
+   已經儲存的藥不受影響。」.
+5. **Save all on LINE keeps the left-out medicines.** If some medicines need a check in the app, the ready ones
+   are saved, the answer says how many still wait, and the session stays open so the pop-up and the Scan page
+   still offer them. The draft then keeps only the medicines still to check, so a second press or a save in the
+   app can never store the others twice. If nothing is left out, the session ends as before. (Since 29 Nov the
+   same holds for Renew, lines waiting for the other button are kept too, and the list as it is now follows the
+   answer when it has a button: first section, part 5.)
+6. **After the end, the LINE buttons do nothing.** Saved: 「已經儲存過了。」. Discarded: 「這份清單已刪除。」. Timed
+   out: 「這份清單已過期，請重新傳送照片。」.
+
+| What | Where |
+|---|---|
+| Buttons, texts, the postbacks (four since 29 Nov) | `app/services/line_photo.py` (`list_messages`, `sign_change`, `verify_change`, `change_messages`, `sign_discard`, `verify_discard`, `sign_renew`, `verify_renew`, `handle_save`, `_press_drafts` (was `_save_drafts` until 29 Nov), `_remaining`) |
+| Status `discarded` | `sql/init.sql` (`line_photo_draft_status_check`) |
+| `expires_at` in the answers, `POST /api/line-drafts/{id}/discard` | `app/routers/api_line_drafts.py` |
+| Settings | `LINE_PHOTO_SESSION_HOURS`, `APP_LINK_URL` in `app/config.py` and `.env.example` |
+| Pop-up | `frontend_source/src/components/LineDraftPopup.tsx`, rendered by `components/Layout.tsx` on `/dashboard` |
+| Review page | `frontend_source/src/pages/Scan.tsx` (`?line=<id>`, Remove, Add a medicine, Discard all), `src/lib/line-drafts.ts` (also keeps the list a logged-out link asked for) |
+| Log outcomes of a button press | `refused`, `already`, `gone`, `expired`, `consent`, `change`, `discarded`, `partial`, `saved`, `failed` (since 29 Nov also `renewed`) |
+
+`APP_LINK_URL` is the address the patient's phone opens the web app at. Since 15 Nov 2026 it is the tunnel's
+second hostname, `https://medcareplus.ferexpro.my.id`, which works from any network, lets the phone's camera work
+and sits behind Cloudflare Access: [web-app-over-tunnel.md](web-app-over-tunnel.md). A LAN address
+(`http://<this PC's address>:8080`, never 8001, the robot's port) also works, but only on the home network and
+without the camera. Empty means the answer to Change items has no button, only the words.
+
+**Tried on a real LINE account (14 and 15 Nov):** two sample lists with made-up medicines were pushed to the one
+linked patient account through the outbox, each marked as a test. The first (old code still running) showed the
+list and two buttons. The second (after the rebuild) was a real `pending` draft, so the three buttons and the
+dashboard pop-up worked as after a real photo. A real photo sent by the patient was not part of these two.
+
+### Real photos, 15 Nov 2026: what was tested and what the log showed
+
+The user sent three photos of one hospital medicine bag (one medicine, once a day after breakfast, 14 days) from
+the linked LINE account, at 18:03, 18:04 and 18:06 Taipei. In the first the bag's dates were readable; in the
+second the name and the dates were covered. No name, no medicine and no OCR text is written here.
+
+| What happened | App log line |
+|---|---|
+| Each photo arrived and was read | `[LINE] webhook event: message`, then `[OCR] Gemini pass: ...`, then `[LINE] photo: read` (three times) |
+| The list was opened in the app | `GET /api/line-drafts`, `GET /api/line-drafts/<id>`, `GET /api/medications` |
+| Discard all pressed on LINE | `[LINE] webhook event: postback`, `[LINE] photo save: discarded` |
+| Discard all pressed in the app | `POST /api/line-drafts/<id>/discard` 200 |
+| A button pressed on a list already discarded | `[LINE] photo save: gone` (twice) |
+
+All four drafts of the day (the sample and the three photos) ended `discarded` with `result` empty, as designed.
+That also means the OCR's reading of these photos cannot be looked up afterwards: a discard erases it.
+
+**Photo 1 had no Save all button, and that is right.** The bag was dispensed on 30 Oct for 14 days, so the course's
+last day is 12 Nov. On 15 Nov that is past, so the medicine is marked 「（請在 App 檢查）」, nothing is ready to
+save, and the list has only Change items and Discard all. (Since 29 Nov such a line is marked 「（療程已結束）」
+instead, and on the Scan page its card cannot be ticked either: the `ended` block of the first section.)
+
+**Photo 2 showed the last day 28 Nov 2026, a date that is not on the paper.** It is worked out, not read. With the
+dispensing date covered, the course starts today: 15 Nov + 14 days - 1 = 28 Nov. That medicine is ready to save,
+so its list has all three buttons.
+
+### How the last day of a course is worked out
+
+The Scan page and LINE use the same rule (`frontend_source/src/lib/scan.ts:166-197` and its Python twin
+`app/services/scan_rules.py:167-195`, held equal by `tests/scan_parity.json`; between the two functions, since
+29 Nov, sit `use_before_of` and `blocking_use_before` of the first section):
+
+```python
+def course_start(result: dict, today: str) -> str:
+    for date in (result.get("date_dispensed"), result.get("visit_date")):
+        if date and _is_iso(date):
+            return date
+    return today
+
+
+def last_day_for(start: str, days, use_before=None) -> str:
+    if days and days > 0:
+        return _add_days(start, days - 1)
+    return use_before if use_before and _is_iso(use_before) else ""
+```
+
+1. **The first day** is the dispensing date; without one, the visit date; without either, **today**.
+2. **The last day** is the first day + the number of days - 1. Only when the paper gives no number of days is the
+   printed use-before date used; with neither there is no last day.
+3. **A last day before today** means the course has ended by the paper. Since 29 Nov this is the `ended` block
+   (`scan_rules.py:440-443`): on LINE the line gets 「（療程已結束）」 and no button saves it; on the Scan page the
+   card cannot be ticked until the days or the last day are corrected (its problem is still `lastDayPast`,
+   `scan_rules.py:477-478`). Before 29 Nov the line got 「（請在 App 檢查）」 and the patient could tick the card in
+   the app.
+
+Checked on 15 Nov with a made-up medicine (14 days) in the running app, `today` 2026-11-15:
+
+| Dates on the paper | First day | Last day | Ticked | Problem |
+|---|---|---|---|---|
+| dispensed 2026-10-30 | 2026-10-30 | 2026-11-12 | no | `lastDayPast` (since 29 Nov also the `ended` block) |
+| none readable | 2026-11-15 (today) | 2026-11-28 | yes | none |
+
+**Open question for the user (asked 15 Nov, not answered yet):** when no date can be read, should the course still
+start today? The other choices discussed: leave the last day empty, or have the patient pick the first day. A
+change has to be made in `scan.ts` and `scan_rules.py` together, with the golden file regenerated.
 
 ## What it does
 
-A patient takes a photo of a medicine bag or prescription and sends it to the LINE bot in a one-to-one chat. The server checks who sent it, reads the photo with the same OCR (text reading) service as the Scan page, and answers with a numbered list of the medicines it found. Under the list there is a button 「全部儲存 Save all」. When the patient presses it, the server saves the same medicines the Scan page would save, once, in one database transaction. Medicines that are already on the list, or that have a problem, are skipped and named in the answer. The photo itself is never stored; only the OCR result is kept, for 24 hours, and the Scan page also shows it as a "From LINE" row that opens into the usual cards.
+A patient takes a photo of a medicine bag or prescription and sends it to the LINE bot in a one-to-one chat. The server checks who sent it, reads the photo with the same OCR (text reading) service as the Scan page, and answers with a numbered list of the medicines it found. Under the list there is a button 「全部儲存 Save all」. When the patient presses it, the server saves the same medicines the Scan page would save, once, in one database transaction. Medicines that are already on the list, or that have a problem, are skipped and named in the answer. (Replaced on 29 Nov: a medicine already on the list is no longer skipped as a duplicate. A new bag of it is a renewal with its own button 「續藥 Renew」; the same bag again, a medicine printed twice, an expired medicine and an ended course are not stored. See the first section.) The photo itself is never stored; only the OCR result is kept, for 24 hours, and the Scan page also shows it as a "From LINE" row that opens into the usual cards.
 
 ## The flow
 
@@ -30,22 +558,22 @@ Every answer the patient sees is a LINE text. The exact texts are copied from `a
     - The photo cannot be read (codes `invalid_image`, `ocr_no_prescription_text`, `ocr_incomplete_schedule`): `UNREADABLE_TEXT` (outcome `unreadable`).
     - Any other OCR error, a timeout, or a crash in the reader: `BUSY_TEXT` (outcome `busy`).
     - Anything else that goes wrong (for example the database): `BUSY_TEXT` (outcome `error`). If even that answer fails, it is only logged.
-12. **The list.** The result is stored in the draft (status `pending`) and the list is sent. It starts with 「我讀到 N 種藥：/ I read N medicines:」, then one numbered line per medicine (name, amount, times a day, days). A medicine that is already on the patient's list gets 「（已在清單中）」 after it; one with a problem (or a course that already ended) gets 「（請在 App 檢查）」. The last line is `FOOTER_TEXT`: 「要修改的話，請打開 App 的掃描頁。/ To change them, open the Scan page in the app.」.
+12. **The list.** The result is stored in the draft (status `pending`) and the list is sent. It starts with 「我讀到 N 種藥：/ I read N medicines:」, then one numbered line per medicine (name, amount, times a day, days). A medicine that is already on the patient's list gets 「（已在清單中）」 after it; one with a problem (or a course that already ended) gets 「（請在 App 檢查）」 (replaced on 29 Nov: the marks, the renewal line and the Renew button are in the first section, part 4; 「（已在清單中）」 now means the same bag). The last line is `FOOTER_TEXT`: 「要修改的話，請打開 App 的掃描頁。/ To change them, open the Scan page in the app.」.
     - If at least one medicine can be saved, a second message has the text 「按「全部儲存」就會加入您的藥物清單。」 and the button 「全部儲存 Save all」.
-    - If nothing can be saved, the second message is `NOTHING_TEXT`: 「沒有可以直接儲存的藥，請打開 App 的掃描頁檢查。/ Nothing can be saved directly. Please check on the Scan page in the app.」 and there is no button.
+    - If nothing can be saved, the second message is `NOTHING_TEXT`: 「沒有可以直接儲存的藥，請打開 App 的掃描頁檢查。/ Nothing can be saved directly. Please check on the Scan page in the app.」 and there is no button. (Since 14 Nov Change items and Discard all are always there, and since 29 Nov Renew when a line can be renewed: first section, part 4.)
 13. **The patient presses Save all.** LINE sends a postback. The webhook first gives it to `line_photo.handle_save`. If the data is not a signed Save all postback (for example a family member's dose confirmation button, or tampered data), `handle_save` returns nothing and the postback goes on to the dose confirmation handler.
 14. **Save all checks, in one transaction with the draft row locked:**
     - The draft does not exist, or the person who pressed is not the draft's owner, or the owner account is no longer active: `EXPIRED_TEXT`: 「這份清單已過期，請重新傳送照片。/ This list has expired. Please send the photo again.」 (outcome `refused`; answered straight back with the reply token).
     - Already saved: `ALREADY_TEXT`: 「已經儲存過了。/ Already saved.」 (outcome `already`). This is what a second press gets.
     - Not `pending`, or older than 24 hours: `EXPIRED_TEXT` (outcome `expired`).
     - Consent no longer current: `CONSENT_TEXT` (outcome `consent`).
-15. **Saving.** The server rebuilds the Scan page's cards from the stored OCR result (`scan_rules`), skips duplicates and problems, and inserts each remaining medicine with the same function the Scan page's save uses (`insert_medication`). The draft becomes `saved`. The answer is one head line and one line per skipped medicine:
+15. **Saving** (replaced on 29 Nov by the first section, part 5: Save all and Renew sort the paper again at the press; nothing is skipped as a duplicate by its name any more). The server rebuilds the Scan page's cards from the stored OCR result (`scan_rules`), skips duplicates and problems, and inserts each remaining medicine with the same function the Scan page's save uses (`insert_medication`). The draft becomes `saved`. The answer is one head line and one line per skipped medicine:
     - 0 saved: 「沒有新的藥需要儲存。/ Nothing new to save.」; 1 saved: 「已儲存 1 種藥。/ Saved 1 medicine.」; more: 「已儲存 {n} 種藥。/ Saved {n} medicines.」 with the number.
     - A skipped duplicate: 「{name}（已在清單中 / already saved）」; a skipped problem: 「{name}（請在 App 檢查 / check in the app）」 (`{name}` is the medicine's name).
     - If anything fails, everything of this press is rolled back and the patient gets `SAVE_FAILED_TEXT`: 「儲存失敗，請在 App 的掃描頁再試一次。/ Couldn't save. Please try again on the Scan page in the app.」 (outcome `failed`).
 16. **How answers are sent.** Every answer that belongs to a patient goes into `notification_outbox` with kind `line_photo` and priority 1. The outbox dispatcher uses the free reply token while it is fresh (50 seconds after the webhook received the event), otherwise it pushes the message.
 17. **A restart in the middle.** At start-up, `sweep_stale` finds drafts still `reading` 3 minutes after the photo came. Nothing will finish them, so they become `failed` (`interrupted`) and the patient gets `BUSY_TEXT` by push (only when the account still has a LINE id).
-18. **The Scan page.** The page lists the patient's own `pending` drafts that are less than 24 hours old as rows "來自 LINE：N 種藥，HH:MM" / "From LINE: N medicines, HH:MM" with an Open button. Open fills the usual cards from the stored result (no photo is shown). When every ticked card saves, the page marks the draft `saved`, so the LINE button then answers `ALREADY_TEXT`. If the draft can no longer be opened, the page says 「這張 LINE 照片已無法開啟，可能已過期或已加入。」 / "This LINE photo can no longer be opened. It may have expired or been saved already."
+18. **The Scan page.** The page lists the patient's own `pending` drafts that are less than 24 hours old as rows "來自 LINE：N 種藥，HH:MM" / "From LINE: N medicines, HH:MM" with an Open button. Open fills the usual cards from the stored result (no photo is shown). When every ticked card saves, the page marks the draft `saved`, so the LINE button then answers `ALREADY_TEXT` (since 29 Nov the rule is `listDone`: a renewal refused as the same bag counts as settled, and a renewal card still waiting for a tick keeps the list open; first section, part 7). If the draft can no longer be opened, the page says 「這張 LINE 照片已無法開啟，可能已過期或已加入。」 / "This LINE photo can no longer be opened. It may have expired or been saved already."
 19. **Export and clean-up.** The account export includes `line_photo_draft`. Every night at 03:30, and after a restore, drafts past their 24 hours are deleted.
 
 ## Diagram
@@ -93,7 +621,13 @@ flowchart TD
     T[Nightly 03:30] --> U[Delete drafts past 24 h]
 ```
 
+The diagram shows the flow of 8 Nov. The buttons of 14 Nov and 29 Nov (Change items, Discard all, Renew) and what
+each press does are in the first two sections.
+
 ## The code that runs it
+
+The excerpts below are the code of 8 Nov (`e96ecf6`). Where an excerpt is marked "Replaced on 29 Nov", that code is
+gone; the first section names the code that runs now.
 
 ### Step 1: the webhook checks LINE's signature
 
@@ -501,6 +1035,8 @@ def list_messages(result: dict, today: str, active_names: list[str], draft_id: s
 
 `list_messages` builds the same drafts as the Scan page (`scan_rules.draft_from` and `mark_duplicates`), marks duplicates and problems, and adds the Save all button only when something can be saved.
 
+**Replaced on 29 Nov.** `mark_duplicates` and `_active_names` are gone: `list_messages` now takes the patient's medicines (`_active_medicines`), sorts with `scan_rules.sort_drafts` and marks each line with `_mark` (first section, part 4).
+
 ### The signed Save all button (`sign_save` and `verify_save`)
 
 `app/services/line_photo.py:90-96`
@@ -617,6 +1153,8 @@ async def _save_drafts(conn, u_id: int, result: dict) -> str:
 
 For each medicine: a duplicate or a draft with a problem is skipped and named; otherwise the Scan page's request body is built (`scan_rules.medication_payload`), checked by the same `MedicationPayload` model as `POST /api/medications`, and inserted.
 
+**Replaced on 29 Nov.** `_save_drafts` is now `_press_drafts`, shared by Save all and Renew; it sorts with `sort_drafts` against the medicines locked at the press, and Renew calls `renew_medication` (first section, parts 3 and 5).
+
 `app/services/line_photo.py:393-406`
 
 ```python
@@ -669,6 +1207,8 @@ def mark_duplicates(drafts: list[dict], active_names: list[str]) -> list[dict]:
 ```
 
 `scan_rules.py` is a line-by-line Python copy of `frontend_source/src/lib/scan.ts`. `mark_duplicates` compares names the way the page does (same letters after Unicode normalising, ignoring case, spaces and dots). `draft_problem` (`scan_rules.py:241-266`) and `medication_payload` (`scan_rules.py:288-338`) are the page's checks and its save body.
+
+**Replaced on 29 Nov.** `mark_duplicates` is gone; `sort_drafts` (`scan_rules.py:393-451`) gives every card its kind and block. On 30 Nov `draft_problem` is at `scan_rules.py:454-479`, `card_problem` at `:482-484` and `medication_payload` at `:506-557`.
 
 The insert itself is shared with the Scan page's save (`app/routers/api_medications.py:440-454`):
 
@@ -819,7 +1359,7 @@ async def mark_saved(draft_id: uuid.UUID, user: dict = Depends(get_consented_use
 
 All three routes need current consent (`get_consented_user`) and only ever see the caller's own `pending` drafts that are less than 24 hours old. Another person's draft is a 404.
 
-The page (`frontend_source/src/pages/Scan.tsx:653-671`):
+The page (`frontend_source/src/pages/Scan.tsx`, the block of the "From LINE" rows):
 
 ```tsx
       {/* Medicine photos sent on LINE, read and waiting */}
@@ -843,7 +1383,7 @@ The page (`frontend_source/src/pages/Scan.tsx:653-671`):
       )}
 ```
 
-`frontend_source/src/pages/Scan.tsx:203-221`
+`frontend_source/src/pages/Scan.tsx`, `openLineDraft`
 
 ```tsx
   const openLineDraft = async (id: string) => {
@@ -867,7 +1407,7 @@ The page (`frontend_source/src/pages/Scan.tsx:653-671`):
       if (existing.length > 0) setDrafts((current) => markDuplicates(current, existing));
 ```
 
-`frontend_source/src/pages/Scan.tsx:302-315`
+`frontend_source/src/pages/Scan.tsx`, the block of `addSelected` that marks the LINE list saved (since 29 Nov in `finishLineDraft`)
 
 ```tsx
     // A LINE list is marked saved only when every ticked card saved; a failed card keeps it for another try.
@@ -887,6 +1427,8 @@ The page (`frontend_source/src/pages/Scan.tsx:653-671`):
 ```
 
 Each waiting draft is a green row with an Open button. Open fills the same cards a fresh scan gives. Only when every ticked card saved is the draft marked `saved`; a failed card keeps the row for another try.
+
+**Replaced on 29 Nov.** `activeMedicineNames` and `markDuplicates` are gone: Open sorts the cards with `sortDrafts` against the patient's medicines (`readMedicines`), and the draft is marked `saved` only when `listDone` holds: something saved or settled as the same bag, no card failed, no ticked card unsaved and no renewal card waiting for a tick (first section, part 7).
 
 ### Step 19: export and nightly clean-up
 
@@ -944,7 +1486,7 @@ async def run_retention(conn) -> None:
 // 'the golden file matches scan.ts' in scan.unit.ts. Fixtures as in scan.unit.ts (made-up names and numbers).
 ```
 
-The generator runs the real `scan.ts` on fixed test cases and writes the drafts, problems and save bodies to `tests/scan_parity.json`. `tests/test_scan_rules.py` checks that `scan_rules.py` gives the same answers, and `frontend_source/tests/scan.unit.ts` checks that the file still matches `scan.ts`. So if someone changes only one side, a test fails. **Rule:** change `scan.ts` and `scan_rules.py` together, then run `cd frontend_source; node --experimental-strip-types tests/scan_parity.gen.ts`.
+The generator runs the real `scan.ts` on fixed test cases and writes the drafts, problems and save bodies to `tests/scan_parity.json`. `tests/test_scan_rules.py` checks that `scan_rules.py` gives the same answers, and `frontend_source/tests/scan.unit.ts` checks that the file still matches `scan.ts`. So if someone changes only one side, a test fails. **Rule:** change `scan.ts` and `scan_rules.py` together, then run `cd frontend_source; node --experimental-strip-types tests/scan_parity.gen.ts`. On 30 Nov the file has 83 cases; each case's `expected` holds the sorted cards (with their kinds and blocks), their problems, the save bodies, the renewal bodies and the cards sorted a second time after the case's `edits` (`resorted`), with the patient's medicines of the case in `active_medicines`.
 
 ## Settings
 
@@ -982,7 +1524,7 @@ The feature never logs LINE user ids, reply tokens, message ids, OCR text or med
 | `[LINE] photo: <outcome>` | One line per photo (`line_photo.py:80`). Outcomes: `ignored`, `family`, `not_linked`, `shared_line_id`, `consent`, `duplicate`, `too_many`, `external`, `too_large`, `download_failed`, `unreadable`, `busy`, `read`. |
 | `[LINE] photo: error (<ErrorClass>)` | Unexpected failure while reading; the patient got `BUSY_TEXT` (`line_photo.py:257`). |
 | `[LINE] photo: error (<ErrorClass>), not answered (<ErrorClass>)` | The busy answer failed too (`line_photo.py:255`). |
-| `[LINE] photo save: <outcome>` | One line per Save all press (`line_photo.py:331`). Outcomes: `refused`, `already`, `expired`, `consent`, `saved`. |
+| `[LINE] photo save: <outcome>` | One line per Save all press (`line_photo.py:331`). Outcomes: `refused`, `already`, `expired`, `consent`, `saved` (the outcomes since 29 Nov, Renew's `renewed` among them, are in the first section, part 5). |
 | `[LINE] photo save: failed (<ErrorClass>)` | Save all rolled back (`line_photo.py:394`). |
 | `[LINE] photo: <n> interrupted reads marked failed` | At every start (`line_photo.py:318`). |
 | `[LINE] photo: the start-up sweep failed (<ErrorClass>)` | The sweep itself failed (`main.py:67`). |
@@ -1029,6 +1571,7 @@ On 9 Nov 2026 at `e96ecf6` this gave `94 passed`. Some tests in these files:
 
 ```powershell
 node --experimental-strip-types --test tests/scan.unit.ts      # scan.ts and the golden file agree
+                                                                # (in Git Bash on this PC add --test-isolation=none)
 npx playwright test tests/scan.spec.ts                          # includes 'a LINE list shows and opens into cards',
                                                                 # 'saving every card marks the LINE list saved',
                                                                 # 'a failed card keeps the LINE list'

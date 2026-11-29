@@ -24,12 +24,12 @@ LEGACY_KEYS = {
     "instructions", "warning", "pill_description", "intake_time_label", "clinical_uses", "manufacturer",
     "hospital", "prescription_no", "use_before", "physician", "pharmacist", "patient_name", "date_dispensed",
 }
-RESULT_KEYS = LEGACY_KEYS | {"pharmacy", "visit_date", "document_type", "medications"}
+RESULT_KEYS = LEGACY_KEYS | {"pharmacy", "visit_date", "document_type", "fill_by", "medications"}
 MEDICINE_KEYS = {
     "med_name", "dosage", "quantity", "pill_count", "unit", "frequency_text", "instructions", "times_per_day",
     "max_per_day", "interval_hours", "days", "amount_each_intake", "units_per_dose", "form", "dose_form", "as_needed",
     "schedule_time", "schedule_source", "stock", "total_intake", "intake_time_label", "warning", "pill_description",
-    "clinical_uses", "manufacturer",
+    "clinical_uses", "manufacturer", "med_use_before",
 }
 
 
@@ -567,6 +567,112 @@ def test_dates_are_iso_and_implausible_ones_dropped(monkeypatch, dispensed, expe
 def test_a_printed_expiry_after_dispensing_is_kept_as_iso(monkeypatch):
     result = _scan(monkeypatch, _receipt_answer(use_before="116年03月31日"))
     assert result["use_before"] == "2027-03-31"
+
+
+# ── the medicine's date apart from the prescription's ──
+# 處方期限 says how long the pharmacy may fill the prescription; 有效期限 on a bag says until when the medicine may be
+# used. Other code blocks a medicine whose own date has passed, so the two are read into different fields.
+
+def test_a_prescription_fill_by_date_is_not_the_medicine_s_date(monkeypatch):
+    result = _scan(monkeypatch, _receipt_answer(document_type="prescription", fill_by="1151005", use_before="N/A"))
+    assert result["fill_by"] == "2026-10-05"
+    assert result["use_before"] == "N/A"
+    assert all(med["med_use_before"] == "N/A" for med in result["medications"])
+
+
+def test_a_numeric_fill_by_date_is_read_as_text(monkeypatch):
+    assert _scan(monkeypatch, _receipt_answer(fill_by=1151005))["fill_by"] == "2026-10-05"
+
+
+def test_the_medicine_s_own_date_stays_use_before(monkeypatch):
+    result = _scan(monkeypatch, _receipt_answer(document_type="medicine_bag", use_before="116年03月31日",
+                                                fill_by="N/A"))
+    assert result["use_before"] == "2027-03-31"
+    assert result["fill_by"] == "N/A"
+
+
+def test_a_date_on_a_medicine_s_own_line_belongs_to_that_medicine(monkeypatch):
+    answer = _receipt_answer(use_before="N/A")
+    answer["medications"][1]["use_before"] = "116/03/31"
+    result = _scan(monkeypatch, answer)
+    assert [med["med_use_before"] for med in result["medications"]] == ["N/A", "2027-03-31", "N/A"]
+    # The top level keeps the paper's date; the first medicine's own date never lands there.
+    assert result["use_before"] == "N/A" and "med_use_before" not in result
+
+
+def test_the_first_medicine_s_date_never_replaces_the_paper_s(monkeypatch):
+    answer = _receipt_answer(use_before="116年06月30日")
+    answer["medications"][0]["use_before"] = "116/03/31"
+    result = _scan(monkeypatch, answer)
+    assert result["use_before"] == "2027-06-30"
+    assert result["medications"][0]["med_use_before"] == "2027-03-31"
+
+
+@pytest.mark.parametrize("copied", ["1150928", "1150901"])     # the dispensing date itself, or earlier
+def test_a_medicine_or_fill_by_date_on_or_before_dispensing_is_dropped(monkeypatch, copied):
+    answer = _receipt_answer(fill_by=copied)
+    answer["medications"][0]["use_before"] = copied
+    result = _scan(monkeypatch, answer)
+    assert result["fill_by"] == "N/A"
+    assert result["medications"][0]["med_use_before"] == "N/A"
+
+
+def test_an_answer_without_either_date_gives_none(monkeypatch):
+    answer = _receipt_answer()
+    del answer["use_before"]
+    result = _scan(monkeypatch, answer)
+    assert (result["use_before"], result["fill_by"]) == ("N/A", "N/A")
+    assert all(med["med_use_before"] == "N/A" for med in result["medications"])
+
+
+def test_the_ollama_path_reads_both_dates_too(monkeypatch):
+    answer = _receipt_answer(fill_by="1151005", use_before="1160331")
+    answer["medications"][2]["use_before"] = "1160228"
+    result = _scan(monkeypatch, answer, service=_ollama_service())
+    assert (result["use_before"], result["fill_by"]) == ("2027-03-31", "2026-10-05")
+    assert result["medications"][2]["med_use_before"] == "2027-02-28"
+
+
+def test_the_prompt_keeps_the_medicine_s_date_apart_from_the_prescription_s():
+    from app.services.ocr_service import _PROMPT_GEMINI, _PROMPT_TEXT
+    for prompt in (_PROMPT_GEMINI, _PROMPT_TEXT):
+        assert ('"use_before": "the date until which the MEDICINE may be used, printed after 有效期限 / 使用期限 / '
+                '保存期限 / 用藥期限, exactly as printed"') in prompt
+        assert ('"fill_by": "the date until which the PRESCRIPTION may be filled, printed after 處方期限 / 調劑期限 / '
+                '領藥期限, or a 有效期限 printed for the prescription itself, exactly as printed"') in prompt
+        assert '"use_before": "this medicine\'s own 有效期限 / 使用期限 / 保存期限 when printed on its line"' in prompt
+        assert "never put a prescription's date in a medicine's date field" in prompt
+        assert ('On a medicine bag (藥袋) a 有效期限 / 使用期限 is the MEDICINE\'s date and goes in "use_before"; only on a\n'
+                '   prescription (處方箋) is a 有效期限 the prescription\'s own date, in "fill_by". Never put the same '
+                'date in both.') in prompt
+        assert "處方期限 / 有效期限" not in prompt            # the old label list that mixed the two
+
+
+def test_a_prescription_date_copied_into_each_medicine_never_becomes_their_date(monkeypatch):
+    """Faked from the review: the same 處方期限 in both medicines would block them while the course runs on."""
+    answer = _receipt_answer(document_type="prescription", use_before="N/A", fill_by="1151115", medications=[
+        {"name": "Amlodipine 5mg", "quantity": "28 錠", "usage": "每日一次 早餐後", "use_before": "1151115"},
+        {"name": "Metformin 500mg", "quantity": "56 錠", "usage": "每日兩次 早晚餐後", "use_before": "115/11/15"},
+    ])
+    result = _scan(monkeypatch, answer)
+    assert result["fill_by"] == "2026-11-15"
+    assert [med["med_use_before"] for med in result["medications"]] == ["N/A", "N/A"]
+
+
+def test_a_bag_with_one_date_in_both_paper_fields_keeps_it_only_as_fill_by(monkeypatch):
+    answer = _receipt_answer(document_type="medicine_bag", use_before="1151115", fill_by="115年11月15日",
+                             medications=[{"name": "Amlodipine 5mg", "quantity": "28 錠", "usage": "每日一次 早餐後"}])
+    result = _scan(monkeypatch, answer)
+    assert (result["use_before"], result["fill_by"]) == ("N/A", "2026-11-15")
+
+
+def test_a_medicine_date_other_than_the_fill_by_date_is_kept(monkeypatch):
+    answer = _receipt_answer(document_type="prescription", use_before="1160331", fill_by="1151115", medications=[
+        {"name": "Amlodipine 5mg", "quantity": "28 錠", "usage": "每日一次 早餐後", "use_before": "1160228"},
+    ])
+    result = _scan(monkeypatch, answer)
+    assert (result["use_before"], result["fill_by"]) == ("2027-03-31", "2026-11-15")
+    assert result["medications"][0]["med_use_before"] == "2027-02-28"
 
 
 def test_one_medicine_with_a_schedule_is_enough(monkeypatch):

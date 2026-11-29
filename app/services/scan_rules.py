@@ -8,6 +8,7 @@ parses text as JS does; a key that is `undefined` in TypeScript is left out of t
 while `null` stays None; new Date(y, m - 1, d + days) rolls an impossible date over; dates compare as text; \\s and
 trim() use JavaScript's whitespace."""
 
+import json
 import math
 import re
 import unicodedata
@@ -30,6 +31,7 @@ _CLOCK = re.compile(r"[0-9]{2}:[0-9]{2}")
 _NAME_GAPS = re.compile(f"[{re.escape(_JS_SPACE)}.\uff0e\u00b7\u30fb]+")   # . ．·・
 # What Number() accepts; Python's float() and int() also take '1_000', 'inf', signs and other scripts' digits.
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_SPACES = re.compile(f"[{re.escape(_JS_SPACE)}]+")
 _RADIX = re.compile(r"0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+")
 
 _ABSENT = object()   # TypeScript's undefined: the key is left out
@@ -169,6 +171,24 @@ def course_start(result: dict, today: str) -> str:
     return today
 
 
+def use_before_of(med: dict, result: dict) -> str:
+    if _is_iso(med.get("med_use_before")):
+        return med["med_use_before"]
+    use_before = result.get("use_before")
+    return use_before if _is_iso(use_before) else ""
+
+
+def blocking_use_before(med: dict, result: dict) -> str:
+    if _is_iso(med.get("med_use_before")):
+        return med["med_use_before"]
+    medicines = medicines_of(result)
+    stored = result.get("medicine_count")
+    count = stored if _is_integer(stored) and stored >= 1 else len(medicines)
+    only_medicine = result.get("document_type") == "medicine_bag" and count == 1 and med is medicines[0]
+    use_before = result.get("use_before")
+    return use_before if _is_iso(use_before) and only_medicine else ""
+
+
 def last_day_for(start: str, days, use_before=None) -> str:
     if days and days > 0:
         return _add_days(start, days - 1)
@@ -196,7 +216,7 @@ def draft_from(med: dict, result: dict, today: str) -> dict:
     else:
         stock = med.get("pill_count") if dose_form == "solid_oral" else None
     as_needed = med.get("as_needed") is True
-    last_day = last_day_for(course_start(result, today), days, result.get("use_before"))
+    last_day = last_day_for(course_start(result, today), days, use_before_of(med, result))
     maximum = _printed_maximum(med)
     if as_needed:
         times_per_day = _count_text(_times_per_day_of({"slots": slots, "customTimes": custom_times}))
@@ -221,21 +241,214 @@ def draft_from(med: dict, result: dict, today: str) -> dict:
     }
 
 
+def _name_key(name: str) -> str:
+    return _NAME_GAPS.sub("", unicodedata.normalize("NFKC", name).upper())
+
+
 def same_name(a: str, b: str) -> bool:
-    def key(name: str) -> str:
-        return _NAME_GAPS.sub("", unicodedata.normalize("NFKC", name).upper())
-    return key(a) != "" and key(a) == key(b)
+    return _name_key(a) != "" and _name_key(a) == _name_key(b)
 
 
-def mark_duplicates(drafts: list[dict], active_names: list[str]) -> list[dict]:
-    marked = []
-    for draft in drafts:
-        if draft["status"] == "saved" or draft.get("duplicate") or \
-                not any(same_name(name, draft["name"]) for name in active_names):
-            marked.append(draft)
+def _strength_key(text: str) -> str:
+    """Strengths keep their dots (2.5mg is not 25mg); only case and JS whitespace go."""
+    return _SPACES.sub("", unicodedata.normalize("NFKC", text).upper())
+
+
+def same_strength(a, b) -> str:
+    first, second = _na(a), _na(b)
+    if first is _ABSENT and second is _ABSENT:
+        return "same"
+    if first is _ABSENT or second is _ABSENT:
+        return "unknown"
+    return "same" if _strength_key(first) == _strength_key(second) else "different"
+
+
+def _is_number(value) -> bool:
+    """typeof value === 'number' (a bool is not a number in JS)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _object(value) -> dict:
+    """What `value?.key` reads in JS: a dict's keys; anything else (null, a text, a list) has none."""
+    return value if isinstance(value, dict) else {}
+
+
+def _refuse_constant(name: str):
+    raise ValueError(name)
+
+
+def _json_object(value):
+    """A JSON column as text (asyncpg's JSONB) or as a dict: that dict, else None. Like JSON.parse, NaN and Infinity
+    are refused."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value, parse_constant=_refuse_constant)
+        except (ValueError, RecursionError):
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def _finite_or(value, default):
+    """A finite number (a Decimal from a NUMERIC column becomes a float), printed as JSON.stringify prints it."""
+    if isinstance(value, Decimal):
+        value = float(value) if value.is_finite() else None
+    if _is_number(value) and (isinstance(value, int) or math.isfinite(value)):
+        return _num(value)
+    return default
+
+
+def active_medicine_of(row) -> dict:
+    source = row if isinstance(row, dict) else dict(row) if hasattr(row, "keys") else {}
+    schedule = _json_object(source.get("schedule_time"))
+    if schedule is not None:
+        times = schedule.get("custom_times")
+        schedule = {**schedule, "custom_times": [time for time in times if isinstance(time, str)
+                                                 and _CLOCK.fullmatch(time)] if isinstance(times, list) else []}
+    dosage, use_before, dose_form = source.get("dosage"), source.get("use_before"), source.get("dose_form")
+    return {
+        "id": source.get("id"),
+        "name": source.get("name"),
+        "dosage": dosage if isinstance(dosage, str) else None,
+        "dose_form": dose_form if isinstance(dose_form, str) and dose_form in DOSE_FORMS else None,
+        "units_per_dose": _finite_or(source.get("units_per_dose"), None),
+        "schedule_time": schedule,
+        "use_before": use_before if isinstance(use_before, str) else None,
+        "pills_remaining": _finite_or(source.get("pills_remaining"), 0),
+        "prescription_meta": _json_object(source.get("prescription_meta")),
+        "min_interval_minutes": _finite_or(source.get("min_interval_minutes"), None),
+        "max_daily_doses": _finite_or(source.get("max_daily_doses"), None),
+    }
+
+
+def same_way(draft: dict, medicine: dict) -> str:
+    schedule = _object(medicine.get("schedule_time"))
+    meta = _object(medicine.get("prescription_meta"))
+    strength = same_strength(draft["dosage"], _or(medicine.get("dosage"), ""))
+    units = _js_number(draft["unitsPerDose"]) if draft["unitsPerDose"] else 1
+    weekdays = schedule.get("weekdays")
+    some_days = isinstance(weekdays, list) and not all(
+        any(_is_number(day) and day == wanted for day in weekdays) for wanted in range(1, 8))
+    limits = dose_limits(draft)
+    other_limit = any(_is_number(limits.get(key)) and limits[key] != medicine.get(key)
+                      for key in ("max_daily_doses", "min_interval_minutes"))
+    changed = draft["doseForm"] != _or(medicine.get("dose_form"), "solid_oral") \
+        or units != _or(medicine.get("units_per_dose"), 1) \
+        or draft["asNeeded"] != (meta.get("as_needed") is True) \
+        or any(draft["slots"].get(slot) != (schedule.get(slot) is True) for slot in SLOTS) \
+        or sorted(draft["customTimes"]) != sorted(_or(schedule.get("custom_times"), [])) \
+        or some_days \
+        or strength == "different" \
+        or other_limit
+    if changed:
+        return "changed"
+    return "unknown" if strength == "unknown" else "same"
+
+
+def course_end_of(medicine: dict) -> str:
+    use_before = medicine.get("use_before")
+    return use_before if _is_iso(use_before) and use_before == _object(medicine.get("prescription_meta")).get(
+        "course_end") else ""
+
+
+def _whole_days(text: str):
+    days = _js_number(text)
+    return days if _trim(text) != "" and _is_integer(days) and 1 <= days <= 365 else None
+
+
+def _last_day_from_days(medicine: dict, today: str) -> bool:
+    use_before = medicine.get("use_before")
+    old = use_before if _is_iso(use_before) else ""
+    return course_end_of(medicine) != "" or (old != "" and old < today)
+
+
+def renewal_for(draft: dict, medicine: dict, result: dict, today: str) -> dict:
+    stock = _js_number(draft["stock"])
+    end = course_end_of(medicine)
+    days = _whole_days(draft["days"])
+    new_last_day = use_before_of(draft["source"], result)
+    from_days = False
+    if _last_day_from_days(medicine, today):
+        if days is not None:
+            start = course_start(result, today)
+            first = _add_days(end, 1) if end != "" and _add_days(end, 1) > start else start
+            new_last_day = _add_days(first, days - 1)
+            from_days = True
+        elif end != "":
+            new_last_day = ""
+    return {
+        "medId": medicine["id"],
+        "addPills": _num(stock) if math.isfinite(stock) and stock > 0 else 0,
+        "oldPills": medicine["pills_remaining"],
+        "oldLastDay": _or(medicine.get("use_before"), ""),
+        "newLastDay": new_last_day,
+        "fromDays": from_days,
+    }
+
+
+def _read(draft: dict) -> bool:
+    """Whether the card's strength was read (na(dosage) !== undefined)."""
+    return _na(draft["dosage"]) is not _ABSENT
+
+
+def sort_drafts(drafts: list[dict], medicines: list[dict], result: dict, today: str) -> list[dict]:
+    known = [active_medicine_of(medicine) for medicine in medicines]
+    sorted_drafts = []
+    for index, draft in enumerate(drafts):
+        if draft.get("status") == "saved":
+            sorted_drafts.append(draft)
+            continue
+        # Printed twice: a read strength when an earlier line has the same read strength; an unread one when an
+        # earlier line of the name exists or a later one has a read strength (the read lines are the ones kept).
+        earlier_lines = [earlier for earlier in drafts[:index] if same_name(earlier["name"], draft["name"])]
+        if _read(draft):
+            repeated = any(_read(earlier) and same_strength(earlier["dosage"], draft["dosage"]) == "same"
+                           for earlier in earlier_lines)
         else:
-            marked.append({**draft, "duplicate": True, "include": False})
-    return marked
+            repeated = len(earlier_lines) > 0 or any(same_name(later["name"], draft["name"]) and _read(later)
+                                                     for later in drafts[index + 1:])
+        matches = [medicine for medicine in known if same_name(medicine["name"], draft["name"])]
+        renewal = None
+        if repeated:
+            kind = "repeated"
+        elif not matches:
+            kind = "new"
+        elif len(matches) > 1:
+            kind = "renew_check"
+            target = next((medicine for medicine in matches if medicine["id"] == draft.get("targetId")), None)
+            renewal = renewal_for(draft, target, result, today) if target is not None else None
+        else:
+            medicine = matches[0]
+            paper_date = result.get("date_dispensed")
+            medicine_date = _object(medicine["prescription_meta"]).get("date_dispensed")
+            both_dates = _is_iso(paper_date) and _is_iso(medicine_date)
+            if both_dates and paper_date <= medicine_date:
+                kind = "same_bag"
+            else:
+                renewal = renewal_for(draft, medicine, result, today)
+                plain = both_dates and paper_date > medicine_date \
+                    and same_way(draft, medicine) == "same" \
+                    and renewal["addPills"] > 0 \
+                    and card_problem({**draft, "kind": "renew"}, today) is None \
+                    and not (_last_day_from_days(medicine, today) and renewal["newLastDay"] == "")
+                kind = "renew" if plain else "renew_check"
+        block = None
+        if kind not in ("repeated", "same_bag"):
+            use_before = blocking_use_before(draft["source"], result)
+            # A renewal without a new last day keeps the medicine's old one.
+            kept = renewal["oldLastDay"] if renewal and _is_iso(renewal["oldLastDay"]) else ""
+            last_day = draft["lastDay"] if kind == "new" else (renewal["newLastDay"] if renewal else "") or kept
+            if use_before != "" and use_before < today:
+                block = "expired"
+            elif last_day != "" and last_day < today:
+                block = "ended"
+        unconsented = kind in ("renew", "renew_check") and (
+            draft.get("kind") != kind or _object(draft.get("renewal")).get("medId") != _object(renewal).get("medId"))
+        include = False if kind in ("repeated", "same_bag") or block is not None or unconsented \
+            else draft["include"]
+        sorted_drafts.append({**draft, "kind": kind, "block": block,
+                              "matchIds": [medicine["id"] for medicine in matches], "renewal": renewal,
+                              "include": include})
+    return sorted_drafts
 
 
 def draft_problem(draft: dict, today: str | None = None) -> str | None:
@@ -266,6 +479,11 @@ def draft_problem(draft: dict, today: str | None = None) -> str | None:
     return None
 
 
+def card_problem(draft: dict, today: str) -> str | None:
+    renewal = draft.get("kind") in ("renew", "renew_check")
+    return draft_problem({**draft, "lastDay": ""} if renewal else draft, today)
+
+
 def dose_limits(draft: dict) -> dict:
     med = draft["source"]
     interval = med.get("interval_hours")
@@ -293,12 +511,13 @@ def medication_payload(draft: dict, result: dict) -> dict:
     has_schedule = _times_per_day_of(draft) > 0 or any(slots.get(slot) for slot in MEAL_SLOTS)
     days = None if _trim(draft["days"]) == "" else _num(_js_number(draft["days"]))
     times_per_day = _times_per_day_of(draft) or med.get("times_per_day")
-    use_before = result.get("use_before")
-    printed_use_before = use_before if use_before and _is_iso(use_before) else _ABSENT
+    printed_use_before = use_before_of(med, result) or _ABSENT
     last_day = draft["lastDay"]
     meta = {
-        "course_end": last_day if last_day and last_day != printed_use_before else _ABSENT,
+        "course_end": last_day if last_day and (last_day != printed_use_before
+                                                or _whole_days(draft["days"]) is not None) else _ABSENT,
         "printed_use_before": printed_use_before,
+        "fill_by": _na(result.get("fill_by")),
         "as_needed": draft["asNeeded"] or _ABSENT,
         "clinical_uses": _na(med.get("clinical_uses")),
         "manufacturer": _na(med.get("manufacturer")),
@@ -336,3 +555,13 @@ def medication_payload(draft: dict, result: dict) -> dict:
         **dose_limits(draft),
         "prescription_meta": {key: value for key, value in meta.items() if value is not _ABSENT},
     }
+
+
+def renewal_payload(draft: dict, result: dict) -> dict:
+    """The new last day is a course end only when it was worked out from the days, never a printed date."""
+    renewal = draft.get("renewal")
+    body = medication_payload({**draft, "lastDay": renewal["newLastDay"] if renewal else ""}, result)
+    meta = {key: value for key, value in body["prescription_meta"].items() if key != "course_end"}
+    if renewal and renewal.get("fromDays"):
+        meta["course_end"] = renewal["newLastDay"]
+    return {**body, "prescription_meta": meta}

@@ -53,7 +53,10 @@ class _Conn:
         found = self._mine(args[0], args[1])
         if not found:
             return None
-        if query.lstrip().startswith("UPDATE"):
+        if "SET status = 'discarded', result = NULL" in query:
+            found[0]["status"] = "discarded"
+            found[0]["result"] = None
+        elif query.lstrip().startswith("UPDATE"):
             found[0]["status"] = "saved"
             found[0]["saved_at"] = NOW
         return found[0]
@@ -100,6 +103,7 @@ def test_lists_only_my_pending_unexpired_drafts(conn):
     assert [d["id"] for d in out] == [str(mine_new["draft_id"]), str(mine_old["draft_id"])]   # newest first
     assert [d["count"] for d in out] == [3, 1]
     assert out[0]["created_at"] == mine_new["created_at"].isoformat()
+    assert out[0]["expires_at"] == mine_new["expires_at"].isoformat()   # the timer on the dashboard and Scan page
 
 
 def test_open_returns_parsed_result_and_someone_elses_draft_is_404(conn):
@@ -108,6 +112,7 @@ def test_open_returns_parsed_result_and_someone_elses_draft_is_404(conn):
     conn.rows += [mine, theirs]
     got = run(api_line_drafts.get_draft(mine["draft_id"], USER))
     assert got["id"] == str(mine["draft_id"]) and got["result"]["hospital"] == "H"
+    assert got["expires_at"] == mine["expires_at"].isoformat()
     with pytest.raises(HTTPException) as err:
         run(api_line_drafts.get_draft(theirs["draft_id"], USER))
     assert err.value.status_code == 404 and err.value.detail == "not_found"
@@ -134,6 +139,21 @@ def test_mark_saved(conn):
     assert err.value.status_code == 404
 
 
+def test_discard_ends_my_session_and_drops_the_result(conn):
+    mine, theirs = _row(), _row(u_id=8)
+    conn.rows += [mine, theirs]
+    with pytest.raises(HTTPException) as err:   # someone else's list
+        run(api_line_drafts.discard(theirs["draft_id"], USER))
+    assert err.value.status_code == 404 and theirs["status"] == "pending" and theirs["result"] is not None
+    assert run(api_line_drafts.discard(mine["draft_id"], USER)) == {"discarded": True}
+    assert mine["status"] == "discarded" and mine["result"] is None and mine["saved_at"] is None
+    assert run(api_line_drafts.list_drafts(USER)) == []
+    for route in (api_line_drafts.discard, api_line_drafts.mark_saved, api_line_drafts.get_draft):
+        with pytest.raises(HTTPException) as err:   # the session is over
+            run(route(mine["draft_id"], USER))
+        assert err.value.status_code == 404
+
+
 def test_routes_need_consent(monkeypatch):
     from app.main import app
 
@@ -148,7 +168,8 @@ def test_routes_need_consent(monkeypatch):
     found = {(m, r.path) for r in app.routes if isinstance(r, APIRoute) and r.path.startswith("/api/line-drafts")
              for m in r.methods}
     assert found == {("GET", "/api/line-drafts"), ("GET", "/api/line-drafts/{draft_id}"),
-                     ("POST", "/api/line-drafts/{draft_id}/saved")}
+                     ("POST", "/api/line-drafts/{draft_id}/saved"),
+                     ("POST", "/api/line-drafts/{draft_id}/discard")}
     for r in app.routes:
         if isinstance(r, APIRoute) and r.path.startswith("/api/line-drafts"):
             assert get_consented_user in calls(r.dependant)

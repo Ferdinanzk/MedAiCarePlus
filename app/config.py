@@ -110,6 +110,13 @@ ADMIN_USER_IDS = parse_admin_user_ids(os.getenv("ADMIN_USER_IDS", ""))
 # Dose videos for family (opt-in, consent kind 'video'). LINE has no upload API: the family's LINE app downloads
 # each clip from PUBLIC_BASE_URL (https). Empty = the address of the LINE webhook (scripts/line-tunnel.ps1 sets it).
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+# LINE medicine photo sessions (services/line_photo.py): how long a read list stays open, and the address the
+# patient opens the web app at (the answer to LINE's Change items button then has a button that opens its Scan
+# page). Empty = that answer only says to open the app; the public tunnel forwards only the LINE webhook and
+# dose-video links, never the app.
+LINE_PHOTO_SESSION_HOURS = max(1, min(72, int(os.getenv("LINE_PHOTO_SESSION_HOURS", "") or "24")))
+_app_link = os.getenv("APP_LINK_URL", "").strip().rstrip("/")
+APP_LINK_URL = _app_link if _app_link.startswith(("https://", "http://")) else ""
 DOSE_VIDEO_DIR  = Path(os.getenv("DOSE_VIDEO_DIR", "/tmp/medcare_dose_videos"))
 # Spoken medication prompts for the robot (services/med_clips.py): one WAV per medicine, position and language,
 # rendered once with OpenAI's speech API through the live voice connection and kept here.
@@ -157,7 +164,7 @@ DELETION_LEDGER_FILE = Path(os.getenv("DELETION_LEDGER_FILE", "/ledger/deletion_
 
 # ── Reachy robot (Phase 2) ───────────────────────────────────────────────────
 PUBLIC_PORT = int(os.getenv("PUBLIC_PORT", "8000"))
-DEVICE_PORT = int(os.getenv("DEVICE_PORT", "8001"))   # never published or tunnelled
+DEVICE_PORT = int(os.getenv("DEVICE_PORT", "8001"))   # the LAN (DEVICE_BIND) or the proxy's robot door (8082) only
 # Live voice check-ins with GPT-Live (spec 2026-10-12-live-voice-2a-design.md), for testing only: no patient notice
 # covers them yet. Off (the default), no live path is reachable: no card switch or section, no task flag, and the
 # robot's live WebSocket answers fallback.
