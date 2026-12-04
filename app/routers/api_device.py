@@ -11,7 +11,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile,
@@ -23,7 +23,7 @@ from app.routers.api_monitor import EndPayload, LandmarkPayload, get_session
 from app.services import (affect, after_chat, ai_settings, consent_service, conversation, dose_emotion, dose_report,
                           dose_safety, dose_status, dose_video, family_call, live_session, memory, outbox, reachy_tasks,
                           reminders, robot_control, robot_log, robot_timings, schedule, side_talk, voice_emotion,
-                          voice_lines, wake)
+                          visits, voice_lines, wake)
 from app.services.device_auth import get_device, get_device_for_heartbeat, get_device_ws
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services.intake_detection import SessionEnded
@@ -665,9 +665,8 @@ async def _answer_wake(request: Request, word: str | None, rid: str | None, devi
                     task_id = (await _wake_medicine(conn, u_id, rid)
                                or await demo_medicine.resume(conn, u_id, rid, now))
                 if task_id is None:
-                    task_id = await reachy_tasks.enqueue_reachy_task(
-                        conn, u_id, now, [], "checkin", now + timedelta(seconds=wake.TASK_SECONDS),
-                        detail=wake.detail(rid, heard["risk"]))
+                    task_id = await visits.send(conn, u_id, "wake_call", now=now,
+                                                detail=wake.detail(rid, heard["risk"]))
                 if task_id is None:
                     raise _WakeRefused(403, "robot_consent_required")
         if heard["request"] or heard["risk"]:

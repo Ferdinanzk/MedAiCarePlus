@@ -489,7 +489,7 @@ def test_verify_medication_says_no_match_or_uncertain(now):
 
 @pytest.fixture
 def native_visit(monkeypatch):
-    from app.services import demo_medicine, reachy_tasks
+    from app.services import demo_medicine, reachy_tasks, visits
 
     class NativeConn(Conn):
         task_id = "00000000-0000-0000-0000-000000000021"
@@ -518,13 +518,15 @@ def native_visit(monkeypatch):
     calls = []
     expiry = at(21)
 
-    async def expires(c, user, slot, start):
+    async def expires(c, user, why, start, slot=None, until=None):
         assert c is conn and user == 7 and slot == at(20) and start == at(20, 15)
+        assert why == "agreed_in_chat" and until is None
         return expiry
 
     async def enqueue(c, user, slot, ids, reason, until, **kwargs):
         assert c is conn and user == 7 and slot == at(20)
-        assert reason == "manual" and until == expiry and kwargs == {"at": at(20, 15)}
+        assert reason == "manual" and until == expiry
+        assert kwargs == {"at": at(20, 15), "not_before": None, "detail": None}
         calls.append(("enqueue", list(ids)))
         return conn.task_id
 
@@ -532,7 +534,7 @@ def native_visit(monkeypatch):
         assert c is conn and task_id == conn.task_id
         calls.append(("begin", task_id))
 
-    monkeypatch.setattr(reachy_tasks, "manual_expires_at", expires)
+    monkeypatch.setattr(visits, "useful_until", expires)
     monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", enqueue)
     monkeypatch.setattr(demo_medicine, "begin", begin)
     return backend(conn, native_medication_visit=True)[0], conn, calls

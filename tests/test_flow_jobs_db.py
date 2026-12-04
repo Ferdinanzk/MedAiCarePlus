@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.jobs import emotion_alert_job, missed_dose_job
+from app.services import reachy_tasks
 
 pytestmark = pytest.mark.skipif(os.getenv("RUN_DEMO_DB_TESTS") != "1", reason="isolated PostgreSQL check is opt-in")
 
@@ -125,7 +126,7 @@ def test_absence_waiting_for_name_call_is_silent_at_every_job_phase(monkeypatch,
                 "jsonb_build_object('demo_waiting', true, 'demo_waiting_ids', $3::int[]))",
                 uuid.uuid4(), u_id, [dose])
             robot = AsyncMock()
-            monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", robot)
+            monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", robot)
             monkeypatch.setattr(missed_dose_job, "_last_run_at", now)
             for _ in range(2):
                 await missed_dose_job.check_missed_doses()

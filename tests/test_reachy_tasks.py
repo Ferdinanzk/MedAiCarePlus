@@ -991,13 +991,14 @@ def test_reminder_flag_and_task_enqueue_share_a_transaction(monkeypatch, offset,
     conn = _ReminderConn(_reminder_rows(slot, reminder_sent=reason != "upcoming"))
     calls = []
 
-    async def fake_enqueue(c, u_id, slot_time, intk_ids, task_reason, expires_at, at=None):
+    async def fake_enqueue(c, u_id, slot_time, intk_ids, task_reason, expires_at, at=None,
+                           not_before=None, detail=None):
         calls.append((u_id, slot_time, intk_ids, task_reason, expires_at, c.depth, at))
         c.log.append(("enqueue", task_reason, c.depth))
         return "task"
 
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
-    monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
+    monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", fake_enqueue)
     _capture_line_queue(monkeypatch, _Line())
     run(missed_dose_job.check_missed_doses())
     assert len(calls) == 1
@@ -1032,7 +1033,7 @@ def test_reminder_further_ahead_than_the_early_window_sends_line_but_no_robot_ta
     line = _Line()
     line.send_text = lambda *args, **kw: sent.append(args)
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
-    monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
+    monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", fake_enqueue)
     _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     assert sent and calls == []
@@ -1064,7 +1065,7 @@ def test_upcoming_robot_task_waits_for_halfway_from_the_same_medicines_previous_
     line.send_text = lambda *args, **kw: sent.append(args)
     monkeypatch.setattr(missed_dose_job, "datetime", _Clock)
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
-    monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
+    monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", fake_enqueue)
     _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     assert sent and bool(calls) is robot
@@ -1077,7 +1078,7 @@ def _run_reminders(monkeypatch, conn, enqueue=None):
     calls, sent = [], []
     SEND_KINDS.clear()
 
-    async def fake_enqueue(c, u_id, slot_time, intk_ids, reason, expires_at, at=None):
+    async def fake_enqueue(c, u_id, slot_time, intk_ids, reason, expires_at, at=None, not_before=None, detail=None):
         calls.append(list(intk_ids))
         if enqueue is not None:
             await enqueue(c)
@@ -1085,7 +1086,7 @@ def _run_reminders(monkeypatch, conn, enqueue=None):
     line = _Line()
     line.send_text = lambda line_id, text, **kw: (sent.append(text), SEND_KINDS.append((text, kw.get("kind"))))
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
-    monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
+    monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", fake_enqueue)
     _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     return calls, sent
@@ -1192,7 +1193,7 @@ def _run_at(monkeypatch, moment, rows, last_run=_A_MINUTE_BEFORE, held_now=(), t
     calls, sent, family = [], [], []
     SEND_KINDS.clear()
 
-    async def fake_enqueue(c, u_id, slot_time, intk_ids, reason, expires_at, at=None):
+    async def fake_enqueue(c, u_id, slot_time, intk_ids, reason, expires_at, at=None, not_before=None, detail=None):
         calls.append((list(intk_ids), reason))
 
     line = _Line()
@@ -1200,7 +1201,7 @@ def _run_at(monkeypatch, moment, rows, last_run=_A_MINUTE_BEFORE, held_now=(), t
     line.family = lambda to, text: family.append((to, text))
     monkeypatch.setattr(missed_dose_job, "datetime", _Clock)
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
-    monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
+    monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", fake_enqueue)
     _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     return calls, sent, family, conn

@@ -39,7 +39,7 @@ from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
 from app.services import (affect, ai_settings, consent_service, conversation, current_time, dose_confirmation,
                           dose_emotion, dose_event, dose_safety, dose_status, dose_video, memory, monitor_service,
-                          outbox, reminders, schedule, weather_lookup, web_search)
+                          outbox, reminders, schedule, visits, weather_lookup, web_search)
 from app.services.gpt_live_config import (DANCES, DEFAULT_DANCE_REPEAT, EMOTE_PRESETS, EMOTION_MOVES, MAX_DANCE_REPEAT,
                                           MEMORY_CATEGORIES, POSTURES, SEVERITIES, TIME_SCOPES, TOOL_NAMES, URGENCIES)
 
@@ -658,9 +658,7 @@ class ServerCareBackend:
                             "note": "The dose changed while starting. Respect its current state; do not repeat it."}
                 now = schedule.current_time()
                 slot = _slot_key(locked[0]["intake_time_stamp"])
-                expires = await reachy_tasks.manual_expires_at(conn, self.u_id, slot, now)
-                task_id = await reachy_tasks.enqueue_reachy_task(
-                    conn, self.u_id, slot, intk_ids, "manual", expires, at=now)
+                task_id = await visits.send(conn, self.u_id, "agreed_in_chat", intk_ids, now=now, slot=slot)
                 if task_id is None:
                     raise ToolError("robot_not_available_or_consent_required")
                 task = await conn.fetchrow(
@@ -674,6 +672,7 @@ class ServerCareBackend:
                         raise ToolError("medicine_slot_busy")
                     # This chat holds the dose task itself. The existing retry handoff ends
                     # the chat, releases its slot, then rechecks and queues these open doses.
+                    expires = await visits.useful_until(conn, self.u_id, "agreed_in_chat", now, slot)
                     await conn.execute(
                         "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || "
                         "jsonb_build_object('retry_due', jsonb_build_object('intk_ids', $2::int[], "

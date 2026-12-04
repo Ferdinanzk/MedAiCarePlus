@@ -4,9 +4,9 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import dose_safety, dose_state, line_pause, outbox, schedule
+from app.services import dose_safety, dose_state, line_pause, outbox, schedule, visits
 from app.services.line_service import missed_dose_alert_text
-from app.services.reachy_tasks import enqueue_reachy_task, meal_retry_waiting_sql
+from app.services.reachy_tasks import meal_retry_waiting_sql
 
 log = logging.getLogger(__name__)
 _TZ = ZoneInfo(MEDCARE_TIMEZONE)
@@ -170,8 +170,6 @@ async def check_missed_doses():
             missed_offline = (group_retry_count == 0 and
                               time_since_slot >= remind_after_retries * remind_after_secs + OFFLINE_GRACE_SECONDS and
                               (previous_run is None or previous_run < first_due))
-            # A Reachy task for this slot stays useful until the missed window ends.
-            task_expires_at = slot_time + timedelta(minutes=remind_after_minutes * (remind_after_retries + 1))
             # Overdose protection, judged on this run's clock when a reminder goes out: the robot is sent for the
             # slot's doses it allows (the others' medicines don't keep it from the rest), and the patient's LINE
             # reminder asks only for those, saying why for each one held back. A remind-before longer than
@@ -195,7 +193,9 @@ async def check_missed_doses():
                     return
                 try:
                     async with conn.transaction():
-                        await enqueue_reachy_task(conn, u_id, slot_time, allowed, reason, task_expires_at, at=now)
+                        await visits.send(conn, u_id, reason, allowed, now=now, slot=slot_time,
+                                          until=visits.last_reminder_over(slot_time, remind_after_minutes,
+                                                                         remind_after_retries))
                 except schedule.DoseRefused as refused:
                     log.info("no robot for the %s slot of patient %s: dose %s refused (%s)", slot_label, u_id,
                              refused.intk_id, refused.detail)
@@ -226,7 +226,7 @@ async def check_missed_doses():
                         "UPDATE intake SET reminder_sent = TRUE WHERE intk_id = ANY($1::int[])",
                         intk_ids,
                     )
-                    await send_robot(allowed, "upcoming")
+                    await send_robot(allowed, "dose_soon")
 
             # --- 2. Missed Warnings (one message per retry tick per slot) ---
             if time_since_slot > 0:
@@ -255,7 +255,7 @@ async def check_missed_doses():
                             "WHERE intk_id = ANY($1::int[])",
                             intk_ids,
                         )
-                        await send_robot(allowed, "missed_retry")
+                        await send_robot(allowed, "dose_late")
 
                 # --- 3. Final Missed Alert (one per slot per recipient) ---
                 waiting_ids = [r["id"] for r in group_rows if r["waiting_visit"]]

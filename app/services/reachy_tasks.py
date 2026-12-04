@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from app import config
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import ai_settings, consent_service, dose_safety, line_pause, ocr_parsing, outbox, schedule
+from app.services import ai_settings, consent_service, dose_safety, line_pause, ocr_parsing, outbox, schedule, visits
 
 log = logging.getLogger(__name__)
 
@@ -178,9 +178,8 @@ BEFORE_MEAL_WORDS = ("空腹", "飯前", "餐前")
 # Quick fix 5: only while the patient's switch on the Reachy card is on ("user".reachy_meal_retry, off by default).
 # 30 Nov 2026: absent-patient demo retries also use not_before. Their demo_search
 # marker separates them from meal retries, so the meal switch cannot cancel them.
-MEAL_RETRY_MINUTES = 20
-MEAL_RETRY_LIMIT = 3
-MANUAL_TASK_MIN_MINUTES = 15   # a manual task ('Use Reachy', 'Talk to Reachy now') stays open at least this long
+MEAL_RETRY_MINUTES, MEAL_RETRY_LIMIT = visits.MEAL_RETRY_MINUTES, visits.MEAL_RETRY_LIMIT
+MANUAL_TASK_MIN_MINUTES = visits.VISITS["not_eaten"].useful   # also when a waiting one is moved
 
 
 def after_meal(schedule_time, instructions: str | None, dose_time: datetime | None) -> bool:
@@ -278,18 +277,6 @@ async def enqueue_family_call(conn, u_id: int, call: dict, seconds: float) -> st
             "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || jsonb_build_object('call', $2::jsonb) "
             "WHERE task_id = $1::uuid", task_id, json.dumps(call, ensure_ascii=False))
     return task_id
-
-
-async def manual_expires_at(conn, u_id: int, slot_time, start) -> datetime:
-    """When a manual task for the slot at slot_time, open from `start`, expires: at the end of the slot's missed window
-    (remind_after_minutes x (remind_after_retries + 1) after it) or MANUAL_TASK_MIN_MINUTES after `start`, whichever
-    is later."""
-    settings_row = await conn.fetchrow(
-        "SELECT COALESCE(remind_after_minutes, 10) AS after, COALESCE(remind_after_retries, 3) AS retries "
-        "FROM notification_settings WHERE u_id = $1", u_id)
-    after, retries = (settings_row["after"], settings_row["retries"]) if settings_row else (10, 3)
-    return max(slot_time + timedelta(minutes=after * (retries + 1)),
-               start + timedelta(minutes=MANUAL_TASK_MIN_MINUTES))
 
 
 async def _enqueue(conn, u_id: int, slot_time, intk_ids: list[int], reason: str, expires_at,
@@ -575,7 +562,7 @@ async def _queue_retry_due(conn, held, ended: dict | None) -> None:
         return
     try:
         async with conn.transaction():
-            await enqueue_reachy_task(conn, held["u_id"], held["slot_time"], still_open, "missed_retry", expires_at)
+            await visits.send(conn, held["u_id"], "after_chat", still_open, slot=held["slot_time"], until=expires_at)
     except schedule.DoseRefused as refused:
         log.info("no robot retry for the %s slot of patient %s after its task ended: dose %s refused (%s)",
                  slot_label(held["slot_time"]), held["u_id"], refused.intk_id, refused.detail)
@@ -584,15 +571,14 @@ async def _queue_retry_due(conn, held, ended: dict | None) -> None:
 async def _queue_meal_retry(conn, task, ended: dict | None) -> None:
     """Quick fix 4: the robot reported the task completed and its outcomes give doses meal_not_eaten (Reachy said
     「等您吃過飯，我再來陪您吃藥。」 and rests). One meal retry is queued for those doses still open, inside the caller's
-    transaction and a savepoint: reason missed_retry (lease and payload treat every dose reason alike; the robot's
-    own fallback opening is then the reminder clip), its slot_time and its stored not_before MEAL_RETRY_MINUTES from
-    now, and it expires like a manual task from that time (manual_expires_at). Its own slot_time keeps it apart from
+    transaction and a savepoint (visits.VISITS, not_eaten: when it goes and how long it stays useful; its reason
+    missed_retry makes the robot's own fallback opening the reminder clip). Its own slot_time keeps it apart from
     the slot's task, so neither the missed-dose job's retries nor _queue_retry_due for the slot's other doses ever
     re-arm it. Left out: a dose another open meal retry already waits for, a dose with MEAL_RETRY_LIMIT meal retries
     already (counted from the stored tasks), and one overdose protection would refuse at that time (one that will
     have expired: the missed-dose job handles it at once). A queued meal retry that already waits for such a dose
     ('Use Reachy' pressed meanwhile, and "not yet" again) comes MEAL_RETRY_MINUTES after this answer instead (review
-    of quick fix 4), with its expiry moved as manual_expires_at would set it from then; its slot_time stays, so two
+    of quick fix 4), with its expiry moved to at least MANUAL_TASK_MIN_MINUTES from then; its slot_time stays, so two
     retries moved at once never meet in the one-open-task-per-slot index. Quick fix 5: all of this only while the
     patient's switch is on at this report ("user".reachy_meal_retry); off, nothing is queued or moved, so nothing
     holds the doses and the missed-dose job handles them as before quick fix 4."""
@@ -613,7 +599,8 @@ async def _queue_meal_retry(conn, task, ended: dict | None) -> None:
         f"{_meal_retry_sql('i', _OPEN_SQL)} AS waiting FROM intake i WHERE i.u_id = $1 AND i.intk_id = ANY($2::int[]) "
         "AND i.intake_stats IN ('pending','missed') ORDER BY i.intk_id", task["u_id"], not_eaten)
         if row["waiting"] or row["meal_retries"] < MEAL_RETRY_LIMIT]
-    not_before = schedule.current_time() + timedelta(minutes=MEAL_RETRY_MINUTES)
+    now = schedule.current_time()
+    not_before = visits.goes_at("not_eaten", now)
     allowed = set(await dose_safety.allowed(conn, task["u_id"], [row["intk_id"] for row in rows], at=not_before)
                   if rows else ())
     waiting = [row["intk_id"] for row in rows if row["waiting"] and row["intk_id"] in allowed]
@@ -631,11 +618,9 @@ async def _queue_meal_retry(conn, task, ended: dict | None) -> None:
         return
     from app.jobs.missed_dose_job import _slot_key   # here, not at the top: that job imports this module
     slot = _slot_key(min(row["intake_time_stamp"] for row in rows))
-    expires_at = await manual_expires_at(conn, task["u_id"], slot, not_before)
     try:
         async with conn.transaction():
-            await enqueue_reachy_task(conn, task["u_id"], not_before, [row["intk_id"] for row in rows],
-                                      "missed_retry", expires_at, at=not_before, not_before=not_before)
+            await visits.send(conn, task["u_id"], "not_eaten", [row["intk_id"] for row in rows], now=now, slot=slot)
     except schedule.DoseRefused as refused:
         log.info("no meal retry for the %s slot of patient %s: dose %s refused (%s)", slot_label(slot), task["u_id"],
                  refused.intk_id, refused.detail)

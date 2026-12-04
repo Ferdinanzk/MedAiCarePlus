@@ -7,11 +7,11 @@ in the queue. Deadlines and progress live on reachy_task for restart recovery.
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from app import config
 from app.database import get_pool
-from app.services import consent_service, dose_state, line_pause, outbox, robot_timings
+from app.services import consent_service, dose_state, line_pause, outbox, robot_timings, visits
 
 log = logging.getLogger(__name__)
 _worker = None
@@ -143,7 +143,7 @@ async def _retry(conn, task, search, now):
     # so the minute job could never retry them. Keep them open for the name call.
     # Nest the counter in demo_search: device status already preserves this server
     # field, including on the deployed server without the separate chat-handoff change.
-    from app.services import dose_safety, reachy_tasks, schedule
+    from app.services import dose_safety, schedule
     if search.get("retry_stopped"):
         return False
     round_no = search.get("demo_round", 1)
@@ -166,12 +166,10 @@ async def _retry(conn, task, search, now):
     ids = [row["intk_id"] for row in rows]
     if not ids:
         return False
-    not_before = now + timedelta(seconds=retry_seconds)
+    not_before = visits.goes_at("nobody_found", now, retry_seconds)
     ids = await dose_safety.allowed(conn, task["u_id"], ids, at=not_before)
     if not ids:
         return False
-    expires_at = max(task.get("expires_at") or not_before,
-                     not_before + timedelta(minutes=reachy_tasks.MANUAL_TASK_MIN_MINUTES))
     try:
         async with conn.transaction():
             # Free the same slot inside this transaction; its unique open-slot index
@@ -179,9 +177,9 @@ async def _retry(conn, task, search, now):
             await conn.execute(
                 "UPDATE reachy_task SET status = 'not_found', finished_at = $2, lease_until = NULL "
                 "WHERE task_id = $1::uuid", str(task["task_id"]), now)
-            successor = await reachy_tasks.enqueue_reachy_task(
-                conn, task["u_id"], task["slot_time"], ids, "upcoming", expires_at,
-                at=not_before, not_before=not_before,
+            successor = await visits.send(
+                conn, task["u_id"], "nobody_found", ids, now=now, slot=task["slot_time"], seconds=retry_seconds,
+                until=task.get("expires_at"),
                 detail={"demo_search": {"started_at": not_before.isoformat(), "active": False,
                                         "reminded": False, "demo_retry": True,
                                         "demo_round": round_no + 1, "demo_rounds": rounds,
@@ -263,7 +261,7 @@ async def resume(conn, u_id, request_id, now=None):
     Restoring pending and the native safety checks share the wake transaction: a refusal
     rolls everything back. No face verification is waived by a medicine wake.
     """
-    from app.services import dose_safety, reachy_tasks
+    from app.services import dose_safety
     task = await conn.fetchrow(
         "SELECT * FROM reachy_task WHERE u_id = $1 AND status = 'not_found' "
         "AND detail->>'demo_waiting' = 'true' ORDER BY finished_at DESC LIMIT 1 FOR UPDATE", u_id)
@@ -278,9 +276,8 @@ async def resume(conn, u_id, request_id, now=None):
         return None
     now = now or datetime.now(timezone.utc)
     await dose_safety.check(conn, u_id, ids, at=now)
-    task_id = await reachy_tasks.enqueue_reachy_task(
-        conn, u_id, now, ids, "manual", now + timedelta(minutes=15), at=now,
-        detail={"demo_resume": True, "demo_wake_request_id": request_id})
+    task_id = await visits.send(conn, u_id, "name_call", ids, now=now,
+                                detail={"demo_resume": True, "demo_wake_request_id": request_id})
     if task_id is None:
         raise ValueError("robot_consent_required")
     await _put(conn, task["task_id"], {"demo_waiting": False, "demo_resumed_task": task_id})

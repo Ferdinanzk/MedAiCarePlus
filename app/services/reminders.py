@@ -30,7 +30,8 @@ from zoneinfo import ZoneInfo
 
 from app import config
 from app.database import get_pool
-from app.services import ai_settings, consent_service, context_info, dose_status, line_pause, med_clips, outbox, reachy_tasks
+from app.services import (ai_settings, consent_service, context_info, dose_status, line_pause, med_clips, outbox,
+                          reachy_tasks, visits)
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,6 @@ MAX_DAYS = 7
 LATE_FIRE_SECONDS = 15 * 60        # a pending reminder found this late (a restart, a stalled loop) still fires
 ROBOT_WAIT_SECONDS = 20 * 60       # handed to a check-in task that never said it: LINE or undelivered after this
 FIRING_STUCK_SECONDS = 5 * 60
-CHECKIN_MINUTES = 15               # the reminder's check-in task expires after this (as POST /api/reachy/checkin)
 MEDICINE_WORDS = ("藥", "药", "medicine", "medication", "pill", "tablet", "capsule", "drops")
 ORDINALS = med_clips.ORDINALS
 SENTENCES = {
@@ -330,8 +330,7 @@ async def _queue_checkin(reminder_id: str, u_id: int, text: str) -> str | None:
     async with get_pool().acquire() as conn, conn.transaction():
         if not reachy_tasks.checkin_allowed(await consent_service.fetch_state(conn, u_id)):
             return None
-        task_id = await reachy_tasks.enqueue_reachy_task(conn, u_id, now, [], "checkin",
-                                                         now + timedelta(minutes=CHECKIN_MINUTES))
+        task_id = await visits.send(conn, u_id, "reminder", now=now)
         if task_id is None:
             return None
         await conn.execute("UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || $2::jsonb "
