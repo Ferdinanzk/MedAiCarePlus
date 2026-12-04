@@ -233,6 +233,8 @@ class FakeDB:
         raise AssertionError(query)
 
     async def fetch(self, query, *args):
+        if (changed := dose_facts.move(query, args, self.intakes)) is not None:
+            return changed
         self._note(query)
         if dose_facts.is_facts(query):
             assert args[0] == 7
@@ -290,9 +292,6 @@ class FakeDB:
                 if task["u_id"] == args[0] and task["status"] in OPEN and ids & demo and not ids <= demo:
                     task["intk_ids"] = [i for i in task["intk_ids"] if i not in demo]
             return "UPDATE"
-        if query == "UPDATE intake SET intake_stats=$1 WHERE intk_id=$2":   # dose_confirmation._restore
-            self.intakes[args[1]]["intake_stats"] = args[0]
-            return "UPDATE 1"
         if query.startswith("UPDATE dose_confirmation SET resolution=$2, resolved_by=$3, resolved_at=$4"):
             self.confirmations[args[0]].update(resolution=args[1], resolved_by=args[2], resolved_at=args[3])
             return "UPDATE 1"

@@ -7,9 +7,41 @@ doses scheduled on the row's local day.
 """
 
 import datetime
+import re
 from zoneinfo import ZoneInfo
 
-from app.services import dose_safety
+from app.services import dose_safety, schedule
+
+
+def move(query, args, intakes) -> list[dict] | None:
+    """dose_state.move's UPDATE answered from {intk_id: row}; None for any other statement. Its `only_if` is not
+    modelled: a fake leaves out the rows that do not meet it."""
+    match = re.fullmatch(
+        r"UPDATE intake SET (.+) WHERE intk_id = ANY\(\$1::int\[\]\) AND u_id = \$2 "
+        r"AND intake_stats IN \(([^)]+)\) AND \(.+\) RETURNING intk_id", query)
+    if match is None:
+        return None
+    assignments, statuses = match.groups()
+    values = {}
+    for assignment in assignments.split(", "):
+        column, value = assignment.split(" = ", 1)
+        if value.startswith("$"):
+            value = args[int(value[1:]) - 1]
+        elif value.startswith("'") and value.endswith("'"):
+            value = value[1:-1].replace("''", "'")
+        elif value == "NOW()":
+            value = schedule.current_time()
+        else:
+            assert value in ("NULL", "FALSE"), value
+            value = None if value == "NULL" else False
+        values[column] = value
+    allowed = re.findall(r"'([^']+)'", statuses)
+    changed = []
+    for intk_id, row in intakes.items():
+        if intk_id in args[0] and row["u_id"] == args[1] and row["intake_stats"] in allowed:
+            row.update(values)
+            changed.append({"intk_id": intk_id})
+    return changed
 
 
 def is_facts(query: str) -> bool:

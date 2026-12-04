@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from app import config
 from app.database import get_pool
-from app.services import consent_service, line_pause, outbox, robot_timings
+from app.services import consent_service, dose_state, line_pause, outbox, robot_timings
 
 log = logging.getLogger(__name__)
 _worker = None
@@ -271,11 +271,8 @@ async def resume(conn, u_id, request_id, now=None):
         return None
     meta = detail(task)
     ids = meta.get("demo_waiting_ids", meta.get("demo_skipped_ids", []))
-    rows = await conn.fetch(
-        "UPDATE intake i SET intake_stats = 'pending' FROM medication m "
-        "WHERE i.med_id = m.med_id AND i.u_id = $1 AND i.intk_id = ANY($2::int[]) "
-        "AND i.intake_stats IN ('pending','missed','skipped') AND m.is_active = TRUE RETURNING i.intk_id", u_id, ids)
-    ids = [row["intk_id"] for row in rows]
+    ids = await dose_state.move(conn, u_id, ids, "name_call", only_if=(
+        "EXISTS (SELECT 1 FROM medication m WHERE m.med_id = intake.med_id AND m.is_active = TRUE)"))
     if not ids:
         await _put(conn, task["task_id"], {"demo_waiting": False})
         return None

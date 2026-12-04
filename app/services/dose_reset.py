@@ -18,7 +18,7 @@ from fastapi import HTTPException
 from app import config
 from app.database import get_pool
 from app.jobs.missed_dose_job import _slot_key
-from app.services import schedule
+from app.services import dose_state, schedule
 from app.services.reachy_tasks import meal_retry_waiting_sql
 
 log = logging.getLogger(__name__)
@@ -145,11 +145,7 @@ async def reset_today(u_id: int) -> dict:
                 # Preserve notification status and both reminder counters: resetting a
                 # demo must not replay sent reminders or suppress normal missed alerts.
                 # Past-window rows and already-pending rows are never changed.
-                await conn.execute(
-                    "UPDATE intake SET intake_stats = 'pending', actual_intake_time = NULL, units_taken = NULL, "
-                    "detection_confidence = NULL, detection_method = NULL, emot_id = NULL, taken_notified = FALSE "
-                    "WHERE u_id = $1 AND intk_id = ANY($2::int[])",
-                    u_id, ids)
+                await dose_state.move(conn, u_id, ids, "demo_reset")
             require_idle(u_id)
     except Exception as exc:
         if getattr(exc, "sqlstate", None) in ("55P03", "40P01"):

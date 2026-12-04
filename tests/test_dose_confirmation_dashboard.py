@@ -33,10 +33,7 @@ class DashboardDB(FakeDB):
                 assert self.intakes[intk_id]["intake_stats"] == "taken"
                 self.intakes[intk_id]["taken_notified"] = True
             return "UPDATE"
-        result = await super().execute(query, *args)
-        if "SET intake_stats='taken'" in query:
-            self.intakes[args[0]]["taken_notified"] = False
-        return result
+        return await super().execute(query, *args)
 
 
 @pytest.fixture

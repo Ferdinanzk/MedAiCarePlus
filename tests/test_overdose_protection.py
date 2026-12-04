@@ -881,6 +881,9 @@ def test_a_dose_recorded_again_is_reported_to_family_again():
     assert 'dedupe_key=f"taken:{u_id}:{min(intk_ids)}:{recorded}:{contact[\'id\']}"' in source
     # Nor does a dose recorded by the camera borrow an old (test) confirmation's "confirmed by" and evidence.
     assert "AND i.detection_method = 'caregiver_confirmed'" in source
-    for function in (intake_repository._commit_monitored, intake_repository.transition_intake,
-                     dose_confirmation.resolve):
-        assert "taken_notified=FALSE" in inspect.getsource(function)
+    from app.services import dose_state
+    for function, reason in ((intake_repository._commit_monitored, "camera_saw_it"),
+                             (intake_repository.transition_intake, "by_hand_taken"),
+                             (dose_confirmation.resolve, "family_said_taken")):
+        assert f'"{reason}"' in inspect.getsource(function)
+        assert "taken_notified = FALSE" in dose_state.MOVES[reason][2]

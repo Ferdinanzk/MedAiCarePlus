@@ -102,6 +102,11 @@ class FakeDB:
 
     # ── fetch ──
     async def fetch(self, query, *args):
+        if query.startswith("UPDATE intake SET intake_stats = 'taken'"):
+            # Use the time family was asked, and allow another taken report.
+            assert "actual_intake_time = $3" in query and "taken_notified = FALSE" in query
+        if (changed := dose_facts.move(query, args, self.intakes)) is not None:
+            return changed
         if dose_facts.is_facts(query):
             return dose_facts.rows(args, self.intakes, self.meds, protection=self.protection, language=self.language,
                                    confirmations=self.confirmations)
@@ -195,10 +200,6 @@ class FakeDB:
             # Recording paths lock the medicines' rows first (a dose waiting for family counts as taken).
             self.locks.append(args)
             return "SELECT"
-        if "SET intake_stats='pending_confirmation'" in query:
-            for intk_id in args[0]:
-                self.intakes[intk_id]["intake_stats"] = "pending_confirmation"
-            return "UPDATE"
         if "INSERT INTO dose_confirmation" in query:
             confirmation_id, u_id, task_id, intk_ids, previous, source, evidence = args
             self.confirmations[confirmation_id] = {
@@ -208,19 +209,9 @@ class FakeDB:
                 "created_at": schedule.current_time(), "reminded_at": None, "resolved_at": None,
                 "resolution": None, "resolved_by": None}
             return "INSERT"
-        if "SET intake_stats='taken'" in query:
-            # Stored as taken when the patient was asked (the confirmation's created_at), not when family answered.
-            assert "actual_intake_time=$3" in query and "taken_notified=FALSE" in query
-            row = self.intakes[args[0]]
-            row.update(intake_stats="taken", actual_intake_time=args[2], detection_method="caregiver_confirmed")
-            return "UPDATE"
         if "INSERT INTO notification (" in query:
             self.notifications.append({"u_id": args[0], "query": query, "args": args})
             return "INSERT"
-        if "UPDATE intake SET intake_stats=$1" in query:
-            status, intk_id = args
-            self.intakes[intk_id]["intake_stats"] = status
-            return "UPDATE"
         if "UPDATE dose_confirmation SET resolution" in query:
             confirmation_id, resolution, resolved_by, *rest = args
             self.confirmations[str(confirmation_id)].update(

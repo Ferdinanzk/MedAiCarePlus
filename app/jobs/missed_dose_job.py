@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import dose_safety, line_pause, outbox, schedule
+from app.services import dose_safety, dose_state, line_pause, outbox, schedule
 from app.services.line_service import missed_dose_alert_text
 from app.services.reachy_tasks import enqueue_reachy_task, meal_retry_waiting_sql
 
@@ -262,24 +262,18 @@ async def check_missed_doses():
                 if time_since_slot >= remind_after_retries * remind_after_secs and waiting_ids:
                     # Absence already notified family. Recheck the wait at write time;
                     # the dose can become missed at its normal time without another alert.
-                    await conn.execute(
-                        "UPDATE intake SET intake_stats = 'missed' "
-                        "WHERE intk_id = ANY($1::int[]) AND intake_stats = 'pending' "
-                        f"AND {waiting_visit_sql('intake')} "
+                    await dose_state.move(conn, u_id, waiting_ids, "missed_silently", only_if=(
+                        f"{waiting_visit_sql('intake')} "
                         f"AND NOT {active_visit_sql('intake')} "
-                        f"AND NOT {meal_retry_waiting_sql('intake')}", waiting_ids)
+                        f"AND NOT {meal_retry_waiting_sql('intake')}"))
                 if time_since_slot >= remind_after_retries * remind_after_secs and due_rows:
                     async with conn.transaction():
                         # The hold is read again as the doses are marked (review of quick fix 4): a meal retry that a robot
                         # report queued since this run's first query keeps its dose, which gets no missed mark or alert.
-                        missed = {row["intk_id"] for row in await conn.fetch(
-                            "UPDATE intake SET intake_stats = 'missed', notify_stats = 'sent' "
-                            "WHERE intk_id = ANY($1::int[]) AND intake_stats = 'pending' "
-                            f"AND NOT {active_visit_sql('intake')} "
+                        missed = set(await dose_state.move(conn, u_id, due_ids, "missed", only_if=(
+                            f"NOT {active_visit_sql('intake')} "
                             f"AND NOT {waiting_visit_sql('intake')} "
-                            f"AND NOT {meal_retry_waiting_sql('intake')} RETURNING intk_id",
-                            due_ids,
-                        )}
+                            f"AND NOT {meal_retry_waiting_sql('intake')}")))
                         if not missed:
                             continue
                         med_names = [r["med_name"] for r in due_rows if r["id"] in missed]

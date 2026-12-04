@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import MEDCARE_TIMEZONE, SECRET_KEY
 from app.database import get_pool
-from app.services import dose_emotion, dose_report, dose_safety, outbox, schedule
+from app.services import dose_emotion, dose_report, dose_safety, dose_state, outbox, schedule
 
 log = logging.getLogger(__name__)
 from app.services.intake_repository import take_stock
@@ -258,8 +258,7 @@ async def create(conn, *, u_id: int, task_id: str | None, intk_ids: list[int], s
                                     started_at=started_at, after_intake=True), now)
         ids = [row["intk_id"] for row in rows]
         previous = {str(row["intk_id"]): row["intake_stats"] for row in rows}
-        await conn.execute(
-            "UPDATE intake SET intake_stats='pending_confirmation' WHERE intk_id = ANY($1::int[])", ids)
+        await dose_state.move(conn, u_id, ids, "family_asked")
         confirmation_id = str(uuid.uuid4())
         await conn.execute(
             "INSERT INTO dose_confirmation (confirmation_id, u_id, task_id, intk_ids, previous_status, source, "
@@ -311,8 +310,8 @@ async def _restore(conn, row) -> list[int]:
             "ORDER BY intk_id FOR UPDATE", list(row["intk_ids"]), row["u_id"]):
         if intake["intake_stats"] != "pending_confirmation":
             continue
-        await conn.execute("UPDATE intake SET intake_stats=$1 WHERE intk_id=$2",
-                           previous.get(str(intake["intk_id"]), "pending"), intake["intk_id"])
+        await dose_state.move(conn, row["u_id"], [intake["intk_id"]], "family_gave_back",
+                              to=previous.get(str(intake["intk_id"]), "pending"))
         restored.append(intake["intk_id"])
     return restored
 
@@ -355,8 +354,8 @@ async def resolve(conn, confirmation_id: str, contact_id: int | None, answer: st
                 refusal = dose_safety.evaluate(facts[0], asked) if facts else None
                 if refusal is not None:
                     refusal.after_intake = True
-                    await conn.execute("UPDATE intake SET intake_stats=$1 WHERE intk_id=$2",
-                                       previous.get(str(intake["intk_id"]), "pending"), intake["intk_id"])
+                    await dose_state.move(conn, row["u_id"], [intake["intk_id"]], "family_gave_back",
+                                          to=previous.get(str(intake["intk_id"]), "pending"))
                     refused.append({"intk_id": intake["intk_id"], "detail": refusal.detail})
                     if isinstance(refusal, schedule.DoseNotDueYet):
                         not_due.append(intake["intk_id"])
@@ -366,11 +365,8 @@ async def resolve(conn, confirmation_id: str, contact_id: int | None, answer: st
                 if used is None:
                     # The caregiver saw the dose taken; record it even though stock had run out.
                     stock_empty.append(intake["intk_id"])
-                await conn.execute(
-                    "UPDATE intake SET intake_stats='taken', actual_intake_time=$3, taken_notified=FALSE, "
-                    "detection_method='caregiver_confirmed', detection_confidence=NULL, units_taken=$2 "
-                    "WHERE intk_id=$1",
-                    intake["intk_id"], used[1] if used else 0, asked)
+                await dose_state.move(conn, row["u_id"], [intake["intk_id"]], "family_said_taken",
+                                      actual_intake_time=asked, units_taken=used[1] if used else 0)
                 changed.append(intake["intk_id"])
             if refused and not changed:
                 resolution = "expired"

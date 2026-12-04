@@ -336,14 +336,15 @@ class FakeDB:
                     result.append({"u_id": t["u_id"], "slot_time": t["slot_time"]})
             return result
         if query.startswith("UPDATE intake SET intake_stats = 'missed'"):   # missed_dose_job: the missed mark
-            assert f"AND NOT {reachy_tasks.meal_retry_waiting_sql('intake')} RETURNING intk_id" in query
-            assert "AND intake_stats = 'pending'" in query
+            assert f"AND NOT {reachy_tasks.meal_retry_waiting_sql('intake')}) RETURNING intk_id" in query
+            assert "AND intake_stats IN ('pending')" in query
             assert missed_dose_job.active_visit_sql('intake') in query
-            marked = [i for i in args[0] if self.doses[i]["intake_stats"] == "pending"
-                      and not self.meal_retry_waiting(i) and not self.active_visit(i)]
-            for i in marked:
-                self.doses[i]["intake_stats"] = "missed"
-            return [{"intk_id": i} for i in marked]
+            assert f"NOT {missed_dose_job.waiting_visit_sql('intake')}" in query
+            eligible = {i: row for i, row in self.doses.items()
+                        if not self.meal_retry_waiting(i) and not self.active_visit(i)}
+            for row in eligible.values():
+                row.setdefault("u_id", 7)
+            return dose_facts.move(query, args, eligible)
         raise AssertionError(query)
 
     async def execute(self, query, *args):
@@ -884,6 +885,7 @@ def test_supported_dose_rule():
 class _ReminderConn:
     def __init__(self, rows):
         self.rows = rows
+        self.intakes = {r["id"]: {"intake_stats": "pending", **r} for r in rows}
         self.depth = 0
         self.log = []
         self.queries = []
@@ -898,12 +900,18 @@ class _ReminderConn:
 
     async def fetch(self, query, *args):
         if query.startswith("UPDATE intake SET intake_stats = 'missed'"):   # the missed mark, UPDATE ... RETURNING
-            assert f"AND NOT {reachy_tasks.meal_retry_waiting_sql('intake')} RETURNING intk_id" in query
+            assert f"AND NOT {reachy_tasks.meal_retry_waiting_sql('intake')}) RETURNING intk_id" in query
             await self.execute(query, *args)   # logged as a statement, like the others
-            assert "AND intake_stats = 'pending'" in query
+            assert "AND intake_stats IN ('pending')" in query
             assert missed_dose_job.active_visit_sql('intake') in query
-            return [{"intk_id": intk_id} for intk_id in args[0]
-                    if intk_id not in self.held_now | self.taken_now | self.visits_now]
+            silent = "notify_stats = 'sent'" not in query
+            wait = missed_dose_job.waiting_visit_sql('intake')
+            assert (f"AND ({wait}" if silent else f"AND NOT {wait}") in query
+            eligible = {i: row for i, row in self.intakes.items()
+                        if i not in self.held_now | self.taken_now | self.visits_now
+                        and not row["meal_retry_waiting"] and not row["active_visit"]
+                        and row["waiting_visit"] == silent}
+            return dose_facts.move(query, args, eligible)
         if dose_facts.is_facts(query):
             # The job's rows hold the facts a test needs (previous_time, and optionally the others).
             u_id, ids, at, zone = args
@@ -1919,7 +1927,7 @@ def test_the_missed_dose_job_leaves_a_dose_a_meal_retry_waits_for_alone(monkeypa
     assert calls == [([102], "missed_retry")]
     retry, missed = sent
     assert "Med 101" not in retry and "Med 101" not in missed and "Med 102" in missed
-    assert _updated(conn, "UPDATE intake SET intake_stats = 'missed'") == [([102],)]
+    assert _updated(conn, "UPDATE intake SET intake_stats = 'missed'") == [([102], 7)]
     ((to, family_text),) = family
     assert "Med 102" in family_text and "Med 101" not in family_text
 
@@ -1942,7 +1950,7 @@ def test_the_missed_dose_job_handles_the_dose_as_before_once_the_meal_retry_has_
     assert calls == []
     (missed,) = sent
     assert missed.startswith("❌ 用藥未完成") and "Med 101" in missed and "系統離線" not in missed
-    assert _updated(conn, "UPDATE intake SET intake_stats = 'missed'") == [([101],)]
+    assert _updated(conn, "UPDATE intake SET intake_stats = 'missed'") == [([101], 7)]
     ((to, family_text),) = family
     assert "Med 101" in family_text and "Med 102" not in family_text and "\u7cfb\u7d71\u96e2\u7dda" not in family_text
     rows = [row for row in _waiting_rows(SLOT_20, 1, waiting=()) if row["id"] == 101]   # it ended at +25 min

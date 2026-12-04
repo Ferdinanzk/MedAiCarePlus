@@ -149,6 +149,8 @@ class IntakeConn:
 
     def __init__(self, intakes, med=None, protection=True):
         self.intakes = intakes
+        for row in self.intakes.values():
+            row.setdefault("u_id", 7)
         self.med = {"med_name": "allegra", **(med or {})}
         self.protection = protection
         self.stock = Decimal("10")
@@ -186,6 +188,11 @@ class IntakeConn:
         raise AssertionError(query)
 
     async def fetch(self, query, *args):
+        if (changed := dose_facts.move(query, args, self.intakes)) is not None:
+            self.writes.append(query.split(" WHERE")[0])
+            if "intake_stats = 'taken'" in query:
+                assert "taken_notified = FALSE" in query  # family hears of it again
+            return changed
         assert dose_facts.is_facts(query), query
         # Recording locks the medication row first, in a statement of its own.
         assert len(self.locks) > len(self.facts_queries), "facts read before the medication row was locked"
@@ -198,13 +205,6 @@ class IntakeConn:
             self.locks.append(args)
             return "SELECT"
         self.writes.append(query.split(" WHERE")[0])
-        if query.startswith("UPDATE intake SET intake_stats=$1::varchar"):
-            row = self.intakes[args[2]]
-            row["intake_stats"] = args[0]
-            row["actual_intake_time"] = schedule.current_time() if args[0] == "taken" else None
-        elif query.startswith("UPDATE intake SET intake_stats='taken'"):
-            assert "taken_notified=FALSE" in query         # recorded again: family hears of it again
-            self.intakes[args[3]].update(intake_stats="taken", actual_intake_time=schedule.current_time())
 
 
 def _today():

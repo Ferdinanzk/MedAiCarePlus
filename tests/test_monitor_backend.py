@@ -15,6 +15,7 @@ sys.modules.setdefault("asyncpg", _asyncpg_stub)
 
 from app.services import intake_repository
 from app.services.monitor_service import MonitorRegistry, select_owned_observations
+import dose_facts
 
 
 def _jpeg():
@@ -218,6 +219,7 @@ class _Transaction:
 class _Connection:
     def __init__(self):
         self.executed = []
+        self.intakes = {9: {"u_id": 7, "intake_stats": "taken"}}
 
     def transaction(self):
         return _Transaction()
@@ -229,6 +231,12 @@ class _Connection:
 
     async def execute(self, query, *args):
         self.executed.append((query, args))
+
+    async def fetch(self, query, *args):
+        self.executed.append((query, args))
+        changed = dose_facts.move(query, args, self.intakes)
+        assert changed is not None, query
+        return changed
 
 
 class _Acquire:
@@ -256,7 +264,8 @@ def test_manual_status_correction_retires_monitor_event(monkeypatch):
     result = asyncio.run(intake_repository.transition_intake(7, 9, "skipped"))
     assert result == {"intk_id": 9, "status": "skipped", "changed": True}
     status_sql = next(query for query, _ in conn.executed if "UPDATE intake SET intake_stats" in query)
-    assert "$1::varchar" in status_sql
+    assert "intake_stats = 'skipped'" in status_sql
+    assert conn.intakes[9]["intake_stats"] == "skipped"
     assert any("UPDATE monitor_event SET outcome='rejected'" in query for query, _ in conn.executed)
     # Undoing the taken dose puts back exactly what it removed (half a tablet here).
     restore = next(args for query, args in conn.executed if "pills_remaining=pills_remaining+" in query)

@@ -3,7 +3,7 @@
 import json
 
 from app.database import get_pool
-from app.services import dose_emotion, dose_safety, dose_video, schedule
+from app.services import dose_emotion, dose_safety, dose_state, dose_video, schedule
 from app.services.emotion_service import LABELS
 
 
@@ -80,11 +80,9 @@ async def _commit_monitored(state, candidate: dict, method: str) -> dict:
                 "INSERT INTO emotion (u_id, emotion_type, emotion_score, context) "
                 "VALUES ($1,$2,$3,'during_ingestion') RETURNING emot_id",
                 state.u_id, label.capitalize(), float(probabilities[label]))
-        # taken_notified: a dose recorded (again) is reported to family again (taken_confirmation_job).
-        await conn.execute(
-            "UPDATE intake SET intake_stats='taken', actual_intake_time=NOW(), taken_notified=FALSE, "
-            "detection_confidence=$1, detection_method=$2, emot_id=$3, units_taken=$5 WHERE intk_id=$4",
-            candidate["confidence"], method, emot_id, state.intk_id, units)
+        await dose_state.move(
+            conn, state.u_id, [state.intk_id], "camera_saw_it",
+            detection_confidence=candidate["confidence"], detection_method=method, emot_id=emot_id, units_taken=units)
         await conn.execute(
             "INSERT INTO monitor_event (event_id, session_id, u_id, intk_id, previous_status, "
             "identity_distance, detector_score, detector_band, emotion_probabilities, outcome) "
@@ -113,11 +111,7 @@ async def undo_monitored(state, event_id: str) -> dict:
             event["intk_id"], state.u_id)
         if not row or row["intake_stats"] != "taken":
             raise ValueError("Dose status changed after this event")
-        await conn.execute(
-            "UPDATE intake SET intake_stats=$1, actual_intake_time=NULL, emot_id=NULL, "
-            "detection_confidence=NULL, detection_method=NULL, taken_notified=FALSE, units_taken=NULL "
-            "WHERE intk_id=$2",
-            event["previous_status"], event["intk_id"])
+        await dose_state.move(conn, state.u_id, [event["intk_id"]], "camera_undone", to=event["previous_status"])
         await return_stock(conn, row["med_id"], row["units_taken"])
         await conn.execute("UPDATE monitor_event SET outcome='rejected', corrected_at=NOW() WHERE event_id=$1::uuid",
                            event_id)
@@ -153,14 +147,10 @@ async def transition_intake(u_id: int, intk_id: int, new_status: str, *, method:
             units = used[1]
         elif previous == "taken":
             await return_stock(conn, row["med_id"], row["units_taken"])
-        # taken_notified is cleared on every change, as undo_monitored does: a dose that left 'taken' and is taken
-        # again must be reported to family again (taken_confirmation_job only reports rows not yet notified).
-        await conn.execute(
-            "UPDATE intake SET intake_stats=$1::varchar, "
-            "actual_intake_time=CASE WHEN $1::varchar='taken' THEN NOW() ELSE NULL END, "
-            "detection_method=CASE WHEN $1::varchar='taken' THEN $2::varchar ELSE NULL END, "
-            "detection_confidence=NULL, units_taken=$4, taken_notified=FALSE WHERE intk_id=$3::int",
-            new_status, method, intk_id, units)
+        if new_status == "taken":
+            await dose_state.move(conn, u_id, [intk_id], "by_hand_taken", detection_method=method, units_taken=units)
+        else:
+            await dose_state.move(conn, u_id, [intk_id], "by_hand_not_taken", to=new_status)
         if previous == "taken" and new_status != "taken":
             # A later manual correction must retire the evidence row. Without
             # this, /recent and the global undo endpoint can act on a stale
