@@ -22,8 +22,7 @@ from app.database import get_pool
 from app.routers.api_monitor import EndPayload, LandmarkPayload, get_session
 from app.services import (affect, after_chat, ai_settings, consent_service, conversation, dose_emotion, dose_report,
                           dose_safety, dose_status, dose_video, family_call, live_session, memory, outbox, reachy_tasks,
-                          reminders, robot_control, robot_log, robot_timings, schedule, side_talk, voice_emotion,
-                          voice_lines, wake)
+                          reminders, robot_control, robot_timings, schedule, side_talk, voice_emotion, voice_lines, wake)
 from app.services.device_auth import get_device, get_device_for_heartbeat, get_device_ws
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services.intake_detection import SessionEnded
@@ -79,21 +78,6 @@ class DoseEventPayload(BaseModel):
     intk_id: int = Field(gt=0)
     outcome: Literal["not_seen", "patient_left"]
     evidence: dict | None = None
-
-
-class RobotLogLine(BaseModel):
-    """One line of the robot's journal (medcare-robot-log service, 2 Dec 2026). Text is cut, never refused, so one odd
-    line can't hold the robot's queue (services/robot_log.py)."""
-    t: float = Field(ge=1_500_000_000, le=4_000_000_000)   # the robot's clock, seconds since 1970
-    src: str = Field(max_length=200)
-    lvl: int = Field(ge=0, le=7)                          # syslog priority: 3 error, 4 warning, 6 info
-    msg: str = Field(max_length=20_000)
-    id: str = Field(min_length=8, max_length=40, pattern=r"^[0-9a-f]+$")
-    boot: str | None = Field(default=None, max_length=40)
-
-
-class RobotLogPayload(BaseModel):
-    lines: list[RobotLogLine] = Field(max_length=1000)
 
 
 class ExtraEventPayload(BaseModel):
@@ -1629,13 +1613,3 @@ async def monitor_end(payload: EndPayload, device: dict = Depends(get_device)):
     await registry.end(state)
     await dose_emotion.flush(state)
     return {"success": True}
-
-
-@router.post("/logs")
-async def robot_logs(payload: RobotLogPayload, device: dict = Depends(get_device)):
-    """The robot's journal lines (medcare-robot-log service on the robot, 2 Dec 2026): the same tunnel as every device
-    call, so they arrive from any Wi-Fi. A line already stored (same id) is skipped; `stored` counts the new ones."""
-    async with get_pool().acquire() as conn:
-        stored = await robot_log.store(conn, device["device_id"], device["u_id"],
-                                       [line.model_dump() for line in payload.lines])
-    return {"stored": stored}

@@ -525,7 +525,7 @@ async def set_status(u_id: int, device_id: str, task_id: str, status: str, detai
         if status == "searching" and task["intk_ids"]:
             from app.services import demo_medicine
             task = await demo_medicine.begin_search(conn, task)
-        if status == "in_progress" and task["intk_ids"]:
+        if status == "in_progress" and config.REACHY_DEMO_MODE and task["intk_ids"]:
             from app.services import demo_medicine
             task = await demo_medicine.patient_found(conn, task)
         if status == "not_found" and (detail or {}).get("reason") in (

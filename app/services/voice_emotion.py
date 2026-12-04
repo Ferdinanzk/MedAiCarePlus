@@ -81,6 +81,7 @@ class Utterance:
     ended_at: float          # the caller's clock at its last frame
     early: bool = False      # read while the patient still speaks; the full one follows
     snr_db: float | None = None   # its voiced windows' RMS against the noise floor at its end, in dB
+    quiet_end: bool = False      # true only after HANGOVER_SECONDS, never an early, echo or length cut
 
 
 class Utterances:
@@ -153,6 +154,7 @@ class Utterances:
             if self._quiet * WINDOW / RATE >= HANGOVER_SECONDS:
                 done = self._close(now)
                 if done is not None:
+                    done.quiet_end = True
                     out.append(done)
             elif len(self._chunks) * WINDOW / RATE >= MAX_SECONDS:
                 done = self._close(now, keep_quiet=True)

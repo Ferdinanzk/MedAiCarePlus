@@ -44,7 +44,8 @@ FIXED_LINES = ("checkin_greeting", "repeat", "helpline", "rest", "medicine", "wi
                "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
                "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "thanks", "ack", "thinking_1",
                "thinking_2", "thinking_3", "family_no_answer", "retry_limit", "intake_low", "intake_mid", "intake_high",
-               "wake_ack", "medicine_invitation", "medicine_not_found")
+               "wake_ack", "medicine_invitation", "medicine_not_found",
+               "react_haha", "react_hehe", "react_wow", "react_oh", "react_mm", "react_mmhm", "react_yes")
 # They carry the call name: rendered per patient. The chat's lines need check-in consent; the dose flow's lines
 # (DOSE_LINES) only the robot's consent, as every line of a dose task.
 DOSE_LINES = ("not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
@@ -52,6 +53,14 @@ PATIENT_LINES = ("opening", "reminder_lead") + DOSE_LINES
 LINE_IDS = FIXED_LINES + PATIENT_LINES
 LANGUAGES = ("zh-TW", "en")
 LINE_TEXTS = {
+    # Short listening reactions (1 Dec 2026), kept and served just like the other fixed lines.
+    "react_haha": {"zh-TW": "哈哈", "en": "Ha ha."},
+    "react_hehe": {"zh-TW": "呵呵", "en": "Hehe."},
+    "react_wow": {"zh-TW": "哇", "en": "Wow."},
+    "react_oh": {"zh-TW": "哦～", "en": "Oh."},
+    "react_mm": {"zh-TW": "嗯", "en": "Mm."},
+    "react_mmhm": {"zh-TW": "嗯嗯", "en": "Mm-hm."},
+    "react_yes": {"zh-TW": "是啊", "en": "Yes."},
     "checkin_greeting": {"zh-TW": "您好！我來找您聊聊天。", "en": "Hello! I came to have a chat with you."},
     "rest": {"zh-TW": "我先休息一下，有需要再叫我喔。", "en": "I'll rest for a bit. Call me if you need anything."},
     "medicine": {"zh-TW": "該吃藥囉，我們等一下再聊。",
@@ -139,6 +148,13 @@ DOSE_TEXTS = {
 # one digit at a time; the 「嗯」 and the thinking phrases short and soft; every other line warm, calm and slow, in the
 # spirit of the medicine prompt's instructions.
 INSTRUCTIONS = {
+    "react_haha": "A very short, soft, warm natural laugh with a friend. Gentle, never loud or exaggerated.",
+    "react_hehe": "A very short, soft, warm chuckle with a friend. Gentle, never sarcastic or exaggerated.",
+    "react_wow": "A very short, warmly and pleasantly surprised reaction. Soft, never startled or loud.",
+    "react_oh": "A very short, gently interested oh, with a soft falling tone. Warm, never doubtful.",
+    "react_mm": "A very short, soft, attentive hum of listening. Calm and caring, never cheerful or amused.",
+    "react_mmhm": "A very short, soft, attentive mm-hm of listening. Warm and natural.",
+    "react_yes": "A very short, gently agreeing yes to a friend. Warm, soft and natural.",
     "companion": ("A warm, calm companion robot talking with an older adult at home. Speak slowly, gently and "
                   "clearly, as to a friend, in the language the text is written in."),
     "helpline": ("A calm, steady companion robot telling an older adult at home where to get help right now. "
@@ -187,7 +203,7 @@ def line_text(line_id: str, language: str, name: str | None = None) -> str | Non
 
 
 def instructions_for(line_id: str) -> str:
-    if line_id in ("helpline", "ack"):
+    if line_id in INSTRUCTIONS:
         return INSTRUCTIONS[line_id]
     return INSTRUCTIONS["thinking" if line_id.startswith("thinking_") else "companion"]
 

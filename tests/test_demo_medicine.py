@@ -246,29 +246,6 @@ def test_every_medicine_source_has_thirty_second_deadline_even_with_demo_off(rea
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("demo_mode", [True, False])
-def test_search_again_after_family_said_not_taken_gets_a_fresh_window(demo_mode):
-    async def scenario():
-        async with database() as conn:
-            with patch.object(config, "REACHY_DEMO_MODE", demo_mode):
-                tid = await task(conn)
-                row = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id=$1", tid)
-                await demo.begin_search(conn, row, T0)
-                await conn.execute("UPDATE reachy_task SET status='in_progress' WHERE task_id=$1", tid)
-                row = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id=$1", tid)
-                await demo.patient_found(conn, row)
-                # 4 Dec 2026, task 33ff5b58: family's "not taken" came 58 s in, and the visit ended at once as absent.
-                await conn.execute("UPDATE reachy_task SET status='searching' WHERE task_id=$1", tid)
-                row = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id=$1", tid)
-                await demo.begin_search(conn, row, T0 + timedelta(seconds=58))
-                await demo.sweep(T0 + timedelta(seconds=58.25))
-                assert await conn.fetchval("SELECT status FROM reachy_task WHERE task_id=$1", tid) == "searching"
-                assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
-                await demo.sweep(T0 + timedelta(seconds=88))
-                assert await conn.fetchval("SELECT status FROM reachy_task WHERE task_id=$1", tid) == "not_found"
-    asyncio.run(scenario())
-
-
 def test_queued_time_does_not_consume_the_thirty_second_search_window():
     async def scenario():
         async with database() as conn:

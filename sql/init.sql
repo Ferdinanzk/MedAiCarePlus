@@ -321,25 +321,6 @@ ALTER TABLE reachy_device ADD COLUMN IF NOT EXISTS applied_timing_version TEXT;
 ALTER TABLE reachy_device ADD COLUMN IF NOT EXISTS applied_timing_at TIMESTAMPTZ;
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_device_per_user ON reachy_device(u_id) WHERE revoked_at IS NULL;
 
--- 2 Dec 2026: the robot's own log (its journal and a motor reading a second), sent by the medcare-robot-log service
--- through POST /api/device/logs so it reaches the laptop on any Wi-Fi (services/robot_log.py; kept 30 days).
--- line_id comes from the journal cursor: a batch sent twice is stored once.
-CREATE TABLE IF NOT EXISTS robot_log (
-    id          BIGSERIAL PRIMARY KEY,
-    device_id   UUID NOT NULL,
-    u_id        INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,
-    logged_at   TIMESTAMPTZ NOT NULL,
-    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    source      VARCHAR(60) NOT NULL,
-    priority    SMALLINT NOT NULL,
-    message     TEXT NOT NULL,
-    line_id     VARCHAR(40) NOT NULL,
-    boot_id     VARCHAR(40),
-    UNIQUE (device_id, line_id)
-);
-CREATE INDEX IF NOT EXISTS idx_robot_log_time ON robot_log(device_id, logged_at);
-CREATE INDEX IF NOT EXISTS idx_robot_log_received ON robot_log(received_at);
-
 CREATE TABLE IF NOT EXISTS reachy_task (
     task_id      UUID PRIMARY KEY,
     u_id         INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,

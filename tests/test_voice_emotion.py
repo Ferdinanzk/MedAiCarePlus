@@ -46,7 +46,7 @@ def _reading(kind="sad", p=0.7, seconds=1.5, rest="neutral"):
 def test_one_utterance_between_two_quiet_stretches():
     utterances = voice_emotion.Utterances()
     found = _feed(utterances, _frames(QUIET, 1.0) + _frames(LOUD, 1.5) + _frames(QUIET, 1.0))
-    assert len(found) == 1 and not found[0].early
+    assert len(found) == 1 and not found[0].early and found[0].quiet_end
     assert found[0].voiced_seconds == pytest.approx(1.5)
     assert found[0].seconds == pytest.approx(1.5)            # the quiet after it is trimmed
     assert len(found[0].pcm) == 2 * 16000 * 1.5
@@ -71,12 +71,14 @@ def test_reachys_sound_is_never_read_and_ends_an_open_utterance():
     assert found == []                                                   # still speaking
     found = _feed(utterances, _frames(LOUD, 0.1), echo=True)             # Reachy talks over them
     assert len(found) == 1 and found[0].voiced_seconds == pytest.approx(1.0)
+    assert not found[0].quiet_end
 
 
 def test_a_long_utterance_is_read_early_once_then_in_full():
     utterances = voice_emotion.Utterances()
     found = _feed(utterances, _frames(QUIET, 1.0) + _frames(LOUD, 3.0) + _frames(QUIET, 1.0))
     assert [u.early for u in found] == [True, False]
+    assert [u.quiet_end for u in found] == [False, True]
     assert found[0].voiced_seconds == pytest.approx(voice_emotion.EARLY_SECONDS)
     assert found[1].voiced_seconds == pytest.approx(3.0)
 
@@ -86,6 +88,7 @@ def test_speech_without_a_pause_is_cut_at_the_longest_utterance():
     found = [u for u in _feed(utterances, _frames(QUIET, 1.0) + _frames(LOUD, 12.0) + _frames(QUIET, 1.0))
              if not u.early]
     assert [round(u.seconds, 1) for u in found] == [voice_emotion.MAX_SECONDS, 2.0]
+    assert [u.quiet_end for u in found] == [False, True]
 
 
 def test_the_noise_floor_follows_a_noisy_room():

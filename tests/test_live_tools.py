@@ -127,6 +127,22 @@ def test_with_tools_the_live_rules_send_lookups_to_the_backend(monkeypatch, lang
     assert "不能上網或查資料" not in tools and "cannot look anything up" not in tools
 
 
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("language, phrases", [
+    ("zh-TW", ("自然溫暖", "回覆開頭", "哈哈、呵呵、哇、哦～、嗯嗯、是啊", "最多一個", "要變換",
+               "不要每句都加", "悲傷、擔憂、健康或藥物", "求助專線句", "先同理", "簡短回覆", "安全規則", "不提供醫療建議")),
+    ("en", ("natural and warm", "start a reply", "At most one", "vary them", "not every reply",
+            "sad, worrying, health or medicine", "never in the help line", "empathy first", "short replies",
+            "all safety rules", "no medical advice")),
+])
+def test_live_prompt_allows_only_occasional_safe_natural_reactions(language, phrases, tools):
+    prompt = live_session.instructions(language, None, "", tools=tools)
+    for phrase in phrases:
+        assert phrase in prompt
+    assert prompt.count(live_session.NATURAL_REACTIONS[language]) == 1
+    assert ("30 個字" if language == "zh-TW" else "25 words") in prompt
+
+
 def test_the_relay_gives_tools_only_with_the_switch_and_an_agent_client(monkeypatch):
     monkeypatch.setattr(config, "LIVE_TOOLS", True)
     assert relay()._with_tools() and not relay(agent=None)._with_tools()

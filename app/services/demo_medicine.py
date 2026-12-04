@@ -129,15 +129,11 @@ async def begin_search(conn, task, now=None):
 
 
 async def patient_found(conn, task):
-    """Finding the patient ends this search and its clock: a later search of the same visit (family said "not taken",
-    4 Dec 2026) starts a fresh one. In the demo it also ends absence retries, even if the robot later reports them
-    absent again."""
+    """Finding the patient ends absence retries even if the robot later reports them absent again."""
     search = detail(task).get("demo_search")
-    if not search:
+    if not config.REACHY_DEMO_MODE or not search:
         return task
-    fields = {"demo_search": {**search, "active": False}}
-    if config.REACHY_DEMO_MODE:
-        fields["demo_search"]["retry_stopped"] = True
+    fields = {"demo_search": {**search, "retry_stopped": True}}
     await _put(conn, task["task_id"], fields)
     return {**dict(task), "detail": {**detail(task), **fields}}
 

@@ -94,6 +94,7 @@ import collections
 import datetime
 import json
 import logging
+import random
 import re
 import time
 import uuid
@@ -385,18 +386,33 @@ FLAG_TURN_SQL = "UPDATE conversation_turn SET flagged = TRUE WHERE turn_id = $1"
 
 # Spec A3: the live rules after Reachy's reply prompt. GPT-Live broke the 30-character rule in half its replies in the
 # spike, so it is stated again, firmly. The help line itself is never GPT-Live's: the robot says it (spec B3).
+NATURAL_REACTIONS = {
+    "zh-TW": ("聲音要自然溫暖；合適時可以在回覆開頭加一個短短的自然反應，例如哈哈、呵呵、哇、哦～、嗯嗯、是啊。"
+              "每次最多一個，要變換，不要每句都加；悲傷、擔憂、健康或藥物話題，以及求助專線句，一律不加。"
+              "仍然先同理、簡短回覆，遵守所有安全規則，不提供醫療建議。"),
+    "en": ("Sound natural and warm; when it fits, start a reply with a short natural reaction such as haha, hehe, "
+           "wow, oh, mm-hm or yes. At most one, vary them, and not every reply; never on sad, worrying, health or "
+           "medicine topics, and never in the help line. Keep empathy first, short replies, all safety rules and "
+           "no medical advice."),
+}
+LIVE_REACTIONS = True           # short kept-copy reactions between patient speech and GPT-Live (1 Dec 2026)
+REACTION_GAP_SECONDS = 8.0
+REACTION_MIN_SPEECH_SECONDS = 1.0
+REACTION_SEND_SECONDS = 0.1      # after the detector's 0.4 s quiet; stale reactions are dropped, never queued
+REACTION_PLAY_SECONDS = 2.0      # echo guard until the robot's idle, bounded if its playback report is lost
+
 LIVE_RULES = {
     "zh-TW": ("你正在用即時語音和長者聊天。每次只說一到兩個短句，總共一定不能超過 30 個字。"
               "所有問題都自己簡短回答；你不能上網或查資料，不要說要去查。"
               "如果對方問你是誰或是不是真人，就說你是小慈，一個用 AI 聲音說話的機器人。"
               "不要主動提起藥物、劑量或病情；對方問到時，請他問醫師或藥師。"
-              "如果對方說想傷害自己或不想活了，就說你很擔心他，你會馬上找人來幫忙。"),
+              "如果對方說想傷害自己或不想活了，就說你很擔心他，你會馬上找人來幫忙。" + NATURAL_REACTIONS["zh-TW"]),
     "en": ("You are talking with an older adult by live voice. Say one or two short sentences each time, never more "
            "than 25 words in all. Answer everything yourself, briefly: you cannot look anything up, so never offer "
            "to. If they ask who you are or whether you are a person, say you are Xiao Ci (小慈), a robot that speaks with an "
            "AI voice. Never bring up medicines, doses or illness yourself; if they ask, suggest asking a doctor or "
            "pharmacist. If they talk about hurting themselves or not wanting to live, say you are worried about them "
-           "and that you will get help right away."),
+           "and that you will get help right away." + " " + NATURAL_REACTIONS["en"]),
 }
 # The live rules with the agent's tools (config.LIVE_TOOLS): they must not forbid what the tools do. Told to answer
 # everything itself and never look anything up, GPT-Live answered 「我現在看不到你」 to 「你可以看到我嗎」 and
@@ -409,7 +425,7 @@ LIVE_RULES_TOOLS = {
               "也不要說你做不到。"
               "如果對方問你是誰或是不是真人，就說你是小慈，一個用 AI 聲音說話的機器人。"
               "不要主動提起藥物、劑量或病情；藥物資料照已存欄位回答，個別診療或改劑量請問醫師或藥師。"
-              "如果對方說想傷害自己或不想活了，就說你很擔心他，你會馬上找人來幫忙。"),
+              "如果對方說想傷害自己或不想活了，就說你很擔心他，你會馬上找人來幫忙。" + NATURAL_REACTIONS["zh-TW"]),
     "en": ("You are talking with an older adult by live voice. Say one or two short sentences each time, never more "
            "than 25 words in all. You have no browser and no clock of your own, but a backend lets you use the "
            "robot's camera, its body, the care records, the live time, web search and reminders: anything to see, to "
@@ -418,7 +434,7 @@ LIVE_RULES_TOOLS = {
            "person, say you are Xiao Ci (小慈), a robot that speaks with an AI voice. Never bring up medicines, doses or "
            "illness yourself; answer medicine information from stored fields; refer treatment or dose changes "
            "to a doctor or pharmacist. If they talk about hurting themselves or not wanting to live, say you "
-           "are worried about them and that you will get help right away."),
+           "are worried about them and that you will get help right away." + " " + NATURAL_REACTIONS["en"]),
 }
 CALL_NAME ={"zh-TW": "請稱呼對方「{name}」。", "en": "Call them {name}."}
 # Reachy's opening goes to GPT-Live as commentary, quoted as data (the TCU companion's greeting, openai_live.py greet).
@@ -537,10 +553,10 @@ def _reminder_of(task) -> dict | None:
     return reminder if isinstance(reminder, dict) and reminder.get("reminder_id") else None
 
 
-def companion_robot(bridge_version: str | None) -> bool:
+def companion_robot(bridge_version: str | None, minimum=COMPANION_VERSION) -> bool:
     """Companion spec 3.1: a start from robot app COMPANION_VERSION (0.9.0) or later is a companion session. Each of
     the version's first three parts counts by its leading digits ("0.9.0-probe" is 0.9.0; a missing part is 0); a
-    version with no leading digits, or none at all, is an older robot's."""
+    version with no leading digits, or none at all, is an older robot's. `minimum` also checks clip playback (0.16.0)."""
     if not isinstance(bridge_version, str):
         return False
     numbers = []
@@ -549,7 +565,7 @@ def companion_robot(bridge_version: str | None) -> bool:
         if digits is None:
             break
         numbers.append(int(digits.group()))
-    return bool(numbers) and tuple(numbers + [0] * (3 - len(numbers))) >= COMPANION_VERSION
+    return bool(numbers) and tuple(numbers + [0] * (3 - len(numbers))) >= minimum
 
 
 def patient_seen_recently(u_id: int) -> bool:
@@ -821,7 +837,7 @@ class LiveRelay:
     def __init__(self, robot, device: dict, *, client_factory=LiveClient, clock=time.monotonic,
                  seen=patient_seen_recently, sleep=asyncio.sleep, agent_factory=agent_bridge.AgentLiveClient,
                  face=patient_face, voice=voice_emotion.read, attention_on=attention_setting,
-                 look=attention.look_at, listener=side_talk.SideTalk.create, wake_on=wake.switch_on):
+                 look=attention.look_at, listener=side_talk.SideTalk.create, wake_on=wake.switch_on, rng=None):
         self.robot = robot
         self.device = device
         self.u_id = device["u_id"]
@@ -831,6 +847,17 @@ class LiveRelay:
         self.seen = seen
         self.face = face
         self.voice = voice                      # async (PCM16 utterance) -> voice_emotion reading | None; None: off
+        self._reaction_rng = rng if rng is not None else random.Random()
+        self._reaction_clips = False            # start announces robot app 0.16.0 or later
+        self._reaction_tried = False            # one chance per acoustic turn, even when the coin skips it
+        self._reaction_answered = False         # GPT-Live already began answering this acoustic turn
+        self._reaction_side = False             # any of this turn was not addressed to 小慈
+        self._reaction_start = float("-inf")
+        self._reaction_at = float("-inf")
+        self._reaction_last: str | None = None
+        self._reaction_until = float("-inf")
+        self._reaction_echo_at = float("-inf")  # skipped robot audio is not a patient turn's quiet gap
+        self._reaction_laugh_at = float("-inf")
         self.sleep = sleep
         self.companion = False                  # set by _open (companion_robot)
         self.language = "zh-TW"
@@ -1121,6 +1148,7 @@ class LiveRelay:
         with Reachy's opening as its first turn, and `ready`. False when the robot was sent a fallback instead. A robot
         app from COMPANION_VERSION gets the same checks, then a companion session (_open_companion)."""
         self.language = language = conversation.language_of(start.get("language"))
+        self._reaction_clips = companion_robot(start.get("bridge_version"), (0, 16, 0))
         features = start.get("features")
         self._features = frozenset(str(name) for name in features if isinstance(name, str)) \
             if isinstance(features, list) else frozenset()
@@ -1550,6 +1578,11 @@ class LiveRelay:
         for NAME_SECOND_CONFIRM_SECONDS (_second_confirm) before its reply is dropped and the bystander posture
         comes."""
         text = str(event.get("text") or "")
+        if (not event.get("side") and self._phase == "running"
+                and self._gate is not None and self._gate.state == attention.ENGAGED
+                and "laugh" in str(event.get("event") or "").lower()
+                and conversation.screen(text) is None and affect.detect(text) not in ("sad", "worried")):
+            self._reaction_laugh_at = event["end"]
         if self._phase == "paused" and not self._shadow and not self._cut_off:
             kind = conversation.screen(text)
             if kind is not None:
@@ -2089,7 +2122,7 @@ class LiveRelay:
         if self._gate is not None:
             self._attend(pcm, now)
         live = not self.companion or (self._sender is not None and self._phase in ("starting", "running"))
-        if now < self._speaking_until:
+        if now < self._speaking_until or now < self._reaction_until:
             if not live:
                 return                      # the relay's own line: its echo is no pre-roll
             pcm = bytes(len(pcm))           # and no patient speech for GPT-Live (as the robot does for its say lines)
@@ -2340,12 +2373,14 @@ class LiveRelay:
             self._finish("end", reason if reason in ROBOT_END_REASONS else "stopped")
         elif kind == "playing":
             self._robot_playing = self._opening_played = True
-            if self._reply_metrics is not None:
+            if self._reply_metrics is not None and self.clock() >= self._reaction_until:
                 self._reply_metrics.setdefault("robot_playing_ms", _ms(self.clock() - self._reply_due_at))
         elif kind == "idle":
+            reacting = self.clock() < self._reaction_until and not self._reaction_answered
+            self._reaction_until = float("-inf")
             self._robot_playing = False
             self._echo_until = max(self._echo_until, self.clock() + ECHO_TAIL_SECONDS)
-            if self._gate is not None:   # 小慈 stopped speaking (its own line or GPT-Live's): the follow-up window
+            if self._gate is not None and not reacting:   # a reaction opens no new follow-up window
                 self._gate.reply_ended(self.clock(), self._reachy_asked)
         elif kind == "speech" and self.companion:
             await self._on_speech()
@@ -3135,6 +3170,8 @@ class LiveRelay:
             return
         now = self.clock()
         loud = _loud(pcm)
+        if loud:
+            self._reaction_answered = True
         if self._praise_cut_at is not None and (loud or self._segment is not None):
             self._praise_cut_at = now
         if loud and not (self._segment is not None and (self._segment.suppressed or self._segment.confirming)):
@@ -3429,7 +3466,7 @@ class LiveRelay:
         them."""
         return ((self._segment is not None and not self._segment.suppressed and not self._segment.confirming)
                 or self._robot_playing
-                or now < self._speaking_until or now < self._echo_until)
+                or now < self._speaking_until or now < self._echo_until or now < self._reaction_until)
 
     def _hear(self, pcm: bytes) -> None:
         """One microphone frame for the voice detector, whose noise floor the energy check at a speech onset reads
@@ -3438,7 +3475,25 @@ class LiveRelay:
         if self.outcome is not None or self._risk is not None:
             return
         now = self.clock()
-        for utterance in self._utterances.feed(pcm, now, echo=self._reachy_audible(now)):
+        previous = self._utterances.last_voiced_at
+        echo = self._reachy_audible(now)
+        if echo:
+            self._reaction_echo_at = now
+        utterances = self._utterances.feed(pcm, now, echo=echo)
+        if self._utterances.last_voiced_at != previous:
+            if previous is None or now - max(previous, self._reaction_echo_at) > TURN_GAP_SECONDS:
+                self._reaction_start = now - len(pcm) / 2 / RATE
+                self._reaction_tried = self._reaction_answered = self._reaction_side = False
+            if self._gate is not None and self._gate.state != attention.ENGAGED:
+                self._reaction_side = True
+        for utterance in utterances:
+            if (utterance.quiet_end and utterance.voiced_seconds >= REACTION_MIN_SPEECH_SECONDS
+                    and not self._reaction_tried):
+                self._reaction_tried = True
+                task = asyncio.create_task(self._react_to_patient(
+                    utterance, self._reaction_start, self._utterances.last_voiced_at))
+                self._voice_tasks.add(task)
+                task.add_done_callback(self._voice_tasks.discard)
             if self.voice is None:
                 continue
             if not utterance.early:
@@ -3447,6 +3502,68 @@ class LiveRelay:
             task = asyncio.create_task(self._read_voice(utterance, number))
             self._voice_tasks.add(task)
             task.add_done_callback(self._voice_tasks.discard)
+
+    def _may_react(self, ended_at: float, started_at: float, voiced_at: float) -> bool:
+        """No wait behind a reply, safety, medicine, an ending, side talk or another utterance. Rechecked under
+        the send lock: a GPT-Live onset or a late risk decision wins over a reaction waiting for the robot."""
+        now = self.clock()
+        return (LIVE_REACTIONS and self.companion and self._reaction_clips and self.client is not None
+                and self._phase == "running" and not self._wrapping and self.outcome is None
+                and not self._voice_held() and not self._judging_cut_off
+                and not self._goodbye and self._goodbye_end_at is None and not self.medicine_busy()
+                and self._segment is None and not self._reaction_answered and not self._reachy_audible(now)
+                and self._confirming is None and self._praise_cut_at is None and now >= self._suppress_until
+                and not self._reaction_side and (self._gate is None or self._gate.state == attention.ENGAGED)
+                and started_at == self._reaction_start and now - ended_at <= REACTION_SEND_SECONDS
+                and self._utterances.last_voiced_at == voiced_at
+                and voice_emotion.HANGOVER_SECONDS - 0.001 <= now - voiced_at
+                    <= voice_emotion.HANGOVER_SECONDS + REACTION_SEND_SECONDS + 0.001
+                and now - self._reaction_at >= REACTION_GAP_SECONDS)
+
+    async def _react_to_patient(self, utterance, started_at: float, voiced_at: float) -> None:
+        """A kept, short listening sound, never a conversation turn or a mood-note injection (1 Dec 2026).
+        Utterances' 0.4 s quiet is the trigger, not its early/10 s/echo cuts. No model or render is awaited: use only
+        this turn's words, face and already available laughter/voice. The coin gets one chance per acoustic turn
+        (speech separated by TURN_GAP_SECONDS); a late lock loses its chance, so it cannot interrupt a reply.
+        Playback guards only echo: it changes no patient, quiet, pause, turn or warm-session counters."""
+        async with self._handler_lock:
+            if not self._may_react(utterance.ended_at, started_at, voiced_at) or self._reaction_rng.random() < 0.5:
+                return
+            patient = self._patient
+            words = patient.text if patient is not None and patient.last >= started_at - 0.5 else ""
+            if conversation.screen(words) is not None or conversation.wants_to_end(words):
+                return
+            mood = affect.detect(words) or affect.face_kind(self.face(self.u_id, since=started_at))
+            voice = self._voice_last
+            voice_kind = (voice_emotion.kind(voice) if voice is not None
+                          and started_at <= voice["at"] <= utterance.ended_at else None)
+            if mood in ("sad", "worried") or voice_kind in ("sad", "worried"):
+                choices, reason = ("react_mm",), "concern"
+            elif started_at <= self._reaction_laugh_at <= utterance.ended_at or voice_kind == "happy":
+                choices, reason = ("react_haha",), "laughter"
+            elif mood == "happy":
+                choices, reason = ("react_hehe", "react_wow"), "joy"
+            else:
+                choices, reason = ("react_mmhm", "react_oh", "react_yes"), "listening"
+            choices = [line for line in choices if line != self._reaction_last]
+            if not choices:
+                return   # a second sad turn or laugh gets quiet, never an inappropriate substitute
+            line_id = self._reaction_rng.choice(choices)
+            text = voice_lines.line_text(line_id, self.language)
+            try:
+                async with self._send_lock:
+                    if not self._may_react(utterance.ended_at, started_at, voiced_at):
+                        return
+                    message = self._with_clip({"type": "say", "reason": "react",
+                                               "speech_text": conversation.speech_text(text, self.language)}, line_id, text)
+                    if "clip" not in message:
+                        return   # no live voice target: never ask Matcha to make the reaction
+                    self._reaction_until = self.clock() + REACTION_PLAY_SECONDS
+                    await self.robot.send_json(message)
+                    self._reaction_at, self._reaction_last = self.clock(), line_id
+                    log.info("live reaction %s (%s)", line_id, reason)
+            except Exception:
+                self._finish("end", "disconnected")
 
     async def _read_voice(self, utterance, number: int) -> None:
         """Read one utterance (off the event loop), then handle it like GPT-Live's events, under _handler_lock."""
