@@ -4,12 +4,27 @@ import { Link } from 'react-router-dom';
 import ReachyCard from '../components/ReachyCard';
 import AiConnectionsCard from '../components/AiConnectionsCard';
 import LineAdminCard from '../components/LineAdminCard';
+import LiveHoldAdminCard from '../components/LiveHoldAdminCard';
 import { getFaceToken } from '../lib/face-auth';
 import { forgetRefusals } from '../lib/doses';
 import { rememberOverdoseProtection } from '../lib/notify-api';
 import { Bell, ShieldAlert, ShieldCheck, Users, Save, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react';
 
+interface TimingStatus {
+  state: 'using' | 'pending' | 'unconfirmed';
+  applied_at: string | null;
+}
+
+const TIMING_FIELDS = [
+  { key: 'medicine_search_seconds', min: 10, max: 300 },
+  { key: 'medicine_retry_seconds', min: 5, max: 600 },
+  { key: 'chat_rest_seconds', min: 30, max: 3600 },
+] as const;
+
 interface NotificationSettings {
+  medicine_search_seconds: number;
+  medicine_retry_seconds: number;
+  chat_rest_seconds: number;
   remind_before_minutes: number;
   remind_after_minutes: number;
   remind_after_retries: number;
@@ -31,6 +46,9 @@ function getAuthHeaders(): Record<string, string> {
 export default function Settings() {
   const { t } = useTranslation();
   const [settings, setSettings] = useState<NotificationSettings>({
+    medicine_search_seconds: 30,
+    medicine_retry_seconds: 10,
+    chat_rest_seconds: 600,
     remind_before_minutes: 5,
     remind_after_minutes: 10,
     remind_after_retries: 3,
@@ -43,6 +61,35 @@ export default function Settings() {
   const [saved, setSaved] = useState<NotificationSettings | null>(null);
   const [protectionBusy, setProtectionBusy] = useState(false);
   const [protectionError, setProtectionError] = useState('');
+
+  const [timingStatus, setTimingStatus] = useState<TimingStatus>({ state: 'unconfirmed', applied_at: null });
+  const [timingPoll, setTimingPoll] = useState(0);
+  // 30 Nov 2026: a save alone did not change the installed robot. Wait for its next heartbeat acknowledgement.
+  useEffect(() => {
+    if (!timingPoll) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let attempts = 0;
+    const poll = async () => {
+      attempts += 1;
+      let confirmed = false;
+      try {
+        const res = await fetch('/api/notify/settings', { headers: getAuthHeaders() });
+        if (res.ok) {
+          const body = await res.json();
+          if (!cancelled && body.timing_status) {
+            setTimingStatus(body.timing_status);
+            confirmed = body.timing_status.state === 'using';
+          }
+        }
+      } catch { /* A failed status read cannot confirm delivery. */ }
+      if (cancelled) return;
+      if (!confirmed && attempts < 9) timer = setTimeout(poll, 5000);
+      else if (!confirmed) setTimingStatus({ state: 'unconfirmed', applied_at: null });
+    };
+    void poll();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [timingPoll]);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -64,7 +111,11 @@ export default function Settings() {
       if (res.ok) {
         const body = await res.json();
         // An older server does not send the switch; it is on by default.
-        const data: NotificationSettings = { ...body, overdose_protection: body.overdose_protection !== false };
+        const data: NotificationSettings = {
+          medicine_search_seconds: 30, medicine_retry_seconds: 10, chat_rest_seconds: 600,
+          ...body, overdose_protection: body.overdose_protection !== false,
+        };
+        setTimingStatus(body.timing_status ?? { state: 'unconfirmed', applied_at: null });
         setSettings(data);
         setSaved(data);
         rememberOverdoseProtection(data.overdose_protection);
@@ -97,6 +148,8 @@ export default function Settings() {
       });
       if (res.ok) {
         setSaved(payload);
+        setTimingStatus({ state: 'pending', applied_at: null });
+        setTimingPoll((current) => current + 1);
         setMessage({ type: 'success', text: t('settings.savedSuccess') });
       } else {
         setMessage({ type: 'error', text: t('settings.saveFailed') });
@@ -167,7 +220,7 @@ export default function Settings() {
               aria-labelledby="overdose-title"
               aria-describedby="overdose-help"
               checked={settings.overdose_protection}
-              disabled={!saved || protectionBusy}
+              disabled={!saved || protectionBusy || saving}
               onChange={(e) => void toggleProtection(e.target.checked)}
             />
             <div className={`${TOGGLE_CLASS} peer-disabled:opacity-50`}></div>
@@ -185,6 +238,7 @@ export default function Settings() {
       <AiConnectionsCard />
 
       <LineAdminCard />
+      <LiveHoldAdminCard />
 
       {message && (
         <div className={`p-4 rounded-2xl flex items-center gap-3 border ${
@@ -196,6 +250,28 @@ export default function Settings() {
       )}
 
       <form onSubmit={handleSave} className="space-y-6">
+        <section className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm space-y-4" aria-labelledby="timings-title">
+          <h2 id="timings-title" className="text-lg font-semibold text-gray-900">{t('settings.timingsTitle')}</h2>
+          <p className="text-base text-gray-600">{t('settings.timingsHelp')}</p>
+          {TIMING_FIELDS.map(({ key, min, max }) => (
+            <div key={key} className="space-y-2">
+              <label htmlFor={key} className="block text-base font-medium text-gray-800">{t(`settings.${key}`)}</label>
+              <input id={key} type="number" required min={min} max={max} step={1}
+                value={Number.isNaN(settings[key]) ? '' : settings[key]}
+                aria-describedby={`${key}-range`}
+                onChange={(e) => setSettings({ ...settings, [key]: e.target.valueAsNumber })}
+                className="w-full rounded-xl border border-gray-300 px-4 py-3 text-lg" />
+              <p id={`${key}-range`} className="text-base text-gray-600">{t('settings.timingRange', { min, max })}</p>
+            </div>
+          ))}
+          <p role="status" aria-live="polite" className="text-base text-gray-700">
+            {saved && TIMING_FIELDS.some(({ key }) => settings[key] !== saved[key])
+              ? t('settings.timingsUnsaved')
+              : timingStatus.state === 'using' && timingStatus.applied_at
+                ? t('settings.timingsUsing', { time: new Date(timingStatus.applied_at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) })
+                : t(timingStatus.state === 'pending' ? 'settings.timingsPending' : 'settings.timingsUnconfirmed')}
+          </p>
+        </section>
         {/* 1. Before Intake Notification */}
         <div className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm space-y-4">
           <div className="flex items-center gap-3">
@@ -352,11 +428,11 @@ export default function Settings() {
 
         <button
           type="submit"
-          disabled={saving}
+          disabled={saving || protectionBusy}
           className="w-full py-4 bg-[#0057B8] hover:bg-[#003D82] text-white text-base font-semibold rounded-2xl shadow-sm transition-all duration-200 flex items-center justify-center gap-2 active:scale-98 disabled:opacity-50"
         >
           {saving ? <Loader2 className="w-5 h-5 animate-spin" /> : <Save className="w-5 h-5" />}
-          {t('settings.savePreferences')}
+          {t('settings.timingsSave')}
         </button>
       </form>
     </div>

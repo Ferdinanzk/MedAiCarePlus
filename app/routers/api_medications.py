@@ -1,15 +1,15 @@
 import datetime
 import json
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from app.dependencies import get_consented_user
 from app.database import get_pool
 from app.config import MEDCARE_TIMEZONE
-from app.services import dose_emotion, dose_safety, scan_rules, schedule
+from app.services import dose_confirmation, dose_emotion, dose_safety, scan_rules, schedule
 
 router = APIRouter(prefix="/api/medications", tags=["medications-api"])
 _MEDCARE_TZ = ZoneInfo(MEDCARE_TIMEZONE)
@@ -401,6 +401,32 @@ async def update_intake_status(
         return await transition_intake(u_id, intk_id, new_status)
     except ValueError as exc:
         return JSONResponse({"detail": str(exc)}, status_code=409)
+
+
+class DoseConfirmationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    answer: Literal["taken", "not_taken"]
+
+
+@router.post("/intake/{intk_id}/confirm")
+async def confirm_intake(
+    intk_id: int,
+    payload: DoseConfirmationPayload,
+    user: dict = Depends(get_consented_user),
+):
+    u_id = await _get_u_id(user)
+    if not u_id:
+        return JSONResponse({"detail": "User not found"}, status_code=404)
+
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        result = await dose_confirmation.answer_on_dashboard(conn, u_id, intk_id, payload.answer)
+    if result["status"] == "not_found":
+        return JSONResponse({"detail": "no_open_confirmation"}, status_code=404)
+    if result["status"] == "already_resolved":
+        return JSONResponse({"detail": "already_answered"}, status_code=409)
+    return {key: result[key] for key in ("resolution", "intk_ids", "refused", "not_due", "stock_empty")}
 
 
 @router.get("")

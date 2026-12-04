@@ -358,9 +358,9 @@ test('each tested model says whether it can think, in both languages', async ({ 
   await expect(gemini).toContainText('尚未檢查：請按「測試」');
   await expect(gemini).not.toContainText('不可思考');
   await expect(mini).toContainText('不可思考');
-  await expect(card(page).getByLabel('Reachy 的回答: 思考等級').locator('option')).toHaveText(['關閉', '低', '中', '高']);
+  await expect(card(page).getByLabel('小慈的回答: 思考等級').locator('option')).toHaveText(['關閉', '低', '中', '高']);
   await expect(card(page).getByRole('group', { name: '安全檢查', exact: true }))
-    .toContainText('此思考等級花的時間超過這項工作的上限；Reachy 可能會說固定句子。');
+    .toContainText('此思考等級花的時間超過這項工作的上限；小慈可能會說固定句子。');
   await page.getByRole('button', { name: '中文' }).first().click();
   await expect(luna).toContainText('Can think: low · medium · high');
   await expect(card(page).getByRole('group', { name: 'OpenAI · gpt-5.4-mini', exact: true })).toContainText('Can think: low');
@@ -448,7 +448,7 @@ test('each job without a usable model says so and what stops with it, in both la
   await mockApi(page, { aiBody: keylessOpenRouterSettings() });
   await page.goto('/settings');   // the app starts in Traditional Chinese
   await expect(job(page, '安全檢查')).toContainText('沒有可用的模型：這項工作無法執行。');
-  await expect(job(page, '安全檢查')).toContainText('Reachy 的模型安全檢查已停止。');
+  await expect(job(page, '安全檢查')).toContainText('小慈的模型安全檢查已停止。');
   await expect(job(page, '聊天後的摘要與記憶')).toContainText('沒有可用的模型：這項工作無法執行。');
   await expect(job(page, '聊天後的摘要與記憶')).toContainText('摘要與摘要安全檢查已停止。');
   await page.getByRole('button', { name: '中文' }).first().click();
@@ -500,7 +500,7 @@ test('a saved voice-only failure shows the same words as the last call, in both 
   await mockApi(page, { aiBody: settings });
   await page.goto('/settings');   // the app starts in Traditional Chinese
   const row = card(page).getByRole('group', { name: 'OpenRouter · openai/gpt-live-1', exact: true });
-  await expect(row).toContainText('上次呼叫失敗：語音專用模型（例如 GPT-Live 或 TTS）：無法撰寫 Reachy 的文字回覆。');
+  await expect(row).toContainText('上次呼叫失敗：語音專用模型（例如 GPT-Live 或 TTS）：無法撰寫小慈的文字回覆。');
   await page.getByRole('button', { name: '中文' }).first().click();
   await expect(row).toContainText("Last call failed: Voice-only model (like GPT-Live or a TTS model): it can't write Reachy's text replies.");
   await expect(row).not.toContainText('not_chat_model');

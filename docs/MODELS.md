@@ -29,8 +29,10 @@ This document lists every model and decision algorithm in MedAiCarePlus: what ea
 | 4d | hand_landmarks_detector.onnx | 21 hand points | MediaPipe hand landmark | 1×224×224×3 | 63 values + presence, handedness, world | ONNX Runtime CPU | laptop | `models/landmarks/` |
 | 4e | pose_detector.onnx | Person detection | MediaPipe pose detector (OpenCV Zoo export) | 1×3×224×224 | 2254 anchors × 12 + scores | ONNX Runtime CPU | laptop | `models/landmarks/` |
 | 4f | pose_landmarks_detector.onnx | 39 body points | MediaPipe pose landmark, lite | 1×256×256×3 | 195 values + heatmap, segmentation, world | ONNX Runtime CPU | laptop | `models/landmarks/` |
+| 4g | depth_anything_v2_small.onnx (optional, 3 Nov 2026) | Hand depth against the face: at the lips or in front of the face | Depth Anything V2 Small, DINOv2 ViT-S (ext) | 1×3×H×W, H and W multiples of 14 (long side 266) | H×W relative inverse depth | ONNX Runtime CPU, 4 threads | laptop (robot frames), every 3rd frame while a hand is near a face | `models/depth/` (not committed, see its README) |
+| 4h | yolox_s.onnx (optional, 3 Nov 2026; or yolox_tiny.onnx) | What the hand at the mouth holds: a phone, a cup, a toothbrush | YOLOX-S, COCO 80 classes (ext) | 1×3×640×640 BGR 0-255, letterboxed (tiny: 416) | 1×8400×85 (cx, cy, w, h, objectness, 80 scores) | ONNX Runtime CPU, 4 threads | laptop (robot frames), every 3rd frame while a hand is near a face | `models/objects/` (not committed, see its README) |
 | 5 | MediaPipe Tasks (3 models) | Face, hand, pose landmarks in the browser | same networks as 4a-4f, original TFLite | ≤ 640×480 video frame | landmarks | `@mediapipe/tasks-vision` 0.10.18, WASM, GPU or CPU | browser Web Worker | `frontend_source/public/models/*.task` |
-| 6 | Owned-hand association | Which hands belong to the verified patient | geometry rules | landmark packet + verified face box | ≤ 2 hands or skip | Python | laptop | `app/services/monitor_service.py:76-126` |
+| 6 | Owned-hand association | Which hands belong to the verified patient | geometry rules with a per-session memory (3 Nov 2026) | landmark packet + verified face box | ≤ 2 hands, `carried` when from memory | Python | laptop | `app/services/monitor_service.py` (`select_owned_observations`, `OwnershipMemory`) |
 | 7 | Pill-intake detector | Hand-to-mouth event | geometry features + temporal state machine, **no neural net** | owned face and hand landmarks with timestamps | none / uncertain 0.48 / confirmed 0.82 | Python | laptop | `app/services/intake_detection.py`, `app/services/intake_temporal.py` |
 | 8 | Recording policy and gates | Decide auto-record, ask, or ignore | thresholds and gates | detector result, fps, identity | confirmed / uncertain / none + hold reason | Python | laptop | `app/intake_v1/policy.py`, `app/services/monitor_service.py` |
 | 9 | Dose emotion result | One expression result per dose | mean of probability vectors (soft vote) | emotion samples with occlusion flags | label, score, phases, timeline | Python | laptop | `app/services/dose_emotion.py` |
@@ -218,8 +220,9 @@ The robot streams JPEG frames, and the laptop computes face, hand and pose landm
   - pose: nose, shoulders 11/12 and wrists 15/16, with sigmoid visibility.
 
 **Runtime**
-- One shared model set, ONNX Runtime with intra-op 2 threads (`landmark_service.py:54`).
-- A `ThreadPoolExecutor(max_workers=min(12, cpu_count))` (line 45). `VisionEngine.process` submits the face, hand and pose trackers of one frame to it in parallel (`engine.py:252-257`, submit at 256). The call into `process` itself runs in the default thread pool (`app/routers/api_device.py:682`).
+- One shared model set, ONNX Runtime with intra-op 1 thread (`landmark_service.py`; 2 before 16 Nov 2026).
+- A `ThreadPoolExecutor(max_workers=min(12, cpu_count))` (`LandmarkService.executor`). `VisionEngine.process` submits the face, hand and pose trackers of one frame to it in parallel (`engine.py`, `VisionEngine.process`). The call into `process` itself runs in the default thread pool (`app/routers/api_device.py`, `monitor_frame`).
+- A second pool of the same size (`LandmarkService.instances`, 16 Nov 2026, from `C:\pilldetector\harness\live_server.py`): each tracker sends the landmark runs of the faces, hands and bodies it already follows to it together, while its detector runs, and reads them back in the same order (`Tracker.step`, `instances`); a newly detected one runs in the step afterwards. A separate pool, so a tracker step never waits on the pool that runs it. Measured on 4 clips (601 frames, one session, interleaved runs on this laptop): at 640 px, engine 71-72 ms a frame at 305-308 ms of CPU before, 58-59 ms at 232-236 ms after; on the robot's 480×360 frames, 64 ms at 292 ms before, 53 ms at 214 ms after. The landmarks are unchanged (section 7 numbers re-measured with it).
 - Each monitor session has its own `VisionEngine` (trackers), and its frames are processed in order under `frame_lock` (`app/routers/api_device.py:668-682`).
 
 **Input limits:** JPEG ≤ 1,000,000 B and ≤ 1920×1080 (`app/routers/api_device.py:35,614-623`). Robot app 0.5.1+ sends 480×360 (`CLAUDE.md:88`).
@@ -239,6 +242,29 @@ On a 90-frame moving clip, the mouth and fingertip points differ by 0.6-0.8 px o
 
 **Limitations:** pose is the lite model. Hand landmarks degrade when the hand covers the mouth, which is exactly the moment of interest. The detector logic (section 7) treats a lost hand near the mouth as occlusion.
 
+### 4.1 Hand depth (optional, 3 Nov 2026)
+
+The landmarks say where a hand is in the image, not whether a hand that covers the mouth in 2D is at the lips or in front of the face. `app/services/landmarks/depth.py` reads that from a monocular depth model on the same frame.
+
+- **Model:** Depth Anything V2 Small, the fp32 ONNX export `onnx-community/depth-anything-v2-small` (Apache-2.0; 99,060,839 B, SHA-256 `afb6a5c2…1df10c`, checked at load by `LandmarkService`, `DEPTH_MODEL_SHA256`). It predicts relative inverse depth per pixel: larger is nearer, with an unknown scale and offset per frame. The file is not committed (`models/depth/README.md` has the download); without it `LandmarkService` logs "hand depth off" and nothing changes.
+- **Config:** `DEPTH_MODEL_PATH`, `DEPTH_INPUT_SIZE` (long side, default 266; the other side keeps the aspect ratio, both multiples of 14) and `DEPTH_EVERY` (default 3) in `app/config.py`; `docker-compose.yml` sets the path.
+- **When it runs** (`VisionEngine.process`, `engine.py`): beside the three trackers, on the frames after one with a fingertip within 0.6 box sizes of a face box (`near_face`), every `DEPTH_EVERY`th such frame. Measured in the app container on this laptop (4 threads): about 170 ms at 266 px, 340 ms at 364 px, 730 ms at 518 px. The fp16 export is twice as slow on CPU.
+- **The reading** (`hand_depth`): per hand, `front = (disparity on the finger − disparity of the face) / disparity of the face`. The face reference is the median of the face box with every hand's box (plus a 10 % margin) cut out, so a hand over the mouth never becomes its own reference, and needs at least 25 % of the box uncovered and a box of at least 12 map pixels. The finger sample is a small patch 15 % of the way from the mouth-nearest tip (thumb, index or middle) toward the wrist. With the far background at about 0, `front` is about (face depth − finger depth) / finger depth: 0 at the lips, about 0.3 for a hand 20 cm in front of a face 80 cm away, negative behind the face. The entry also carries the raw readings (`tip`, `ref`, `lip`, `spread`, `far`, `cover`) for analysis.
+- **Where it goes:** the packet's `hand_depth` list (in step with `hands`; `LandmarkPayload.hand_depth`, robot frames only), then the owned hands' entries ride with the detector payload (`monitor_service.landmarks`, `select_owned_observations` now also returns `hand_indices`), become `Observation.front` (`build_temporal_observations`), and are counted over the contact zone (section 7.3, `depth_no_contact`). The policy lets such an event prompt, never auto-log (section 8.1).
+- **Measured on the `C:\pilldetector` clips (33 clips, 3 Nov 2026):** the reading behaves like a depth sensor (a hand approaching reads 0.5-0.6, then 0.1-0.3 at the lips), but it does not separate the false alarms from real intakes: the cough has the hand on the mouth and the phone call has the hand on the cheek, both at the face's depth, and real intakes read the same or higher (up to 0.6 on the first contact frames). With `depth_front_threshold` 0.25 it vetoed both real auto-logs; at the shipped 0.8 it changes no verdict on these clips. Details in `C:\pilldetector\REPORT.md`.
+
+### 4.2 What the hand holds (optional, 3 Nov 2026)
+
+A phone held to the cheek, a cup or a toothbrush at the mouth makes the same hand-to-mouth geometry as a pill. `app/services/landmarks/objects.py` runs a COCO detector on the same frame and says which detected object each hand holds. A COCO detector cannot see a pill (no such class; a pill is a few pixels), so it only ever removes alerts.
+
+- **Model:** YOLOX from Megvii's release 0.1.1rc0 (Apache-2.0): `yolox_s.onnx` (640 px, 35,858,002 B) by default, `yolox_tiny.onnx` (416 px) accepted too; SHA-256 pinned in `LandmarkService` (`OBJECT_MODEL_SHA256`). Not committed (`models/objects/README.md`); without the file `LandmarkService` logs "hand objects off" and nothing changes.
+- **Config:** `OBJECT_MODEL_PATH`, `OBJECT_SCORE` (detection threshold, default 0.5) and `OBJECT_EVERY` (default 3) in `app/config.py`; `docker-compose.yml` sets the path.
+- **When it runs:** as the depth model (section 4.1): beside the trackers, on the frames after one with a hand near a face, every `OBJECT_EVERY`th such frame, on the whole frame. Measured in the app container on this laptop (4 threads): yolox_s about 170 ms, yolox_tiny about 50 ms, yolox_nano about 20 ms. On the `C:\pilldetector` clips only yolox_s saw the phone reliably (0.7-0.8); tiny saw it at 0.46 in one frame of two, and nano put a false phone on a pill hand.
+- **Pre- and post-processing** follow the YOLOX ONNX demo: letterbox to the input size with 114, BGR 0-255, no normalisation; the output's cell offsets and strides (8, 16, 32) are applied, scores are objectness × class, class-agnostic NMS at IoU 0.45. Only the `WATCHED` labels are kept (phone, remote, toothbrush, cup, bottle, wine glass, bowl, fork, knife, spoon, scissors, hair drier, book), with boxes normalised to the frame.
+- **Which hand holds what** (`held_objects`): each hand's box (the 13 points, grown by 25 %, at least 2 % of the frame) against each object's box; an overlap of at least 30 % of the smaller box counts, the largest wins. The packet carries `objects` (the frame's detections) and `hand_objects` (in step with `hands`: `{"label", "score"}` or `{"label": None}`); `LandmarkPayload` accepts both, robot frames only.
+- **Where it goes:** the owned hands' entries ride with the detector payload (`monitor_service.landmarks`), become `Observation.held_object` / `object_checked` (`build_temporal_observations`), and are counted over the contact zone (section 7.3, `object_in_hand`). The policy (section 8.1) makes a veto object a prompt at most, or no event (`INTAKE_OBJECT_VETO`).
+- **Measured on the `C:\pilldetector` clips (3 Nov 2026):** the phone call (`f_w1`) is read as `cell phone` through its contact; with `INTAKE_OBJECT_VETO=prompt` (the default) its verdict stays a prompt, with `drop` it becomes no event. No other verdict changes. Details in `C:\pilldetector\REPORT.md`.
+
 ## 5. Browser landmark models (MediaPipe Tasks)
 
 - **Library:** `@mediapipe/tasks-vision` 0.10.18 (`frontend_source/package.json:13`). WASM runtime and models are served locally from `/wasm` and `/models` (`frontend_source/src/workers/monitorWorker.ts:21-34`).
@@ -257,14 +283,16 @@ This rule decides which hands belong to the verified patient, so another person'
 
 | Step | Rule |
 |---|---|
-| Preconditions | A verified target box exists. Fewer than 4 faces, 4 poses and 8 hands; otherwise skip the frame |
+| Preconditions | A verified target box exists. (Before 3 Nov 2026: fewer than 4 faces, 4 poses and 8 hands, otherwise the frame was skipped; the crowd cap is gone) |
 | Face | The best landmark face must have IoU ≥ 0.20 with the verified box, and beat the second best by ≥ 0.12 |
-| Pose | The nose must lie inside the face box ± 0.04. Ambiguous if a second nose is less than 0.03 farther |
+| Pose | Poses are first merged: two noses within 0.25 face widths are one person seen twice (the wider shoulders kept). The nose must lie inside the face box ± 0.04. Two noses less than 0.03 apart in distance: the remembered shoulders decide, else no body. No nose in the box: the pose whose shoulders stay within `POSE_CARRY_DISTANCE` (0.12) of the last matched ones, for `POSE_CARRY_SECONDS` (2 s), is the body (carried) |
 | Shoulders | Shoulder width ≥ 0.04 (normalised) |
-| Hands | Each hand's wrist must match one of this pose's wrists (visibility ≥ 0.5), within max(0.06, 0.8 × shoulder width). If another person's wrist is within a margin of max(0.02, 0.15 × shoulder width), the whole frame is rejected |
-| Output | At most 2 owned hands, or `None` |
+| Hands | Each hand's wrist goes to the nearest visible wrist (visibility ≥ 0.5) of any body within max(0.06, 0.8 × shoulder width); if another body's wrist is within a margin of max(0.02, 0.15 × shoulder width), that hand alone is undecided (before: the whole frame was rejected). A hand the memory carries (below) is the patient's when undecided, when a neighbour's wrist won it by little (its distance at least `WEAK_RIVAL_MIN` 0.04 and half the patient's), or when the patient's wrists are hidden; a neighbour's wrist right on the root is that neighbour's hand |
+| Output | At most 2 owned hands (possibly none: the face without a body), `carried` when any rests on memory; `None` only when the patient's face can't be told (no face over the identity box, or two). With `explain=True`, the reason too |
 
-When it returns `None`, the stage becomes `WAITING_FOR_PEARL` and any active event is reset (`monitor_service.py:429-437`).
+When it returns `None` (or identity is not fresh), the stage becomes `WAITING_FOR_PEARL`. An active event survives such a gap for `OWNERSHIP_GRACE_SECONDS` (0.5 s on the packets' capture clock; the detector never sees the gap's frames) and is reset once the gap lasts longer. An event that crossed any gap is capped at `uncertain` by the policy (`ownership_gap`): it can prompt, never auto-log. Before 3 Nov 2026 the first such frame reset the event, which lost 9 of 20 real intakes on the `C:\pilldetector` clips.
+
+**Memory (3 Nov 2026, `OwnershipMemory`, one per session on `MonitorSession.ownership`, cleared when identity is lost).** The rule remembers the shoulders a nose last matched and every hand it confirmed as the patient's (wrist, confirmed at, last seen at). A confirmed hand stays the patient's for `OWNERSHIP_CARRY_SECONDS` (3 s) after its last confirmation, while it moves on smoothly: within `OWNERSHIP_CARRY_DISTANCE` (0.06) + `OWNERSHIP_CARRY_SPEED` (0.4 frame widths/s) × the time since it was last seen. Each remembered hand continues at most one hand of a frame, the nearest, and the hands the frame confirmed claim theirs first. A frame whose body or any hand rests on memory is `carried`, and `monitor_service.landmarks` sets `event_ownership_gap` for it: an event that uses such a frame may prompt, never auto-log. Why: on the `C:\pilldetector` clips the pose model loses the patient's body for up to 2.5 s exactly when the hand covers the face (`t_w2`), the patient's wrists drop below the visibility floor, a neighbour's wrist lands a little nearer than the patient's own (`t_w1`), or one far-off hand's unclear owner threw the whole frame away (`t_g3`). Measured (`C:\pilldetector\REPORT.md`, run `M_ownership`): intakes alerted 9/20 → 13/20 (real 6/11 → 9/11), but the relaxed rule also lets the detector score the face-touching gestures of the not-taken clips, which it rates `uncertain`: false prompts 2/13 → 9/13. The precision problem is the detector's own, no longer masked by frame refusals.
 
 ## 7. Pill-intake detector
 
@@ -316,7 +344,13 @@ A geometric detector with **no neural network**. It turns owned face and hand la
 - `center`: palm position normalised by frame width and height.
 - `distance`: `fingertip_to_mouth_norm`.
 - `delivery_like`: holding an object (pinch or loose grip).
-- `contradiction`: a flat-palm cover (occlusion ≥ 0.45), or the palm inside the mouth area without holding anything.
+- `contradiction`: a flat-palm cover (occlusion ≥ 0.45), or the palm inside the mouth area without holding anything
+  with an open hand: at least `PALM_TOUCH_MIN_EXTENDED` (3) of the four fingers extended (16 Nov 2026). Before, any
+  hand without a recognised grip counted; the grip recogniser reads a natural bent-index pinch as a fist, so normal
+  intakes were capped at 0.48 (`C:\pilldetector\RULES_AND_ACCURACY.md`, rule 2). Measured on the 99 labelled clips
+  (60 took, 39 not, the `C:\pilldetector` harness at 15 fps and 640 px): the detector's 0.82 band on intakes 12 → 21,
+  auto-logged intakes 5 → 9, any-alert accuracy unchanged at 71.7 %, no not-taken clip changed (their contradictions
+  are flat palms, which stay), no false auto-log.
 
 ### 7.2 Temporal state machine (`TemporalIntakePipeline`, `app/services/intake_temporal.py`)
 
@@ -371,12 +405,33 @@ Transitions are at `intake_temporal.py:217-318`.
 
 | Outcome | Condition | Confidence |
 |---|---|---|
-| `none` (`closed_mouth_sequence_rejected`) | No open mouth before, at or after contact | 0.0 |
-| `confirmed` (`coherent_delivery_sequence`) | Mouth evidence, a holding grip seen, outward motion seen, no contradiction, flat-palm share < 0.75, not forced middle | **0.82** (`HIGH_EVIDENCE_CONFIDENCE`, line 129) |
+| `none` (`closed_mouth_sequence_rejected`) | No open mouth before, at or after contact, and the mouth was never fully covered (peak mouth occlusion under `covered_mouth_occlusion`, 0.95; 8 Nov 2026: a mouth the hand hides completely reads as shut, so such an event goes on and can only prompt) | 0.0 |
+| `none` (`mouth_open_before_approach_rejected`, 8 Nov 2026) | No holding grip seen, and the mouth was open in `pre_approach_open_max` (0.35) or more of the face readings in the `pre_approach_seconds` (1.5 s) before the approach started (at least `pre_approach_min_samples`, 8): a cough, a yawn or talk, not a dose | 0.0 |
+| `confirmed` (`coherent_delivery_sequence`) | Mouth evidence, a holding grip seen, outward motion seen, no contradiction, flat-palm share < 0.75, not forced middle, and the mouth not open before the approach (16 Nov 2026: a grip after an open mouth, such as a phone held while talking, completes as `uncertain` 0.48) | **0.82** (`HIGH_EVIDENCE_CONFIDENCE`, line 129) |
 | `uncertain` with tongue support | As above but incoherent, and 2 of 3 aligned tongue frames from contact − 0.4 s to last contact + 0.6 s | 0.56 (unreachable live, see below) |
 | `uncertain` | Everything else | **0.48** (`MIDDLE_EVIDENCE_CONFIDENCE`, line 130) |
 
 Detector session store (in memory): 600 frames, 5 min active TTL, 15 min completed TTL, capacity 32 (`intake_detection.py:1224-1227`).
+
+**The mouth rules** (8 Nov 2026, branch `intake-mouth-timing`). `TemporalIntakePipeline.process` takes the face's
+mouth reading of each frame (`mouth_open`, passed by `IntakeDetectionService._process_ordered_frame`) and keeps the
+last 3 s of them; the open fraction before an approach is stored on the event (`pre_approach_open_ratio`,
+`pre_approach_samples` in the result). Both rejections re-arm the detector at once, like the closed-mouth one.
+Measured with `C:\pilldetector` on 99 clips (the 33 originals and dark and bright copies of each): accuracy with any
+alert counted as "took" went from 52.5 % to 71.7 % (false alerts 24 to 11, intakes alerted 37 to 43 of 60, no false
+auto-log), and 70.7 % when the two thresholds are chosen without each held-out gesture
+(`C:\pilldetector\CONFUSION_AND_LIGHTING.md`). The thresholds were read off these clips; new footage may score lower.
+
+**The grip cap** (16 Nov 2026, worktree `MedAiCarePlus-pillintake`). The same open-before fraction, on an event that
+did show a grip, no longer leaves it free: the event still prompts, but never reaches 0.82. Replaying the 99 clips as
+the robot streams them (the 4:3 centre at 480×360, 15 fps), the deployed detector auto-logged the phone call
+(`real/f_w1`: the phone read as a grip, the mouth open 0.41 of the time before from talking); at 640 px only the
+ownership-gap cap had held it. With the cap the phone call is a prompt at both frame shapes, no other clip changes
+outcome, and the auto-logged intakes stay 9 of 60 (with the palm-touch change of section 7.1).
+
+**Hand depth evidence** (3 Nov 2026, robot frames with the depth model, section 4.1): `_accumulate` counts the observations in the contact zone (after the first contact, distance ≤ `exit_distance`) that carry a `front`, and how many of them are at or above `depth_front_threshold` (0.8). With at least `depth_min_samples` (2) readings of which `depth_front_ratio` (0.6) or more are in front, the result says `depth_no_contact` (also `depth_samples` and `depth_front_median`). The band and confidence above are unchanged; the policy caps such an event at `uncertain`.
+
+**Object evidence** (3 Nov 2026, robot frames with the object detector, section 4.2): the same way, `_accumulate` counts the contact-zone observations the detector checked (`object_checked`) and what it saw in the hand (`held_object`). With at least `object_min_samples` (2) checked observations, the label seen in `object_ratio` (0.5) or more of them is the result's `object_in_hand` (also `object_samples`). The band and confidence are unchanged; the policy decides what a veto object means.
 
 ### 7.4 Calibration notes and limitations
 
@@ -402,6 +457,8 @@ Detector session store (in memory): 600 frames, 5 min active TTL, 15 min complet
 `decide()` (`policy.py:73-139`) can only downgrade a result. In assisted mode:
 - confidence < 0.30 → `none`;
 - a safety contradiction → `uncertain`;
+- an event that crossed an ownership gap (section 6, `ownership_gap`) or whose contact the depth model read as in front of the face (section 4.1, `depth_no_contact`) → `uncertain` (3 Nov 2026; in autonomous mode these block the auto-confirm the same way);
+- an event whose hand held a veto object through the contact (section 4.2, `object_in_hand` in `OBJECT_VETO_LABELS`: `cell phone`, `remote`, `toothbrush` by default, `INTAKE_OBJECT_VETO_LABELS`) → `uncertain` with `INTAKE_OBJECT_VETO=prompt` (the default; blocks the auto-confirm in autonomous mode too), or `none` with `INTAKE_OBJECT_VETO=drop`, in every mode (3 Nov 2026). A cup or a bottle is deliberately not a veto: pills are taken with water;
 - the detector said `confirmed` and confidence ≥ 0.75 → `confirmed`;
 - otherwise → `uncertain`.
 

@@ -1,5 +1,6 @@
 """The start (app/main.py lifespan): .env's OpenRouter key fills keyless OpenRouter connections after the first-start
-copy and before the settings are loaded, and each job left with no usable model is logged once."""
+copy and before the settings are loaded, and each job left with no usable model is logged once; the listener's models
+(SenseVoice) load with the live voice test whatever LIVE_ATTENTION says (the wake call's name check)."""
 
 import asyncio
 import sys
@@ -40,9 +41,9 @@ class Pool:
         return Ctx()
 
 
-def test_the_start_fills_keys_after_the_first_start_copy_and_warns_per_unusable_job(monkeypatch, caplog):
+def _quiet_start(monkeypatch, calls):
+    """The lifespan with no database, no network and no model services: `calls` records the AI setup's steps."""
     from app import main
-    calls = []
 
     async def nothing(*args):
         return None
@@ -94,12 +95,19 @@ def test_the_start_fills_keys_after_the_first_start_copy_and_warns_per_unusable_
     monkeypatch.setattr(main.reminders, "reload", nothing)                          # no database here
     monkeypatch.setattr(main.startup_report, "finish_in_background", lambda *a, **k: None)   # no network probes
 
-    async def start_and_stop():
-        async with main.lifespan(main.app):
-            pass
 
+async def _start_and_stop():
+    from app import main
+
+    async with main.lifespan(main.app):
+        pass
+
+
+def test_the_start_fills_keys_after_the_first_start_copy_and_warns_per_unusable_job(monkeypatch, caplog):
+    calls = []
+    _quiet_start(monkeypatch, calls)
     with caplog.at_level("WARNING"):
-        asyncio.run(start_and_stop())
+        asyncio.run(_start_and_stop())
     assert calls == ["seed", ("fill", ENV_KEY), "load", "sweep", "check"]
     assert "[LINE] photo: the start-up sweep failed (RuntimeError)" in caplog.text and "sweepSECRET" not in caplog.text
     unusable = [record.getMessage() for record in caplog.records
@@ -116,3 +124,28 @@ def test_the_apps_own_info_lines_reach_the_container_log():
     assert logging.getLogger("app.services.monitor_service").isEnabledFor(logging.INFO)
     assert logging.getLogger("app.services.ai_store").isEnabledFor(logging.INFO)
     assert logging.getLogger().handlers, "the root logger needs a handler for the app's lines to be printed"
+
+
+def test_the_listeners_models_load_with_the_live_voice_test_whatever_live_attention_says(monkeypatch):
+    """The wake call's name check (services/wake.py) needs SenseVoice even with LIVE_ATTENTION off: the heartbeat's
+    wake_call (wake.models_ready) never loads it, so without this load it stays false and no idle wake ever runs."""
+    from app.services import side_talk, voice_emotion
+
+    _quiet_start(monkeypatch, [])
+    loads = []
+
+    def get(cls):
+        loads.append(cls)
+        return types.SimpleNamespace(names=True, words=True)
+
+    monkeypatch.setattr(side_talk.Models, "get", classmethod(get))
+    monkeypatch.setattr(voice_emotion.VoiceEmotionModel, "get",
+                        classmethod(lambda cls: types.SimpleNamespace(available=False)))
+    monkeypatch.setattr(config, "LIVE_VOICE_TEST", True)
+    monkeypatch.setattr(config, "LIVE_ATTENTION", "off")
+    monkeypatch.setattr(config, "FAMILY_CALL", False)
+    asyncio.run(_start_and_stop())
+    assert loads == [side_talk.Models]
+    monkeypatch.setattr(config, "LIVE_VOICE_TEST", False)                           # neither switch: never loaded
+    asyncio.run(_start_and_stop())
+    assert loads == [side_talk.Models]

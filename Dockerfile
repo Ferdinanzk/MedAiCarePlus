@@ -36,6 +36,8 @@ COPY requirements-video.txt .
 RUN pip install --no-cache-dir --retries 5 --timeout 120 -r requirements-video.txt
 COPY requirements-context.txt .
 RUN pip install --no-cache-dir --retries 5 --timeout 120 -r requirements-context.txt
+COPY requirements-attention.txt .
+RUN pip install --no-cache-dir --retries 5 --timeout 120 -r requirements-attention.txt
 
 # Copy backend code
 COPY app/ ./app/
@@ -44,6 +46,12 @@ COPY models/face_recognition/ /models/face_recognition/
 COPY models/emotion_seed43/ /models/emotion_seed43/
 COPY models/landmarks/ /models/landmarks/
 COPY models/liveness/ /models/liveness/
+COPY models/depth/ /models/depth/
+COPY models/objects/ /models/objects/
+# The speech-emotion model is optional (models/voice_emotion/README.md); its labels always come along
+COPY models/voice_emotion/ /models/voice_emotion/
+# The attention gate's name spotter, side-talk recogniser and voice detector are optional (models/attention/SOURCE.md)
+COPY models/attention/ /models/attention/
 
 # Copy built frontend from Stage 1
 COPY --from=frontend-builder /frontend/dist /app/static/web

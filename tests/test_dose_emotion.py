@@ -186,6 +186,163 @@ def test_phases_get_their_own_uncertain_flag():
     assert dose_emotion.phase_flags(None) is None
 
 
+# ── face, voice and words (16 Nov 2026) ──────────────────────────────────────
+
+def _face(top="sad", confidence=0.66, **flags):
+    return {"top": top, "confidence": confidence, "uncertain": False, "mostly_occluded": False, **flags}
+
+
+def _voice(sad=0.8, snr_db=25.0, n=2):
+    probabilities = {name: (sad if name == "sad" else (1 - sad) / 6) for name in LABELS}
+    return {"n": n, "top": max(probabilities, key=probabilities.get), "confidence": max(probabilities.values()),
+            "probabilities": probabilities, "weight": dose_emotion.voice_weight(snr_db), "snr_db": snr_db}
+
+
+def _words(top="sad", p=0.8):
+    return {"n": 1, "top": top, "confidence": p, "probabilities": _probs(top, p)}
+
+
+def test_snapshot_reads_the_live_dose_session_at_filing():
+    """A request the robot files is built before the dose's row exists: the snapshot is that row's face reading."""
+    _, state = _session(client_type="reachy")
+    now = time.monotonic()
+    state.last_event = (now - 4.0, now - 2.0)
+    for offset, winner, occluded in ((-8.0, "sad", False), (-6.0, "sad", False), (-5.0, "sad", False),
+                                     (-3.0, "angry", True), (-1.5, "sad", False), (-1.0, "sad", False)):
+        _add(state, now + offset, winner, occluded, score=0.7)
+    face = dose_emotion.snapshot(state, now)
+    summary = dose_emotion.summarize(state.emotion_samples, state.emotion_totals, state.last_event, now)
+    assert face == {"top": "sad", "confidence": summary["dominant_score"], "basis": "event", "basis_samples": 5,
+                    "samples": 6, "mostly_occluded": False, "uncertain": False, "source": "server_face"}
+    # Thin evidence is flagged as the chip flags it, so family's line can leave it out.
+    _, thin = _session(client_type="reachy")
+    _add(thin, now - 1.0, "sad", score=0.9)
+    assert dose_emotion.snapshot(thin, now)["uncertain"] is True
+
+
+def test_snapshot_is_none_with_no_face():
+    _, state = _session(client_type="reachy")
+    assert dose_emotion.snapshot(state) is None
+
+
+def test_a_reliable_face_alone_is_the_mood():
+    assert dose_emotion.fuse_modalities(_face(), None, None) == {"label": "sad", "confidence": 0.66,
+                                                                 "sources": ["face"]}
+    assert dose_emotion.fuse_modalities(_face("happy", 0.7), None, None)["label"] == "happy"
+    # Below EMOTION_MIN, or neutral: nothing clear, so neutral, with the face as what was read.
+    assert dose_emotion.fuse_modalities(_face("sad", 0.45), None, None) == {"label": "neutral", "confidence": None,
+                                                                           "sources": ["face"]}
+
+
+@pytest.mark.parametrize("flags", [{"uncertain": True}, {"mostly_occluded": True}])
+def test_an_uncertain_or_covered_face_is_never_used(flags):
+    assert dose_emotion.fuse_modalities(_face(**flags), None, None) is None
+    assert dose_emotion.fuse_modalities(_face(**flags), None, _words())["sources"] == ["words"]
+
+
+def test_the_voice_alone_never_makes_a_negative_mood():
+    """The voice model read faint noise as sad at 0.8-0.98 (8 Nov A/B): it may only strengthen a sad the face or the
+    words found, never say it alone."""
+    assert dose_emotion.fuse_modalities(None, _voice(sad=0.95, snr_db=30.0), None) is None
+    with_calm_face = dose_emotion.fuse_modalities(_face("neutral", 0.7), _voice(sad=0.95, snr_db=30.0), None)
+    assert with_calm_face == {"label": "neutral", "confidence": None, "sources": ["face"]}
+    # A voice that heard no sadness is a calm reading of its own.
+    assert dose_emotion.fuse_modalities(None, _voice(sad=0.1), None) == {"label": "neutral", "confidence": None,
+                                                                         "sources": ["voice"]}
+
+
+def test_the_voice_is_trusted_for_sadness_only_and_by_its_signal_to_noise_ratio():
+    happy_voice = {**_voice(sad=0.05), "probabilities": _probs("happy", 0.9)}
+    assert dose_emotion.fuse_modalities(_face("happy", 0.6), happy_voice, None)["sources"] == ["face"]
+    assert dose_emotion.voice_weight(None) == dose_emotion.VOICE_UNKNOWN_WEIGHT
+    assert dose_emotion.voice_weight(10.0) == 0.0 and dose_emotion.voice_weight(8.0) == 0.0
+    assert dose_emotion.voice_weight(15.0) == 0.5 and dose_emotion.voice_weight(40.0) == 1.0
+    noisy = dose_emotion.fuse_modalities(_face(), _voice(sad=0.9, snr_db=9.0), None)
+    assert noisy == {"label": "sad", "confidence": 0.66, "sources": ["face"]}        # a noisy voice adds nothing
+    # The server model's measured sad threshold (another module owns it; the two must agree).
+    from app.services import voice_emotion
+    assert dose_emotion.VOICE_SAD_MIN == voice_emotion.VOICE_MIN["sad"]
+
+
+def test_agreeing_branches_strengthen_the_mood_and_list_every_source():
+    fused = dose_emotion.fuse_modalities(_face("sad", 0.6), _voice(sad=0.8, snr_db=25.0), _words("sad", 0.8))
+    assert fused["label"] == "sad" and fused["sources"] == ["face", "voice", "words"]
+    assert fused["confidence"] == pytest.approx(1 - 0.4 * 0.2 * 0.2, abs=1e-3)
+    half = dose_emotion.fuse_modalities(_face("sad", 0.6), _voice(sad=0.8, snr_db=15.0), None)
+    assert half["confidence"] == pytest.approx(1 - 0.4 * (1 - 0.5 * 0.8), abs=1e-3)   # half-weight voice
+    assert half["confidence"] < fused["confidence"]
+
+
+def test_the_words_decide_when_they_carry_a_feeling():
+    fused = dose_emotion.fuse_modalities(_face("happy", 0.7), None, _words("sad", 0.8))
+    assert fused == {"label": "sad", "confidence": 0.8, "sources": ["words"]}
+    # Words that name no feeling leave it to the face; unclear words never strengthen it.
+    assert dose_emotion.fuse_modalities(_face("fear", 0.6), None, _words("neutral", 0.8))["sources"] == ["face"]
+    assert dose_emotion.fuse_modalities(_face("sad", 0.6), None, _words("sad", 0.4)) == {
+        "label": "sad", "confidence": 0.6, "sources": ["face"]}
+
+
+def test_voice_and_words_are_kept_as_labels_and_numbers():
+    _, state = _session(client_type="reachy")
+    reading = {"probs": {"sad": 0.6, "worried": 0.1, "happy": 0.05, "angry": 0.05, "neutral": 0.1, "other": 0.1},
+               "top": "sad", "confidence": 0.6, "seconds": 1.4, "ms": 400, "snr_db": 18.0}
+    assert dose_emotion.add_voice(state, 100.0, reading) is True
+    assert dose_emotion.add_voice(state, 101.0, {"top": "sad"}) is False             # no probabilities: nothing
+    assert dose_emotion.add_voice(state, 101.0, None) is False
+    ((t, probabilities, seconds, snr),) = state.voice_samples
+    assert (t, seconds, snr) == (100.0, 1.4, 18.0) and set(probabilities) == set(LABELS)
+    assert probabilities["fear"] == 0.1 and probabilities["disgust"] == probabilities["surprise"] == 0.05
+    dose_emotion.add_words(state, 100.5, "worried")
+    dose_emotion.add_words(state, 101.0, None)
+    assert state.words_samples == [(100.5, "fear"), (101.0, "neutral")]
+    for i in range(dose_emotion.BRANCH_CAP + 5):
+        dose_emotion.add_words(state, 102.0 + i, None)
+    assert len(state.words_samples) == dose_emotion.BRANCH_CAP
+
+
+def test_the_branches_join_the_servers_readings_and_the_robots_summary():
+    _, state = _session(client_type="reachy")
+    loud = {"probs": {"sad": 0.7, "neutral": 0.3}, "seconds": 1.0, "snr_db": 30.0}
+    quiet = {"probs": {"sad": 0.1, "neutral": 0.9}, "seconds": 1.0, "snr_db": 5.0}     # too noisy: no weight
+    dose_emotion.add_voice(state, 100.0, loud)
+    dose_emotion.add_voice(state, 101.0, quiet)
+    dose_emotion.add_words(state, 100.0, "sad")
+    robot = {"top": "neutral", "confidence": 0.5, "samples": 1,
+             "voice": {"n": 2, "top": "sad", "confidence": 0.6, "probabilities": _probs("sad", 0.6)},
+             "words": {"n": 1, "top": "sad", "confidence": 0.9, "probabilities": _probs("sad", 0.9)}}
+    voice = dose_emotion.voice_branch(state, robot, since=0.0)
+    assert voice["n"] == 4 and voice["from"] == ["server", "robot"] and voice["top"] == "sad"
+    # loud (weight 1) and the robot's 2 (weight 0.5 each): the noisy reading counts for nothing.
+    assert voice["probabilities"]["sad"] == pytest.approx((0.7 + 2 * 0.5 * 0.6) / 2.0, abs=1e-3)
+    assert voice["weight"] == pytest.approx(2.0 / 4, abs=1e-3) and voice["snr_db"] == 17.5
+    words = dose_emotion.words_branch(state, robot, since=0.0)
+    assert words["n"] == 2 and words["top"] == "sad" and words["from"] == ["server", "robot"]
+    assert words["probabilities"]["sad"] == pytest.approx((0.8 + 0.9) / 2, abs=1e-3)
+    assert dose_emotion.voice_branch(state, robot, since=200.0)["from"] == ["robot"]   # old readings drop out
+    assert dose_emotion.words_branch(state, None, since=200.0) is None
+    # A robot branch that is not the contract's shape is ignored, never trusted.
+    assert dose_emotion.robot_branch({"n": 3, "probabilities": "sad"}) is None
+    assert dose_emotion.robot_branch({"top": "sad", "confidence": 0.7})["n"] == 1
+    mood = dose_emotion.modalities(types.SimpleNamespace(voice_samples=[], words_samples=[], robot_mood=robot),
+                                   _face("sad", 0.6), now=50.0)
+    assert mood["robot_face"] == {"n": 1, "top": "neutral", "confidence": 0.5, "fused_samples": 0}
+    assert mood["fused"]["label"] == "sad" and mood["fused"]["sources"] == ["face", "voice", "words"]
+    deaf = dose_emotion.modalities(types.SimpleNamespace(robot_mood=robot), _face("sad", 0.6), now=50.0, hear=False)
+    assert deaf["voice"] is None and deaf["words"] is None and deaf["fused"]["sources"] == ["face"]
+    assert dose_emotion.modalities(types.SimpleNamespace(), None, now=50.0) is None
+
+
+def test_the_schema_adds_the_modalities_column_after_the_table():
+    from pathlib import Path
+
+    schema = (Path(__file__).resolve().parents[1] / "sql" / "init.sql").read_text(encoding="utf-8")
+    statement = "ALTER TABLE dose_emotion ADD COLUMN IF NOT EXISTS modalities JSONB;"
+    assert statement in schema
+    assert schema.index(statement) > schema.index("CREATE TABLE IF NOT EXISTS dose_emotion")
+    assert "modalities" in dose_emotion.INSERT_SQL and "$22::jsonb" in dose_emotion.INSERT_SQL
+    assert "'mood', de.modalities->'fused'" in dose_emotion.CHIP_SQL
+
+
 # ── writing the result ───────────────────────────────────────────────────────
 
 class _Conn:
@@ -328,6 +485,45 @@ def test_a_robot_session_with_both_consents_is_written(pool):
     assert pool.conn.inserted[0][3] == "reachy"
 
 
+def test_finalize_writes_every_branch_and_the_fused_mood(monkeypatch):
+    def heard(state):
+        now = time.monotonic()
+        dose_emotion.add_voice(state, now - 1.0, {"probs": {"sad": 0.2, "neutral": 0.8}, "seconds": 1.2,
+                                                  "snr_db": 22.0})
+        dose_emotion.add_words(state, now - 1.0, "happy")
+        state.robot_mood = {"top": "neutral", "confidence": 0.5, "samples": 1, "fused_samples": 0}
+        return state
+
+    pool = _Pool(_Conn(consents=("core", "robot_camera", "robot_microphone")))
+    monkeypatch.setattr(dose_emotion, "get_pool", lambda: pool)
+    state = heard(_scored_session(client_type="reachy"))
+    assert asyncio.run(dose_emotion.finalize(state, "resolved")) is True
+    mood = json.loads(pool.conn.inserted[0][21])
+    assert set(mood) == {"face", "voice", "words", "robot_face", "fused"}
+    # The face is the row's own result (3 clear faces around the event: unsure, so it is not fused).
+    assert mood["face"]["top"] == "happy" and mood["face"]["uncertain"] is True
+    assert mood["face"]["source"] == "server_face"
+    assert mood["voice"]["n"] == 1 and mood["voice"]["from"] == ["server"] and mood["voice"]["snr_db"] == 22.0
+    assert mood["words"]["top"] == "happy" and mood["robot_face"]["top"] == "neutral"
+    assert mood["fused"] == {"label": "happy", "confidence": 0.8, "sources": ["words"]}
+    text = json.dumps(mood, ensure_ascii=False)
+    assert "我" not in text and "audio" not in text                     # labels and numbers only
+    # Without the robot's microphone consent the voice and the words are left out; the face stays.
+    pool = _Pool(_Conn())
+    monkeypatch.setattr(dose_emotion, "get_pool", lambda: pool)
+    state = heard(_scored_session(client_type="reachy"))
+    assert asyncio.run(dose_emotion.finalize(state, "resolved")) is True
+    mood = json.loads(pool.conn.inserted[0][21])
+    assert mood["voice"] is None and mood["words"] is None and mood["face"]["top"] == "happy"
+    # A session that saw no face and heard nothing stores no modalities.
+    pool = _Pool(_Conn())
+    monkeypatch.setattr(dose_emotion, "get_pool", lambda: pool)
+    _, resolved = _session()
+    resolved.dose_emotion_resolved_at = datetime.datetime(2026, 11, 16, tzinfo=UTC)
+    assert asyncio.run(dose_emotion.finalize(resolved, "resolved")) is True
+    assert pool.conn.inserted[0][21] is None
+
+
 def test_a_swept_session_is_described_at_its_last_activity(pool):
     # A closed tab: no frame for 10 minutes, then the idle sweep ends the session.
     _, state = _session()
@@ -387,6 +583,42 @@ def test_resolution_waits_for_the_after_window_unless_the_session_ends_first(poo
 
 def test_the_resolve_floor_outlasts_a_request_commit():
     assert dose_emotion.RESOLVE_FLOOR_SECONDS >= 1.0
+
+
+def test_session_end_flush_makes_emotion_available_before_immediate_chat(pool):
+    async def scenario():
+        state = _scored_session()
+        dose_emotion.note_resolution(state)
+        dose_emotion.finalize_soon(state, "session_end")
+        await dose_emotion.flush(state)
+        assert len(pool.conn.inserted) == 1
+        assert dose_emotion.pending_results(state.u_id) == []
+    asyncio.run(scenario())
+
+
+def test_slow_result_stays_available_to_chat_after_flush_timeout_and_finishes_in_background(pool, monkeypatch):
+    async def scenario():
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        insert = pool.conn.fetchval
+
+        async def delayed_insert(query, *args):
+            entered.set()
+            await gate.wait()
+            return await insert(query, *args)
+
+        monkeypatch.setattr(pool.conn, "fetchval", delayed_insert)
+        state = _scored_session()
+        dose_emotion.finalize_soon(state)
+        await entered.wait()
+        await dose_emotion.flush(state, timeout=0.001)
+        assert not state.dose_emotion_timer.cancelled()
+        assert dose_emotion.pending_results(state.u_id) == [state]
+        gate.set()
+        await state.dose_emotion_timer
+        assert len(pool.conn.inserted) == 1
+        assert dose_emotion.pending_results(state.u_id) == []
+    asyncio.run(scenario())
 
 
 def test_note_resolution_without_an_event_loop_does_nothing():
@@ -496,6 +728,16 @@ def test_vision_interval_is_four_hertz_for_a_verified_patient_until_the_dose_res
     observe = registry.start(8, None, "Jane", "Jane", mode="observe", client_type="reachy")
     _verify(observe)
     assert service.vision_interval(observe) == 0.5
+
+
+def test_a_check_in_camera_scores_its_verified_patient_ten_times_a_second():
+    """The chat's camera (robot app 0.18.1 streams it at 10 fps): every frame's face up to 10 a second once the
+    patient is verified, for the chat's mood note; unverified it stays at 2 Hz (identity)."""
+    registry = MonitorRegistry()
+    chat = registry.start(9, None, "Ann", "Ann", mode="observe", client_type="reachy", checkin_search=True)
+    assert service.vision_interval(chat) == service.VISION_INTERVAL
+    _verify(chat)
+    assert service.vision_interval(chat) == service.CHAT_VISION_INTERVAL == 0.1
 
 
 # ── scoring in the session ───────────────────────────────────────────────────
@@ -655,33 +897,38 @@ def _intake_row(**extra):
 
 
 def test_today_and_history_rows_carry_the_dose_emotion(monkeypatch):
+    mood = {"label": "sad", "confidence": 0.8, "sources": ["face", "words"]}
     chip = json.dumps({"dominant": "happy", "score": 0.81, "occluded_share": 0.62, "basis": "event", "samples": 30,
-                       "unoccluded_samples": 21, "outcome": "sent_to_family"})
+                       "unoccluded_samples": 21, "outcome": "sent_to_family", "mood": mood})
     conn = _RowsConn([_intake_row(dose_emotion=chip), _intake_row(id=10, intake_id=10, dose_emotion=None)])
     monkeypatch.setattr(api_medications, "get_pool", lambda: _RowsPool(conn))
     monkeypatch.setattr(api_history, "get_pool", lambda: _RowsPool(conn))
     today = asyncio.run(api_medications.today_medications({"u_id": 7}, "2026-10-03"))
     assert today[0]["emotion"]["dominant"] == "happy" and today[0]["emotion"]["mostly_occluded"] is True
+    assert today[0]["emotion"]["mood"] == mood
     assert today[0]["emotion"]["uncertain"] is False
     assert today[1]["emotion"] is None and "dose_emotion" not in today[0]
     query = conn.queries[0][0]
     assert "FROM dose_emotion de" in query and "dose_emotion_best.dose_emotion" in query
-    assert "de.intk_id = i.intk_id AND de.u_id = i.u_id AND i.intake_stats IN ('taken', 'pending_confirmation')" in query
+    assert "de.intk_id = i.intk_id AND de.u_id = i.u_id\n" in query
+    assert "'not_taken', i.intake_stats NOT IN ('taken', 'pending_confirmation')" in query
     history = asyncio.run(api_history.get_intake_history({"u_id": 7}, None, None, 50, 0))
     assert history["items"][0]["emotion"]["outcome"] == "sent_to_family" and history["items"][1]["emotion"] is None
     query = conn.queries[1][0]
     assert "FROM dose_emotion de" in query
     # The page is cut before the per-dose probe, so it runs only for the rows returned.
     assert query.index("LIMIT $5 OFFSET $6") < query.index("FROM dose_emotion de")
-    assert "de.intk_id = page.id AND de.u_id = $1 AND page.status IN ('taken', 'pending_confirmation')" in query
+    assert "de.intk_id = page.id AND de.u_id = $1\n" in query
+    assert "'not_taken', page.status NOT IN ('taken', 'pending_confirmation')" in query
 
 
-def test_the_chip_is_only_for_doses_taken_or_sent_on():
-    # "Expression while taking": never on a dose the session left pending or skipped, nor once the dose is no
-    # longer taken or waiting (an undo, family answering 'not taken'). The Emotion page still lists those results.
+def test_the_chip_is_for_doses_taken_or_sent_on_and_stays_marked_when_family_say_not_taken():
+    # "Expression while taking": never on a dose the session left pending or skipped. Since 16 Nov 2026 a dose that is
+    # no longer taken or waiting (family answering 'not taken', an undo) keeps its chip, marked not_taken.
     sql = dose_emotion.chip_join("i.intk_id", "i.u_id", "i.intake_stats")
     assert "de.outcome IN ('recorded', 'taken_other', 'sent_to_family', 'patient_claim')" in sql
-    assert "i.intake_stats IN ('taken', 'pending_confirmation')" in sql
+    assert "'not_taken', i.intake_stats NOT IN ('taken', 'pending_confirmation')" in sql
+    assert "AND i.intake_stats IN" not in sql   # no longer a filter
     assert "'unresolved'" not in sql and "'skipped'" not in sql
     assert "'basis_samples', de.basis_samples" in sql
 
@@ -698,10 +945,15 @@ def test_medication_emotion_list_and_detail_are_the_patients_own(monkeypatch):
            "outcome": "sent_to_family", "basis": "event", "basis_samples": 2, "occluded_share": 0.3,
            "dominant": "sad", "score": 0.6, "probabilities": json.dumps(_probs("sad", 0.6)),
            "phases": json.dumps({"before": {"dominant": "sad", "n_unoccluded": 6, "score": 0.6, "occluded": False}}),
-           "timeline": json.dumps({"points": []})}
+           "timeline": json.dumps({"points": []}),
+           "modalities": json.dumps({"face": {"top": "sad"}, "voice": None, "words": {"n": 1, "top": "sad"},
+                                     "robot_face": None,
+                                     "fused": {"label": "sad", "confidence": 0.9, "sources": ["face", "words"]}})}
     conn = _RowsConn([row])
     monkeypatch.setattr(api_emotion, "get_pool", lambda: _RowsPool(conn))
     listed = asyncio.run(api_emotion.medication_emotions({"u_id": 7}, 20))
+    assert listed[0]["mood"] == {"label": "sad", "confidence": 0.9, "sources": ["face", "words"]}
+    assert listed[0]["modalities"]["words"] == {"n": 1, "top": "sad"} and "de.modalities" in conn.queries[-1][0]
     assert listed[0]["phases"]["before"]["dominant"] == "sad" and listed[0]["mostly_occluded"] is False
     assert listed[0]["uncertain"] is True and listed[0]["phases"]["before"]["uncertain"] is False   # 2 clear frames
     assert listed[0]["status"] == "pending_confirmation"                     # the dose's status now, beside outcome
@@ -710,6 +962,7 @@ def test_medication_emotion_list_and_detail_are_the_patients_own(monkeypatch):
     assert "WHERE de.u_id = $1" in query and "DISTINCT ON (de.intk_id)" in query and args == (7, 20)
     detail = asyncio.run(api_emotion.medication_emotion_detail(9, {"u_id": 7}))
     assert detail["sessions"][0]["timeline"] == {"points": []}
+    assert detail["sessions"][0]["modalities"]["fused"]["label"] == "sad"
     query, args = conn.queries[-1]
     assert "WHERE de.u_id = $1 AND de.intk_id = $2" in query and args == (7, 9)
     conn.rows = []

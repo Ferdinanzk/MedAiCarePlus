@@ -62,10 +62,15 @@ class Conn:
         if "FROM consent" in query:
             return [{"scope": scope, "consent_id": i, "kind": "memory", "created_at": NOW, **value}
                     for i, (scope, value) in enumerate(self.consent.items())]
-        if "DISTINCT ON (kind, subject)" in query:
+        if "DISTINCT ON (kind, subject)" in query or query == memory.USABLE_FACTS_SQL:
             return [dict(f) for f in self.facts]
         if "array_agg(conversation_id" in query:
             return [dict(c) for c in self.chats]
+        if "min(created_at) AS first_said_at" in query:
+            return [dict(kind=f["kind"], subject=f["subject"], first_said_at=f["created_at"],
+                         last_said_at=f["created_at"], mentions=1) for f in self.facts]
+        if "conversation_id IS NOT NULL ORDER BY created_at DESC" in query:
+            return []
         if query.startswith("DELETE FROM patient_memory"):
             hit = [r for r in self.rows if len(args) == 1 or (r["kind"], r["subject"]) == (args[1], args[2])]
             self.rows = [r for r in self.rows if r not in hit]
@@ -142,12 +147,17 @@ def test_list_works_in_limited_mode_and_reports_enabled(client_factory):
     assert response.status_code == 200
     body = response.json()
     assert body["enabled"] is False
-    assert body["items"] == [
+    assert [{key: value for key, value in item.items()
+             if key not in {"first_said_at", "last_said_at", "mentions"}} for item in body["items"]] == [
         {"kind": "person", "subject": "amy", "text": "Amy 是孫女", "event_date": None, "source": "chat",
          "learned_at": NOW.isoformat(), "conversation_ids": [str(chat_b), str(chat_a)]},
         {"kind": "name", "subject": "preferred_name", "text": "王奶奶", "event_date": None, "source": "patient",
          "learned_at": NOW.isoformat(), "conversation_ids": []},
     ]
+    assert body["items"][0]["first_said_at"] == NOW.isoformat()
+    assert body["items"][0]["last_said_at"] == NOW.isoformat()
+    assert body["items"][0]["mentions"] == 1
+    assert body["graph"] is not None
 
     state.update(CORE_ONLY)                 # core alone is not memory consent
     assert client.get("/api/memory").json()["enabled"] is False

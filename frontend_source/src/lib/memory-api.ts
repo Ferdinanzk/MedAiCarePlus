@@ -10,9 +10,33 @@ export interface MemoryFact {
   source: 'chat' | 'patient';
   learned_at: string;
   conversation_ids: string[];
+  first_said_at?: string | null;
+  last_said_at?: string | null;
+  mentions?: number;
 }
 
-export interface MemoryList { enabled: boolean; items: MemoryFact[] }
+export type MemoryGraphNodeKind = 'me' | 'person_hub' | 'group' | MemoryKind;
+export type MemoryGraphLinkType = 'has' | 'about' | 'mentions' | 'same_chat';
+
+export interface MemoryGraphNode {
+  id: string;
+  kind: MemoryGraphNodeKind;
+  label?: string;
+  subject?: string;
+  first_said_at?: string | null;
+  last_said_at?: string | null;
+  mentions?: number;
+  event_date?: string | null;
+}
+
+export interface MemoryGraphLink {
+  source: string;
+  target: string;
+  type: MemoryGraphLinkType;
+}
+
+export interface MemoryGraphData { nodes: MemoryGraphNode[]; links: MemoryGraphLink[] }
+export interface MemoryList { enabled: boolean; items: MemoryFact[]; graph?: MemoryGraphData | null }
 export interface MemoryInput { kind: MemoryKind; text: string; event_date?: string | null }
 
 const where = (kind: MemoryKind, subject: string) =>

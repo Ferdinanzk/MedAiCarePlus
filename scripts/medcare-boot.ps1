@@ -270,7 +270,17 @@ $exitCode = 0
 try {
     Write-Line 'run' ("begins (repo $RepoRoot, project $ComposeProject, user $env:USERNAME)")
 
-    # 1. network: the stack binds the device port to this address, so nothing is right before it exists
+    $remoteServerUrl = ([string](Read-EnvValue 'REACHY_REMOTE_SERVER_URL')).TrimEnd('/')
+    if ($remoteServerUrl) {
+        $remoteUri = [uri]$remoteServerUrl
+        if (-not $remoteUri.IsAbsoluteUri -or $remoteUri.Scheme -ne 'https' -or
+            -not $remoteUri.Host -or $remoteUri.AbsolutePath -ne '/' -or
+            $remoteUri.Query -or $remoteUri.Fragment -or $remoteUri.UserInfo) {
+            throw 'REACHY_REMOTE_SERVER_URL must be an HTTPS origin without a path, query or credentials'
+        }
+    }
+
+    # 1. network: the tunnel needs internet; LAN mode also binds to this address.
     $lan = Wait-Until { Get-LanAdapter } 180 3
     if ($null -eq $lan) {
         Set-Stage 'network' $false 'no IPv4 address with a default route after 180 s (Wi-Fi not connected?)'
@@ -280,7 +290,7 @@ try {
         $category = if ($profile) { "$($profile.NetworkCategory)" } else { 'unknown' }
         Set-Stage 'network' $true ("{0} {1}/{2} ({3}, {4}, network '{5}', profile {6})" -f $lan.Alias, $lan.Ip, $lan.Prefix,
             $(if ($lan.Dhcp) { 'DHCP' } else { 'static' }), 'default route', $(if ($ssid) { $ssid } else { 'wired' }), $category)
-        if ($category -eq 'Private') {
+        if ($category -eq 'Private' -and -not $remoteServerUrl) {
             Write-Line 'network' "warning: the network is Private, but the firewall's inbound rules for the Docker backend are Public-only; run scripts\install-autostart.ps1 -Firewall in an admin PowerShell (or set the network to Public) or the robot cannot reach port 8001"
         }
         $subnet = ($lan.Ip -replace '\.\d+$', '.')
@@ -306,7 +316,7 @@ try {
         } else {
             if (-not (Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
                 Write-Line 'docker' "engine down: starting $exe"
-                Start-Process -FilePath $exe | Out-Null
+                Start-Process -FilePath $exe -WindowStyle Hidden | Out-Null
                 $script:Changed += 'docker started'
             } else {
                 Write-Line 'docker' 'Docker Desktop is running but the engine does not answer yet; waiting'
@@ -320,15 +330,16 @@ try {
         }
     }
 
-    # 3. env: DEVICE_BIND must be this laptop's current address, or the robot's port is never bound on the host
+    # 3. remote mode uses a stable loopback bind; LAN mode follows the laptop's current IP.
     $envChanged = $false
-    if ($null -ne $lan) {
+    if ($remoteServerUrl -or $null -ne $lan) {
+        $wantedBind = if ($remoteServerUrl) { '127.0.0.1' } else { $lan.Ip }
         $current = Read-EnvValue 'DEVICE_BIND'
-        if ($current -ne $lan.Ip) {
-            Set-EnvValue 'DEVICE_BIND' $lan.Ip
+        if ($current -ne $wantedBind) {
+            Set-EnvValue 'DEVICE_BIND' $wantedBind
             $envChanged = $true
-            $script:Changed += "DEVICE_BIND $current -> $($lan.Ip)"
-            Set-Stage 'env' $true ("DEVICE_BIND was {0}, now {1} (.env backed up); the app container will be recreated" -f $(if ($current) { $current } else { 'unset' }), $lan.Ip)
+            $script:Changed += "DEVICE_BIND $current -> $wantedBind"
+            Set-Stage 'env' $true ("DEVICE_BIND was {0}, now {1} (.env backed up); the app container will be recreated" -f $(if ($current) { $current } else { 'unset' }), $wantedBind)
         } else {
             Set-Stage 'env' $true "DEVICE_BIND=$current matches the network"
         }
@@ -442,8 +453,10 @@ try {
     } elseif ($script:Results['ports'] -ne 'OK') {
         Skip-Stage 'robot' 'the server is not reachable on its device port, so the robot could not use it'
     } else {
-        $robot = Find-Robot $(if ($Reconcile) { 5 } else { 120 })
-        if (-not $robot) {
+        $robot = Find-Robot $(if ($Reconcile -or $remoteServerUrl) { 5 } else { 120 })
+        if (-not $robot -and $remoteServerUrl) {
+            Skip-Stage 'robot' "remote mode: no robot on this LAN; it reconnects independently to $remoteServerUrl"
+        } elseif (-not $robot) {
             Set-Stage 'robot' $false 'the robot was not found (REACHY_ROBOT_HOST, reachy-mini.local, ARP by REACHY_ROBOT_MAC); is it on and on this network?'
         } else {
             Write-Line 'robot' "found at $robot (daemon answers)"
@@ -458,7 +471,7 @@ try {
                 if ($null -eq $up) { Write-Line 'robot' 'warning: the robot app did not answer on :8042 within 120 s' }
             }
             $config = Invoke-Json 'Get' "http://$robot`:8042/api/config"
-            $expected = "http://$bindIp`:8001"
+            $expected = if ($remoteServerUrl) { $remoteServerUrl } else { "http://$bindIp`:8001" }
             $urlOk = $false
             $otherServer = $false
             $undecided = ''
@@ -467,6 +480,20 @@ try {
             } elseif ("$($config.app_url)".TrimEnd('/') -eq $expected) {
                 $urlOk = $true
                 Write-Line 'robot' "app_url already $expected"
+            } elseif ($remoteServerUrl) {
+                $status = Invoke-Json 'Get' "http://$robot`:8042/api/status"
+                if ($status -and ($status.task_id -or $status.slot_state)) {
+                    $undecided = 'a session is running; the HTTPS address will be applied on the next reconcile'
+                } else {
+                    $answer = Invoke-Json 'Post' "http://$robot`:8042/api/config" @{ app_url = $expected } 20
+                    $urlOk = $null -ne $answer -and "$($answer.config.app_url)".TrimEnd('/') -eq $expected
+                    if ($urlOk) {
+                        $script:Changed += "robot app_url changed to fixed HTTPS endpoint"
+                        Write-Line 'robot' "app_url set to fixed HTTPS endpoint $expected"
+                    } else {
+                        $undecided = 'saving the fixed HTTPS endpoint failed'
+                    }
+                }
             } else {
                 $status = Invoke-Json 'Get' "http://$robot`:8042/api/status"
                 $busy = $status -and ($status.task_id -or $status.slot_state)

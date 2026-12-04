@@ -21,8 +21,8 @@ sys.modules.setdefault("asyncpg", _asyncpg_stub)
 from app import config
 from app.config import PUBLIC_PORT
 from app.dependencies import get_current_user
-from app.routers import api_reachy
-from app.services import consent_service, reachy_tasks, robot_control
+from app.routers import api_device, api_reachy
+from app.services import after_chat, consent_service, reachy_tasks, robot_control
 
 REPO = Path(__file__).resolve().parent.parent
 DEVICE_ID = uuid.uuid4()
@@ -47,7 +47,8 @@ class FakeConn:
     COALESCE keeps the stored value when its argument is NULL (checked on PostgreSQL 16 when this was written)."""
 
     def __init__(self):
-        self.user = {"reachy_call_name": None, "name": "Pearl", "reachy_meal_retry": False, "reachy_mic_muted": False}
+        self.user = {"reachy_call_name": None, "name": "Pearl", "reachy_meal_retry": False, "reachy_mic_muted": False,
+                     "reachy_attention": True, "reachy_wake": True}
         self.device = {"device_id": DEVICE_ID, "auto_record": False, "live_voice": False}
         self.status_detail = None   # the robot's last heartbeat report (asyncpg hands JSONB back as text)
         self.last_seen_at = None    # the robot's last heartbeat (None: never, so offline)
@@ -56,6 +57,9 @@ class FakeConn:
         self.control_reads = []   # (args, transaction depth) of each read of the robot's control address
         self.volume_writes = []   # (args, transaction depth) of each write of the volume the robot answered
         self.volume_error = False
+        self.chat = None          # the check-in chat running now (api_reachy.RUNNING_CHAT_SQL; asyncpg gives a UUID)
+        self.chat_ended_before = False   # END_CHAT_SQL finds it already ended by another writer
+        self.chat_ends = []       # (args, transaction depth) of each END_CHAT_SQL
 
     def transaction(self):
         return _Transaction(self)
@@ -68,7 +72,8 @@ class FakeConn:
                     "landmark_fps": None, "status_detail": self.status_detail}
         if "FROM reachy_task WHERE u_id = $1" in query:
             return None
-        if query == 'SELECT reachy_call_name, name, reachy_meal_retry, reachy_mic_muted FROM "user" WHERE u_id = $1':
+        if query == ('SELECT reachy_call_name, name, reachy_meal_retry, reachy_mic_muted, reachy_attention, reachy_wake '
+                     'FROM "user" WHERE u_id = $1'):
             return dict(self.user) if args[0] == 7 else None
         raise AssertionError(query)
 
@@ -89,6 +94,11 @@ class FakeConn:
         if query == api_reachy.CONTROL_SQL:   # quick fix 9: the control address the robot's heartbeat kept
             self.control_reads.append((args, self.depth))
             return self.status_detail if self.device is not None and args[0] == self.device["device_id"] else None
+        if query == api_reachy.RUNNING_CHAT_SQL:
+            return self.chat if args[0] == 7 else None
+        if query == api_reachy.END_CHAT_SQL:
+            self.chat_ends.append((args, self.depth))
+            return None if self.chat_ended_before else uuid.UUID(args[0])
         raise AssertionError(query)
 
     async def execute(self, query, *args):
@@ -109,6 +119,18 @@ class FakeConn:
             self.updates.append((query, args))
             if args[0] == 7:
                 self.user["reachy_mic_muted"] = args[1]
+            return "UPDATE 1"
+        if query == 'UPDATE "user" SET reachy_attention = $2 WHERE u_id = $1':
+            assert self.depth > 0
+            self.updates.append((query, args))
+            if args[0] == 7:
+                self.user["reachy_attention"] = args[1]
+            return "UPDATE 1"
+        if query == 'UPDATE "user" SET reachy_wake = $2 WHERE u_id = $1':
+            assert self.depth > 0
+            self.updates.append((query, args))
+            if args[0] == 7:
+                self.user["reachy_wake"] = args[1]
             return "UPDATE 1"
         if query == api_reachy.MIC_VOLUME_SQL:   # quick fix 9: the volume the robot answered, as jsonb || does
             self.volume_writes.append((args, self.depth))
@@ -191,9 +213,9 @@ def test_status_gives_no_call_name_when_the_registered_name_breaks_the_name_rule
     assert status["call_name"] is None and status["call_name_custom"] is False
 
 
-def test_status_without_a_robot_is_unchanged(env):
+def test_status_without_a_robot_includes_demo_mode(env):
     env.conn.device = None
-    assert env.client.get("/api/reachy/status").json() == {"paired": False}
+    assert env.client.get("/api/reachy/status").json() == {"paired": False, "demo_mode": config.REACHY_DEMO_MODE}
 
 
 # ── PATCH /api/reachy/settings ───────────────────────────────────────────────
@@ -564,3 +586,191 @@ def test_a_new_call_name_renders_the_opening_ahead(env, monkeypatch):
     assert ahead == [7, 7]
     assert _settings(env, {"call_name": "我不想活了"}).status_code == 422
     assert ahead == [7, 7]                                    # nothing saved, nothing rendered
+
+
+# ── The attention gate (15 Nov 2026): answer only when called or looked at, little reactions to side talk ──
+
+def test_status_gives_the_attention_switch_on_by_default(env):
+    assert env.client.get("/api/reachy/status").json()["attention"] is True
+    env.conn.user["reachy_attention"] = False
+    assert env.client.get("/api/reachy/status").json()["attention"] is False
+
+
+def test_the_attention_switch_is_saved_and_a_field_left_out_keeps_it(env):
+    body = _settings(env, {"attention": False}).json()   # what the card's switch sends
+    assert body["attention"] is False and env.conn.user["reachy_attention"] is False
+    for kept in ({}, {"auto_record": True}, {"meal_retry": True}, {"attention": None}):
+        response = _settings(env, kept)
+        assert response.status_code == 200 and response.json()["attention"] is False
+    assert [args for query, args in env.conn.updates if "reachy_attention" in query] == [(7, False)]
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, "off", [], {}])
+def test_the_attention_switch_takes_only_a_boolean(env, value):
+    response = _settings(env, {"attention": value, "auto_record": True})
+    assert response.status_code == 422 and env.conn.updates == []
+    assert env.conn.user["reachy_attention"] is True
+
+
+def test_the_schema_adds_the_attention_switch_on_by_default():
+    """Per patient, on "user" like the other switches, so re-pairing the robot keeps it; on by default."""
+    sql = (REPO / "sql" / "init.sql").read_text(encoding="utf-8")
+    statement = 'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS reachy_attention BOOLEAN NOT NULL DEFAULT TRUE;'
+    assert sql.count(statement) == 1 and sql.index(statement) > sql.index('CREATE TABLE IF NOT EXISTS "user"')
+
+
+# ── The wake call (16 Nov 2026, services/wake.py): 小慈 listens for its name while it rests ──
+
+def test_status_gives_the_wake_switch_on_by_default(env):
+    assert env.client.get("/api/reachy/status").json()["wake"] is True
+    env.conn.user["reachy_wake"] = False
+    assert env.client.get("/api/reachy/status").json()["wake"] is False
+
+
+def test_the_wake_switch_is_saved_and_a_field_left_out_keeps_it(env):
+    body = _settings(env, {"wake": False}).json()   # what the card's switch sends
+    assert body["wake"] is False and env.conn.user["reachy_wake"] is False
+    assert body["attention"] is True and env.conn.user["reachy_attention"] is True   # its own switch, untouched
+    for kept in ({}, {"auto_record": True}, {"attention": False}, {"wake": None}):
+        response = _settings(env, kept)
+        assert response.status_code == 200 and response.json()["wake"] is False
+    assert [args for query, args in env.conn.updates if "reachy_wake" in query] == [(7, False)]
+    assert _settings(env, {"wake": True}).json()["wake"] is True
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, "off", [], {}])
+def test_the_wake_switch_takes_only_a_boolean(env, value):
+    response = _settings(env, {"wake": value, "auto_record": True})
+    assert response.status_code == 422 and env.conn.updates == []
+    assert env.conn.user["reachy_wake"] is True
+
+
+def test_the_schema_adds_the_wake_switch_on_by_default():
+    """Per patient, on "user" like the other switches, so re-pairing the robot keeps it; on by default (the card
+    shows it only while the live voice test is on)."""
+    sql = (REPO / "sql" / "init.sql").read_text(encoding="utf-8")
+    statement = 'ALTER TABLE "user" ADD COLUMN IF NOT EXISTS reachy_wake BOOLEAN NOT NULL DEFAULT TRUE;'
+    assert sql.count(statement) == 1 and sql.index(statement) > sql.index('CREATE TABLE IF NOT EXISTS "user"')
+
+
+# ── End conversation (16 Nov 2026): the card ends 小慈's running check-in chat, as after a goodbye ──
+
+CHAT = uuid.uuid4()
+
+
+class FakeRelay:
+    """The patient's live relay as api_device._live_chats holds it: `outcome` how the chat already ends or falls back
+    (None: it runs), medicine_busy answers `busy`, patient_speaking answers `speaking`; end_on_web counts the presses
+    that ended it."""
+
+    def __init__(self, conversation_id=CHAT, busy=False, speaking=False, outcome=None):
+        self.conversation_id, self.busy, self.speaking, self.outcome = str(conversation_id), busy, speaking, outcome
+        self.ended = 0
+
+    def medicine_busy(self):
+        return self.busy
+
+    def patient_speaking(self):
+        return self.speaking
+
+    def end_on_web(self):
+        self.ended += 1
+        return True
+
+
+@pytest.fixture
+def post_chat(monkeypatch):
+    """The post-chat work each press starts (after_chat.process), recorded as it is started."""
+    started = []
+
+    def process(conversation_id, u_id):
+        started.append((conversation_id, u_id))
+
+        async def run():
+            return "done"
+        return run()
+
+    monkeypatch.setattr(after_chat, "process", process)
+    return started
+
+
+def _end_chat(env, conversation_id=CHAT):
+    return env.client.post("/api/reachy/checkin/end", json={"conversation_id": str(conversation_id)})
+
+
+def test_status_names_the_running_check_in_chat(env):
+    assert env.client.get("/api/reachy/status").json()["chat_id"] is None
+    env.conn.chat = CHAT
+    assert env.client.get("/api/reachy/status").json()["chat_id"] == str(CHAT)
+    assert _settings(env, {"auto_record": True}).json()["chat_id"] == str(CHAT)   # a switch's answer keeps it
+
+
+def test_the_running_chat_is_an_open_conversation_of_the_visit_the_robot_runs():
+    for part in ("JOIN reachy_task t ON t.task_id = c.task_id", "c.ended_at IS NULL", "t.status = 'in_progress'",
+                 "t.expires_at > NOW()", "ORDER BY c.started_at DESC LIMIT 1"):
+        assert part in api_reachy.RUNNING_CHAT_SQL
+    assert "AND ended_at IS NULL RETURNING" in api_reachy.END_CHAT_SQL   # never a second ending of a chat
+
+
+def test_end_conversation_ends_the_live_chat_through_its_relay(env, monkeypatch, post_chat):
+    relay = FakeRelay()
+    monkeypatch.setitem(api_device._live_chats, 7, relay)
+    response = _end_chat(env)
+    assert response.status_code == 200 and response.json() == {"ended": True, "live": True}
+    assert relay.ended == 1
+    assert env.conn.chat_ends == [] and post_chat == []   # the relay ends the conversation itself (its wrap-up)
+
+
+@pytest.mark.parametrize("relay, refusal", [
+    (dict(busy=True), "medicine_in_progress"),                 # a medicine step or a reminder runs in the chat
+    (dict(speaking=True), "patient_speaking"),                 # words the chat has not handled yet would be dropped
+    (dict(busy=True, speaking=True), "medicine_in_progress"),
+    (dict(outcome=types.SimpleNamespace(kind="fallback")), "chat_ending"),   # its wrap-up still stores the last turns
+    (dict(outcome=types.SimpleNamespace(kind="end"), busy=True), "chat_ending"),
+])
+def test_end_conversation_waits_while_the_live_chat_cannot_end_safely_now(env, monkeypatch, post_chat, relay,
+                                                                        refusal):
+    """The card says why and to press again in a moment; nothing ends, in the relay or the database."""
+    relay = FakeRelay(**relay)
+    monkeypatch.setitem(api_device._live_chats, 7, relay)
+    env.conn.chat = CHAT
+    response = _end_chat(env)
+    assert response.status_code == 409 and response.json()["detail"] == refusal
+    assert relay.ended == 0 and env.conn.chat_ends == [] and post_chat == []
+
+
+def test_end_conversation_ends_the_text_chat_in_the_database(env, post_chat):
+    """Today's text chat, or a live chat that fell back to it once its relay let go of the patient's slot: the
+    conversation ends here as /api/device/conversations/{id}/end ends it, and the robot's next turn is screened, then
+    gets 409 (tests/test_conversation.py)."""
+    env.conn.chat = CHAT
+    response = _end_chat(env)
+    assert response.status_code == 200 and response.json() == {"ended": True, "live": False}
+    assert env.conn.chat_ends == [((str(CHAT), "ended_on_web"), 1)]   # in the transaction that found it running
+    assert post_chat == [(str(CHAT), 7)]
+
+
+@pytest.mark.parametrize("now", ["nothing", "a_newer_live_chat"])
+def test_end_conversation_never_ends_another_chat(env, monkeypatch, post_chat, now):
+    relay = None
+    if now == "a_newer_live_chat":
+        newer = uuid.uuid4()
+        relay = FakeRelay(conversation_id=newer)
+        monkeypatch.setitem(api_device._live_chats, 7, relay)
+        env.conn.chat = newer
+    response = _end_chat(env)   # the chat the card showed has ended meanwhile
+    assert response.status_code == 409 and response.json()["detail"] == "no_chat_running"
+    assert env.conn.chat_ends == [] and post_chat == [] and (relay is None or relay.ended == 0)
+
+
+def test_a_chat_the_robot_ended_meanwhile_gets_no_second_post_chat_work(env, post_chat):
+    env.conn.chat, env.conn.chat_ended_before = CHAT, True   # the robot's /end landed between the read and the update
+    assert _end_chat(env).json() == {"ended": True, "live": False}
+    assert post_chat == []
+
+
+@pytest.mark.parametrize("body", [{}, {"conversation_id": "not-a-uuid"}, {"conversation_id": None}])
+def test_end_conversation_needs_the_chats_id(env, body, post_chat):
+    env.conn.chat = CHAT
+    assert env.client.post("/api/reachy/checkin/end", json=body).status_code == 422
+    assert env.conn.chat_ends == [] and post_chat == []

@@ -98,6 +98,15 @@ def test_the_render_starts_at_once_with_one_try_of_10_s_and_the_patient_gets_the
     assert other is None and unknown is None                       # never issued to that patient; never issued
 
 
+def test_a_reply_with_a_hotline_number_is_rendered_with_it_spelled_out(speech):
+    async def scenario():
+        clip = speech_clips.issue(7, "緊急的話請打 119。", "zh-TW")
+        return await speech_clips.get(7, clip["key"])
+
+    assert asyncio.run(scenario())[:4] == b"RIFF"
+    assert speech.renders[0][0] == "緊急的話請打 一一九。"   # yī, not yāo
+
+
 def test_the_route_waits_at_most_8_s_for_a_render_still_running(speech, monkeypatch):
     assert speech_clips.WAIT_SECONDS == 8
     monkeypatch.setattr(speech_clips, "WAIT_SECONDS", 0.05)

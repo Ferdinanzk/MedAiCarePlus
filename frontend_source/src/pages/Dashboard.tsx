@@ -9,6 +9,7 @@ import {
   FileText,
   Plus,
   ChevronRight,
+  ChevronDown,
   Clock,
   CheckCircle2,
   XCircle,
@@ -21,6 +22,8 @@ import {
 } from 'lucide-react';
 import ServiceCard from '../components/ui/ServiceCard';
 import DoseEmotionChip from '../components/DoseEmotionChip';
+import TakenDoseDetails from '../components/TakenDoseDetails';
+import InsightsPanel from '../components/InsightsPanel';
 import type { DoseEmotion } from '../lib/dose-emotion';
 import { MoodBadge } from './Conversations';
 import { fetchConversations, startCheckin, type ConversationSummary } from '../lib/reachy-api';
@@ -100,6 +103,7 @@ export default function Dashboard() {
   const [checkinNotice, setCheckinNotice] = useState('');
   const [manualReminderBusy, setManualReminderBusy] = useState(false);
   const [manualReminderNotice, setManualReminderNotice] = useState('');
+  const [openDose, setOpenDose] = useState<number | null>(null);
 
   const getGreeting = useCallback(() => {
     const hour = new Date().getHours();
@@ -188,6 +192,33 @@ export default function Dashboard() {
           ? t('intake.pendingConfirmation') : t('dashboard.actionFailed'));
       }
       await fetchTodayData();
+    } finally {
+      setBusyDose(null);
+    }
+  };
+
+  const confirmDose = async (dose: TodayMedication, answer: 'taken' | 'not_taken') => {
+    const token = localStorage.getItem('face_auth_token');
+    setBusyDose(dose.id);
+    setActionError('');
+    try {
+      const resp = await fetch(`/api/medications/intake/${dose.id}/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ answer }),
+      });
+      if (!resp.ok) {
+        setActionError(resp.status === 404 || resp.status === 409
+          ? t('dashboard.confirmGone') : t('dashboard.actionFailed'));
+      } else {
+        const body = await resp.json();
+        if (body.intk_ids.length === 0 && body.refused.length > 0) {
+          setActionError(t('dashboard.confirmRefused'));
+        }
+      }
+      await fetchTodayData();
+    } catch {
+      setActionError(t('dashboard.actionFailed'));
     } finally {
       setBusyDose(null);
     }
@@ -404,6 +435,7 @@ export default function Dashboard() {
                   group === 'due' ? 'text-[#0057B8]' : group === 'awaiting' ? 'text-amber-700' : 'text-gray-500'}`}>
                   {t(`dashboard.today.${group}`)} · {groups[group].length}
                 </h4>
+                {group === 'awaiting' && <p className="px-1 text-base text-gray-600">{t('dashboard.confirmHint')}</p>}
                 {groups[group].map((dose) => {
                   const canTake = dose.pills_remaining >= dose.units_per_dose;
                   // A later dose can be started from due_from on; the server refuses it before then, and (with
@@ -436,8 +468,20 @@ export default function Dashboard() {
                         {dose.emotion?.dominant && (
                           <div className="mt-1">
                             <DoseEmotionChip dominant={dose.emotion.dominant} score={dose.emotion.score}
-                              occluded={dose.emotion.mostly_occluded} uncertain={dose.emotion.uncertain} />
+                              occluded={dose.emotion.mostly_occluded} uncertain={dose.emotion.uncertain}
+                              notTaken={dose.emotion.not_taken} />
                           </div>
+                        )}
+                        {dose.status === 'taken' && (
+                          <button
+                            onClick={() => setOpenDose(openDose === dose.id ? null : dose.id)}
+                            aria-expanded={openDose === dose.id}
+                            aria-controls={`dose-details-${dose.id}`}
+                            className="mt-1 -ml-1 flex items-center gap-1 px-1 py-2 text-sm font-medium text-[#0057B8] hover:text-[#003D82]"
+                          >
+                            {openDose === dose.id ? t('doseDetails.hide') : t('doseDetails.show')}
+                            <ChevronDown className={`w-4 h-4 transition-transform ${openDose === dose.id ? 'rotate-180' : ''}`} aria-hidden="true" />
+                          </button>
                         )}
                       </div>
                       {group === 'due' || group === 'later' ? (
@@ -459,10 +503,33 @@ export default function Dashboard() {
                             </button>
                           )}
                         </div>
+                      ) : group === 'awaiting' ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {getStatusBadge(dose.status)}
+                          <button
+                            onClick={() => void confirmDose(dose, 'taken')}
+                            disabled={busyDose === dose.id}
+                            className="px-4 py-2 bg-green-700 text-white text-base font-medium rounded-lg hover:bg-green-800 active:scale-95 transition-all touch-target-large disabled:bg-gray-200 disabled:text-gray-600"
+                          >
+                            {t('dashboard.confirmTaken')}
+                          </button>
+                          <button
+                            onClick={() => void confirmDose(dose, 'not_taken')}
+                            disabled={busyDose === dose.id}
+                            className="px-4 py-2 border border-gray-200 text-gray-700 text-base rounded-lg hover:bg-gray-50 touch-target-large disabled:opacity-50"
+                          >
+                            {t('dashboard.confirmNotTaken')}
+                          </button>
+                        </div>
                       ) : block?.reason === 'expired' ? (
                         <span className="text-sm font-medium px-2 py-1 rounded-full bg-red-50 text-red-600">{blockLabel(block, t)}</span>
                       ) : (
                         getStatusBadge(dose.status)
+                      )}
+                      {dose.status === 'taken' && openDose === dose.id && (
+                        <div id={`dose-details-${dose.id}`} className="basis-full border-t border-gray-100 pt-3">
+                          <TakenDoseDetails intakeId={dose.id} />
+                        </div>
                       )}
                     </div>
                   );
@@ -472,6 +539,9 @@ export default function Dashboard() {
           })()
         )}
       </section>
+
+      {/* Insights: the period's patterns and charts (components/InsightsPanel.tsx) */}
+      <InsightsPanel />
 
       {/* Conversations with Reachy */}
       <section className="space-y-3" aria-labelledby="conversations-title">

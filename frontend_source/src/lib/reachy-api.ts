@@ -10,6 +10,8 @@ export type RobotCamera = {
 
 export interface ReachyStatus {
   paired: boolean;
+  /** Server-controlled testing feature, also returned when no robot is paired. */
+  demo_mode?: boolean;
   device_id?: string;
   label?: string;
   auto_record?: boolean;
@@ -26,6 +28,12 @@ export interface ReachyStatus {
   meal_retry?: boolean;
   /** The robot's microphone is off: the robot app sets the daemon's microphone volume to 0. False by default. */
   mic_muted?: boolean;
+  /** The attention gate: in a live chat 小慈 answers only when called or looked at, and reacts a little to side talk the
+   *  home server hears in memory. True by default. */
+  attention?: boolean;
+  /** The wake call (test only, shown with live_voice_test): 小慈 listens for its name while it rests, and a voice that
+   *  says it starts a chat, even with nobody in front of the camera. True by default. */
+  wake?: boolean;
   /** The daemon's microphone volume (0-100) from the robot's last heartbeat; null: none reported (robot app before
    *  0.17.1, or its daemon did not answer). */
   mic_volume?: number | null;
@@ -38,6 +46,9 @@ export interface ReachyStatus {
   landmark_fps?: number | null;
   camera?: RobotCamera | null;
   alert_contacts?: number;
+  /** The check-in chat 小慈 holds now (its conversation id), null when none: the card's End conversation shows only
+   *  then. */
+  chat_id?: string | null;
   last_task?: { task_id: string; status: string; slot_time: string; finished_at: string | null } | null;
 }
 
@@ -67,6 +78,10 @@ export async function call<T>(url: string, init: RequestInit = {}): Promise<T> {
 
 export const fetchReachyStatus = () => call<ReachyStatus>('/api/reachy/status', { cache: 'no-store' });
 
+export const resetTodayDoses = () =>
+  call<{ reset: number; by_status: Record<string, number>; confirmations_closed: number; skipped_past_window: number }>(
+    '/api/reachy/demo/reset-today', { method: 'POST' });
+
 export const pairReachy = () => call<{ device_id: string; token: string }>('/api/reachy/pairing', { method: 'POST' });
 
 export const unpairReachy = () => call<ReachyStatus>('/api/reachy/pairing', { method: 'DELETE' });
@@ -82,6 +97,10 @@ export interface ReachySettings {
   /** True turns the robot's microphone off (its volume set to 0 at once when the server reaches the robot app, else
    *  at the robot's next heartbeat: the answer's mic_applied). */
   mic_muted?: boolean;
+  /** The attention gate; a running live chat follows it within about 10 s. */
+  attention?: boolean;
+  /** The wake call; the robot follows it at its next heartbeat (about 10 s). */
+  wake?: boolean;
 }
 
 /** Sends only the fields given: JSON.stringify leaves out the ones that are undefined. */
@@ -93,6 +112,15 @@ export const queueReachyTask = (intkId: number) =>
 
 export const startCheckin = () =>
   call<{ task_id: string; status: string }>('/api/reachy/checkin', { method: 'POST' });
+
+/** The card's End conversation: 小慈's running check-in chat (status chat_id) ends as after the patient's goodbye.
+ *  `live`: the live chat ended at once; false: today's text chat, which the robot stops at its next turn. 409
+ *  no_chat_running (it already ended); the live chat's 409 medicine_in_progress (a medicine step or a reminder runs),
+ *  patient_speaking (the patient's words are not handled yet) and chat_ending (it is ending or falling back by itself):
+ *  press again in a moment. */
+export const endCheckin = (conversationId: string) =>
+  call<{ ended: boolean; live: boolean }>('/api/reachy/checkin/end',
+    { method: 'POST', body: JSON.stringify({ conversation_id: conversationId }) });
 
 /** The Reachy card's demo dose (quick fix 6): a dose of Acetal 500mg made now, and Reachy sent for it at once. The
  *  server clears the earlier demo doses first. 409 robot_not_paired, 403 robot_consent_required. */
@@ -113,7 +141,13 @@ export interface ConversationSummary {
   language: string;
   patient_turns: number;
   first_words: string | null;
+  /** The patient's turns' most telling mood (a clear one over neutral), for a chat whose summary mood is unknown;
+   * null for a flagged chat or one without turn moods. */
+  turn_mood?: TurnMood | null;
 }
+
+/** One patient turn's mood (conversation_turn.metrics.emotion, services/affect.fuse on the server). */
+export type TurnMood = 'sad' | 'worried' | 'happy' | 'neutral';
 
 /** Stage timings in ms. Patient turn: {robot: {...}}; Reachy turn: {server: {...}, robot: {...}}. */
 export type TurnMetrics = Record<string, unknown>;

@@ -124,6 +124,10 @@ CREATE TABLE IF NOT EXISTS family_contacts (
 );
 
 ALTER TABLE family_contacts ADD COLUMN IF NOT EXISTS notify_skipped BOOLEAN DEFAULT TRUE;
+-- The robot notice (§6) promises daily check-in summaries to a family contact only when sharing is switched on for that
+-- person (topics and mood, never the whole conversation). Off by default. The family call alert (services/
+-- family_call.py) quotes the latest summary only to contacts with it on.
+ALTER TABLE family_contacts ADD COLUMN IF NOT EXISTS share_summary BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_login_log_user ON login_log(u_id, login_at DESC);
 CREATE INDEX IF NOT EXISTS idx_family_contacts_u_id  ON family_contacts(u_id);
@@ -147,6 +151,15 @@ CREATE TABLE IF NOT EXISTS notification_settings (
     notify_family_on_missed BOOLEAN NOT NULL DEFAULT TRUE,
     notify_family_on_bad_mood BOOLEAN NOT NULL DEFAULT TRUE
 );
+
+-- 30 Nov 2026: laptop constants did not change the installed robot or the server search clock.
+ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS medicine_search_seconds INTEGER NOT NULL DEFAULT 30
+    CHECK (medicine_search_seconds BETWEEN 10 AND 300);
+ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS medicine_retry_seconds INTEGER NOT NULL DEFAULT 10
+    CHECK (medicine_retry_seconds BETWEEN 5 AND 600);
+ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS chat_rest_seconds INTEGER NOT NULL DEFAULT 600
+    CHECK (chat_rest_seconds BETWEEN 30 AND 3600);
+ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE TABLE IF NOT EXISTS notification (
     id SERIAL PRIMARY KEY,
@@ -228,6 +241,13 @@ CREATE TABLE IF NOT EXISTS line_switch_log (
     changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS live_reply_hold_log (
+    log_id     BIGSERIAL PRIMARY KEY,
+    hold       BOOLEAN NOT NULL,
+    changed_by INTEGER REFERENCES "user"(u_id) ON DELETE SET NULL,
+    changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- ─────────────────────────────────────────────
 -- Reachy robot: devices, tasks, confirmations, outbox (Phase 2)
 -- ─────────────────────────────────────────────
@@ -297,7 +317,28 @@ CREATE TABLE IF NOT EXISTS reachy_device (
     landmark_fps REAL,
     status_detail JSONB
 );
+ALTER TABLE reachy_device ADD COLUMN IF NOT EXISTS applied_timing_version TEXT;
+ALTER TABLE reachy_device ADD COLUMN IF NOT EXISTS applied_timing_at TIMESTAMPTZ;
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_device_per_user ON reachy_device(u_id) WHERE revoked_at IS NULL;
+
+-- 2 Dec 2026: the robot's own log (its journal and a motor reading a second), sent by the medcare-robot-log service
+-- through POST /api/device/logs so it reaches the laptop on any Wi-Fi (services/robot_log.py; kept 30 days).
+-- line_id comes from the journal cursor: a batch sent twice is stored once.
+CREATE TABLE IF NOT EXISTS robot_log (
+    id          BIGSERIAL PRIMARY KEY,
+    device_id   UUID NOT NULL,
+    u_id        INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,
+    logged_at   TIMESTAMPTZ NOT NULL,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    source      VARCHAR(60) NOT NULL,
+    priority    SMALLINT NOT NULL,
+    message     TEXT NOT NULL,
+    line_id     VARCHAR(40) NOT NULL,
+    boot_id     VARCHAR(40),
+    UNIQUE (device_id, line_id)
+);
+CREATE INDEX IF NOT EXISTS idx_robot_log_time ON robot_log(device_id, logged_at);
+CREATE INDEX IF NOT EXISTS idx_robot_log_received ON robot_log(received_at);
 
 CREATE TABLE IF NOT EXISTS reachy_task (
     task_id      UUID PRIMARY KEY,
@@ -319,8 +360,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_per_slot ON reachy_task(u_id, sl
     WHERE status IN ('queued','leased','searching','in_progress');
 -- 'checkin': a conversation-only task (no doses), started from the web app.
 ALTER TABLE reachy_task DROP CONSTRAINT IF EXISTS reachy_task_reason_check;
+-- 'family_call' (15 Nov 2026, services/family_call.py): a family member opened the call link; no doses.
 ALTER TABLE reachy_task ADD CONSTRAINT reachy_task_reason_check
-    CHECK (reason IN ('upcoming','missed_retry','manual','checkin'));
+    CHECK (reason IN ('upcoming','missed_retry','manual','checkin','family_call'));
 -- Quick fix 4 (20 Oct 2026): a meal retry (the patient had not eaten yet) may be leased only from not_before on.
 -- Only meal retries have one, so it also tells them apart (reachy_tasks.MEAL_RETRY_LIMIT counts them per dose).
 ALTER TABLE reachy_task ADD COLUMN IF NOT EXISTS not_before TIMESTAMPTZ;
@@ -331,6 +373,14 @@ ALTER TABLE "user" ADD COLUMN IF NOT EXISTS reachy_meal_retry BOOLEAN NOT NULL D
 -- is muted, the robot app (0.17.1) sets its daemon's microphone volume to 0. On "user" like reachy_meal_retry, so
 -- re-pairing the robot (a new reachy_device row) never unmutes it.
 ALTER TABLE "user" ADD COLUMN IF NOT EXISTS reachy_mic_muted BOOLEAN NOT NULL DEFAULT FALSE;
+-- The attention gate (15 Nov 2026, services/attention.py): the Reachy card's switch, per patient and on by default.
+-- On, a companion live chat's GPT-Live hears only speech meant for 小慈 and 小慈 reacts a little to side talk, which
+-- the home server hears in memory; off, everything reaches GPT-Live as before and the server does not listen.
+ALTER TABLE "user" ADD COLUMN IF NOT EXISTS reachy_attention BOOLEAN NOT NULL DEFAULT TRUE;
+-- The wake call (16 Nov 2026, services/wake.py, test only: LIVE_VOICE_TEST): the Reachy card's 「叫名字喚醒小慈」,
+-- per patient and on by default. On, the robot listens for its name while idle and a voice that says it starts a
+-- chat, even with nobody in front of the camera; off, the heartbeat's wake_call is false and nothing wakes 小慈.
+ALTER TABLE "user" ADD COLUMN IF NOT EXISTS reachy_wake BOOLEAN NOT NULL DEFAULT TRUE;
 
 -- Check-in conversations. Speech is turned into text on the robot; only text is stored.
 -- Retention (robot notice §5): turns 30 days, turns quoted in a safety alert 180 days,
@@ -510,6 +560,24 @@ CREATE TABLE IF NOT EXISTS dose_video_link (
 );
 CREATE INDEX IF NOT EXISTS idx_dose_video_link_video ON dose_video_link(video_id);
 
+-- Family calls (15 Nov 2026, services/family_call.py): a dose still not taken after FAMILY_CALL_AFTER_VISITS robot
+-- visits sends each verified family contact a private link (a random token; only its SHA-256 is kept) to call the
+-- patient through the robot. A link works until expires_at; outcome says how its call ended. No audio or video is
+-- ever stored.
+CREATE TABLE IF NOT EXISTS family_call_link (
+    link_id       UUID PRIMARY KEY,
+    u_id          INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,
+    contact_id    INTEGER NOT NULL REFERENCES family_contacts(id) ON DELETE CASCADE,
+    intk_id       INTEGER,                    -- the dose that brought the alert
+    token_sha256  CHAR(64) NOT NULL UNIQUE,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at    TIMESTAMPTZ NOT NULL,
+    opened_at     TIMESTAMPTZ,                -- the first time the call page was opened
+    called_at     TIMESTAMPTZ,                -- the last call started on it
+    outcome       VARCHAR(30)                 -- the last call's ending: connected_ended, declined, no_robot, ...
+);
+CREATE INDEX IF NOT EXISTS idx_family_call_link_user ON family_call_link(u_id, created_at DESC);
+
 -- Facial expression during each camera dose session (Oct 2026, services/dose_emotion.py): the seed-43 model's
 -- results around the intake, one row per (monitor session, dose), whatever the dose's outcome. Analysis results only
 -- (core notice section 4 "Mood: facial-expression analysis results at medication time"); no image is stored.
@@ -545,6 +613,9 @@ CREATE TABLE IF NOT EXISTS dose_emotion (
 );
 CREATE INDEX IF NOT EXISTS idx_dose_emotion_intake ON dose_emotion(intk_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_dose_emotion_user ON dose_emotion(u_id, created_at DESC);
+-- Face, voice and words around a dose (Nov 2026, dose_emotion.modalities): each branch's reading and the fused
+-- mood, labels and numbers only (never words or audio). Shown in the app only; family's LINE line is the face alone.
+ALTER TABLE dose_emotion ADD COLUMN IF NOT EXISTS modalities JSONB;   -- {face, voice, words, robot_face, fused}
 
 -- AI connections card (spec 2026-10-10-ai-connections-design.md): services with encrypted keys, their models with
 -- the request profile the Test button found, and the main and backup model of each job. No ON DELETE CASCADE:

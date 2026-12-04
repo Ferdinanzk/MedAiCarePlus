@@ -162,6 +162,13 @@ async def list_conversations(user: dict = Depends(get_consented_user),
                    COUNT(t.turn_id) FILTER (WHERE t.role = 'patient') AS patient_turns,
                    (SELECT text FROM conversation_turn p WHERE p.conversation_id = c.conversation_id
                       AND p.role = 'patient' ORDER BY p.turn_id LIMIT 1) AS first_words,
+                   CASE WHEN NOT c.risk_flag THEN (
+                       SELECT e.label FROM (
+                           SELECT p.metrics->'emotion'->>'label' AS label, COUNT(*) AS n, MAX(p.turn_id) AS last
+                           FROM conversation_turn p WHERE p.conversation_id = c.conversation_id
+                             AND p.role = 'patient' AND p.metrics->'emotion'->>'label' IS NOT NULL
+                           GROUP BY 1) e
+                       ORDER BY (e.label = 'neutral'), e.n DESC, e.last DESC LIMIT 1) END AS turn_mood,
                    COUNT(*) OVER () AS total
             FROM conversation c
             LEFT JOIN conversation_turn t ON t.conversation_id = c.conversation_id

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, Bot, ChevronDown, ChevronUp, Clock, Download, Loader2, MessageCircle, Trash2, User } from 'lucide-react';
+import { AlertTriangle, AudioLines, Bot, ChevronDown, ChevronUp, Clock, Download, Loader2, MessageCircle, Trash2, User } from 'lucide-react';
 import {
   deleteConversation, fetchConversation, fetchConversationMetricTurns, fetchConversationMetricsSummary, fetchConversations,
   type ConversationDetail, type ConversationMetricTurn, type ConversationMetricsSummary, type ConversationSummary,
-  type ConversationTurn, type Mood, type TurnMetrics,
+  type ConversationTurn, type Mood, type TurnMetrics, type TurnMood,
 } from '../lib/reachy-api';
+import { notPlayed, voiceSoundsSad } from '../lib/turns';
 import MemoryPanel from '../components/MemoryPanel';
 
 const PAGE_SIZE = 20;
@@ -80,6 +81,38 @@ function servedModel(attempts: unknown): string | null {
   if (!used) return null;
   const model = used.model_served || used.model_requested;
   return typeof model === 'string' ? model : null;
+}
+
+// A patient turn's mood (metrics.emotion: the words, the voice and the face, fused on the server) in the chat moods'
+// words and colours: neutral is shown as calm.
+const TURN_MOOD: Record<TurnMood, Mood> = { sad: 'sad', worried: 'worried', happy: 'happy', neutral: 'calm' };
+const SOURCE_KEY: Record<string, string> = { words: 'words', face: 'face', voice: 'voice', 'voice+face': 'voiceFace' };
+
+/** The mood under one of the patient's bubbles, and what it was read from, plus how the voice sounded when it read
+ *  sad but the mood does not say so (lib/turns.ts voiceSoundsSad); nothing for a turn without either. */
+function TurnEmotion({ turn }: { turn: ConversationTurn }) {
+  const { t } = useTranslation();
+  const emotion = turn.metrics?.emotion as { label?: string; source?: string | null } | undefined;
+  const label = emotion?.label;
+  const mood = turn.role === 'patient' && label && label in TURN_MOOD ? TURN_MOOD[label as TurnMood] : null;
+  const voiceSad = voiceSoundsSad(turn);
+  if (!mood && !voiceSad) return null;
+  const source = emotion?.source ? SOURCE_KEY[emotion.source] : undefined;
+  return (
+    <div className="mt-1 flex flex-wrap justify-end gap-1">
+      {mood && (
+        <span className={`px-2 py-0.5 rounded-full text-sm font-medium ${MOOD_STYLE[mood]}`}>
+          {t('conversations.turnEmotion', { mood: t(`conversations.mood.${mood}`) })}
+          {source ? ` · ${t(`conversations.emotionSource.${source}`)}` : ''}
+        </span>
+      )}
+      {voiceSad && (
+        <span className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-sm font-medium ${MOOD_STYLE.sad}`}>
+          <AudioLines className="w-3.5 h-3.5" aria-hidden="true" />{t('conversations.voiceSoundsSad')}
+        </span>
+      )}
+    </div>
+  );
 }
 
 /** The grey timing line under a transcript bubble; nothing for turns recorded without timings. */
@@ -360,7 +393,12 @@ export default function Conversations() {
                   <div className="flex-1 min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-gray-900">{new Date(item.started_at).toLocaleString()}</span>
-                      <MoodBadge mood={item.mood} />
+                      {(!item.mood || item.mood === 'unknown') && item.turn_mood ? (
+                        <>
+                          <MoodBadge mood={TURN_MOOD[item.turn_mood]} />
+                          <span className="text-sm text-gray-500">{t('conversations.moodFromTurns')}</span>
+                        </>
+                      ) : <MoodBadge mood={item.mood} />}
                       {item.risk_flag && (
                         <span className="flex items-center gap-1 px-2.5 py-1 rounded-full text-sm font-medium bg-red-50 text-red-700">
                           <AlertTriangle className="w-3.5 h-3.5" />{t('conversations.safetyAlert')}
@@ -381,14 +419,24 @@ export default function Conversations() {
                     {open.turns.length === 0 && <p className="text-sm text-gray-500">{t('conversations.transcriptExpired')}</p>}
                     {open.turns.map((turn, index) => (
                       <div key={turn.turn_id ?? index} className={`flex gap-2 ${turn.role === 'patient' ? 'justify-end' : ''}`}>
-                        {turn.role === 'reachy' && <Bot className="w-5 h-5 text-[#0057B8] shrink-0 mt-1" aria-label="Reachy" />}
+                        {turn.role === 'reachy' && (
+                          <Bot className={`w-5 h-5 shrink-0 mt-1 ${notPlayed(turn) ? 'text-gray-300' : 'text-[#0057B8]'}`} aria-label="Reachy" />
+                        )}
                         <div className={`max-w-[80%] flex flex-col ${turn.role === 'patient' ? 'items-end' : 'items-start'}`}>
                           <p className={`rounded-2xl px-4 py-2 text-base ${
                             turn.role === 'patient'
                               ? `bg-[#0057B8] text-white ${turn.flagged ? 'ring-2 ring-red-400' : ''}`
-                              : 'bg-gray-100 text-gray-900'}`}>
+                              : notPlayed(turn) ? 'border border-dashed border-gray-300 bg-white text-gray-400'
+                                : 'bg-gray-100 text-gray-900'}`}>
                             {turn.text}
                           </p>
+                          {/* GPT-Live wrote this reply, but the robot never played it: not something 小慈 said */}
+                          {notPlayed(turn) && (
+                            <span className="mt-1 px-2 py-0.5 rounded-full text-sm font-medium bg-gray-100 text-gray-600">
+                              {t('conversations.notPlayed')}
+                            </span>
+                          )}
+                          <TurnEmotion turn={turn} />
                           <TurnTiming turn={turn} />
                         </div>
                         {turn.role === 'patient' && <User className="w-5 h-5 text-gray-400 shrink-0 mt-1" aria-label={t('conversations.you')} />}

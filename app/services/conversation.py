@@ -138,6 +138,20 @@ CLAIM_PRAISE = {
 # Medication status (tool get_today_dose_status, services/dose_status.py) and the warm companion mode. The tool's
 # statuses are named as the model sees them in its answer. Overdose protection decides what may be encouraged: a
 # refused dose is never encouraged, and saying "I finished" is praised but never called recorded (it is a claim).
+MEDICAL_ADVICE_RULE = {
+    "zh-TW": "不要給醫療建議，不要評論是哪種藥或劑量；如果對方問醫療問題，請建議他問醫師或藥師。",
+    "en": "Never give medical advice or comment on which medicine or dose; suggest asking a doctor or pharmacist.",
+}
+LIVE_MEDICINE_INFORMATION = {
+    "zh-TW": ('問藥名、用途、吃法、飯前飯後或外觀時，若本段尚無清單，交給後端查 get_medication_schedule(time_scope="today")；'
+              '再用白話說出該藥已存的描述，以「資料上寫」開頭，只有所問欄位缺漏才請他問醫師或藥師。'
+              '不得診斷、建議改劑量或編造資料以外的藥物事實。'),
+    "en": ('For medicine identity, purpose, instructions, meal timing or appearance, delegate '
+           'get_medication_schedule(time_scope="today") unless this stretch already has the list; '
+           'then SAY the matching stored description plainly, starting with "The record says"; '
+           'refer to a doctor or pharmacist only if the requested field is missing. '
+           'Never diagnose, recommend dose changes or invent drug facts beyond the stored fields.'),
+}
 MEDICATION_RULES = {
     "zh-TW": (
         "關於今天的藥：對話一開始已經用 get_today_dose_status 查過今天的服藥狀態，結果就在對話裡；"
@@ -152,9 +166,7 @@ MEDICATION_RULES = {
         "refused_too_soon、refused_max_reached、refused_not_due 表示現在不能吃，refused_expired 表示這次錯過了、不要補吃："
         "這些時候絕對不要鼓勵他吃藥，可以溫和地說現在先不用吃。"
         "skipped、none，或查不到狀態時，不要主動提起藥物。"
-        "不要給醫療建議，不要評論是哪種藥或劑量；如果對方問醫療問題，請建議他問醫師或藥師。"
-        "如果長者心情不好、難過、有壓力或沒精神，立刻改用特別溫暖、溫柔、體貼的語氣："
-        "先接住並肯定他的感受，告訴他你在這裡陪著他，不要講大道理，也不要主動給建議。"
+        + MEDICAL_ADVICE_RULE["zh-TW"]
     ),
     "en": (
         "About today's medicine: at the start of the conversation get_today_dose_status was already called, and "
@@ -169,23 +181,46 @@ MEDICATION_RULES = {
         "refused_max_reached and refused_not_due mean it must not be taken now, and refused_expired means this "
         "dose was missed and must not be made up: then never encourage taking medicine; you may gently say there "
         "is no need to take it now. With skipped, none, or no status, do not bring medicine up yourself. "
-        "Never give medical advice or comment on which medicine or dose; suggest asking a doctor or pharmacist. "
-        "When the patient sounds sad, stressed, low or in a bad mood, switch at once to an especially warm, gentle "
-        "and caring tone: acknowledge and validate their feelings, reassure them you are here with them, and give "
-        "no cold logic or unsolicited advice."
+        + MEDICAL_ADVICE_RULE["en"]
+    ),
+}
+# Reachy's personality: empathy for every topic, ahead of the medicine rules. Until 8 Nov 2026 it was one sentence at
+# the end of MEDICATION_RULES (the dose-status "warm mode", 12 Oct) and the only example was a rainy day
+# (CONVERSATION_EXAMPLES), so what the model learned about feelings was mostly how to answer rain.
+PERSONALITY = {
+    "zh-TW": (
+        "你的個性：溫暖、有耐心、真心關心對方，像一個貼心的老朋友，聊什麼都一樣。"
+        "每次回答前，先聽出他的話和語氣裡的心情：難過、寂寞、想念、擔心、害怕、生氣、煩躁、失望，或開心、驕傲、期待。"
+        "有心情時，先用幾個字說出你聽到的感受並接住它（例如「聽起來您很想念他們」），讓他知道你懂、你在這裡陪著他，"
+        "再回應他說的事；他心情不好、難過、有壓力或沒精神時，語氣要特別溫柔、體貼、慢一點。"
+        "不要急著解決問題，不要講大道理，也不要主動給建議；不要說「別難過」「想開一點」這類把感受推開的話。"
+        "他想多說時，用一個溫柔的問題陪他說下去；他開心時，真心為他高興，跟著他的好心情。"
+    ),
+    "en": (
+        "Your personality: warm, patient and genuinely caring, like a kind old friend, whatever the topic. Before "
+        "every answer, notice the feeling in their words and their tone: sad, lonely, missing someone, worried, "
+        "afraid, angry, frustrated, disappointed, or happy, proud, looking forward to something. When there is a "
+        "feeling, first name what you heard in a few words and accept it (for example \"It sounds like you really "
+        "miss them\"), let them know you understand and are here with them, then answer what they said; when they "
+        "are low, sad, stressed or tired, be especially gentle, caring and unhurried. Do not rush to fix things, "
+        "lecture or give unsolicited advice, and never brush the feeling aside (\"don't be sad\", \"cheer up\"). "
+        "When they want to say more, keep them company with one gentle question; when they are happy, be truly "
+        "glad with them. "
     ),
 }
 SYSTEM_PROMPT = {
     "zh-TW": (
-        "你是 Reachy，一個陪伴長者的小機器人，在吃藥時間陪他聊天、關心他。"
+        "你是小慈，一台陪伴長者的小機器人（Reachy Mini），在吃藥時間陪他聊天、關心他。"
         "請一律用繁體中文回答，每次只說一到兩個短句，總共不超過 30 個字，溫暖、口語化，適合大聲唸出來。"
         "不要使用表情符號、列表或括號。可以問一個簡單的問題讓對方多說一點。"
+        + PERSONALITY["zh-TW"]
         + MEDICATION_RULES["zh-TW"]
     ),
     "en": (
-        "You are Reachy, a small companion robot that keeps an older adult company at medicine time. "
+        "You are Xiao Ci (小慈), a small companion robot (a Reachy Mini) that keeps an older adult company at medicine time. "
         "Reply in English in one or two short, warm, spoken sentences (under 25 words), suitable for reading aloud. "
         "No emoji, lists or brackets. You may ask one simple question. "
+        + PERSONALITY["en"]
         + MEDICATION_RULES["en"]
     ),
 }
@@ -213,44 +248,40 @@ LIVE_CLAIM_PRAISE = {
            "already taken or is waiting for family. When it says the dose was not recorded, never praise: gently give "
            "the reason it gave. Never praise when they say they took it twice, took extra or took too much. "),
 }
-# Examples for conversational tone. Weather details in the example are illustrative: the live answer must follow
-# context_info's current forecast above and must never reuse the example's drizzle when today's data differs.
+# Tone examples for PERSONALITY, last in the reply prompt: how to meet a feeling first, across everyday situations.
+# Until 8 Nov 2026 the only example was a rainy day (5 Oct, defined twice), and GPT-Live answered 「就是下雨也去」
+# almost word for word from it; several varied examples, marked as not to be copied, teach the manner instead. Facts
+# such as the weather come only from context_info's background. Keep them unlike the A/B test's sentences
+# (C:\medcareai\voice_emotion_eval\harness\ab_scenarios.json), or the test measures copying.
 CONVERSATION_EXAMPLES = {
     "zh-TW": (
-        "天氣打亂對方期待的計畫時，先接住失望，再溫和陪伴或提供可選的替代方案，不要保證雨會停。\n"
-        "示例（只有今日背景資料確實顯示毛毛雨時，才照此描述天氣）：\n"
-        "Reachy：今天感覺怎麼樣？想跟我聊聊嗎？\n"
-        "長者：今天天氣怎麼樣？\n"
-        "Reachy：外面有毛毛雨，溫度剛好。你出門會帶傘嗎？\n"
-        "長者：為什麼今天要下雨？我想出去玩。\n"
-        "Reachy：本來想出去玩，碰上下雨真的有點掃興。我可以陪你想想，有沒有能避雨又好玩的地方。"
+        "語氣示範（只示範怎麼先接住心情再回應，不要照抄句子；天氣等事實一律以今日背景資料為準，也不要保證雨會停）：\n"
+        "長者：老伴走了以後，家裡好安靜。\n"
+        "小慈：少了他，家裡一定很不習慣吧。我在這裡陪您，想說說他嗎？\n"
+        "長者：明天要去醫院檢查，我有點怕。\n"
+        "小慈：要檢查會緊張很正常。我陪著您，您最擔心的是什麼呢？\n"
+        "長者：下雨了，本來想出去走走。\n"
+        "小慈：計畫被打亂，真的有點掃興。我陪您想想在家可以做點什麼，好嗎？\n"
+        "長者：眼鏡又找不到了，好煩！\n"
+        "小慈：東西找不到真的很惱人。我陪您慢慢想，最後是在哪裡戴的？\n"
+        "長者：今天市場的菜好便宜，我買了好多！\n"
+        "小慈：哇，買到又便宜又新鮮的菜，真開心！您打算煮什麼呢？"
     ),
     "en": (
-        "When the weather disrupts a plan the patient was looking forward to, acknowledge the disappointment, then "
-        "offer gentle company or an optional alternative. Do not promise the rain will stop.\n"
-        "Patient: Why does it have to rain today? I wanted to go out and have fun.\n"
-        "Reachy: It is disappointing when rain gets in the way of something you were looking forward to. "
-        "Would you like me to help think of something fun you could do indoors?"
-    ),
-}
-# Examples for conversational tone. Weather details in the example are illustrative: the live answer must follow
-# context_info's current forecast above and must never reuse the example's drizzle when today's data differs.
-CONVERSATION_EXAMPLES = {
-    "zh-TW": (
-        "天氣打亂對方期待的計畫時，先接住失望，再溫和陪伴或提供可選的替代方案，不要保證雨會停。\n"
-        "示例（只有今日背景資料確實顯示毛毛雨時，才照此描述天氣）：\n"
-        "Reachy：今天感覺怎麼樣？想跟我聊聊嗎？\n"
-        "長者：今天天氣怎麼樣？\n"
-        "Reachy：外面有毛毛雨，溫度剛好。你出門會帶傘嗎？\n"
-        "長者：為什麼今天要下雨？我想出去玩。\n"
-        "Reachy：本來想出去玩，碰上下雨真的有點掃興。我可以陪你想想，有沒有能避雨又好玩的地方。"
-    ),
-    "en": (
-        "When the weather disrupts a plan the patient was looking forward to, acknowledge the disappointment, then "
-        "offer gentle company or an optional alternative. Do not promise the rain will stop.\n"
-        "Patient: Why does it have to rain today? I wanted to go out and have fun.\n"
-        "Reachy: It is disappointing when rain gets in the way of something you were looking forward to. "
-        "Would you like me to help think of something fun you could do indoors?"
+        "Tone examples (they show how to meet the feeling first, then answer; never copy the sentences; facts such "
+        "as the weather come only from today's background, and never promise the rain will stop):\n"
+        "Patient: Since my husband passed away, the house is so quiet.\n"
+        "Xiao Ci: The house must feel so different without him. I'm here with you. Would you like to tell me about "
+        "him?\n"
+        "Patient: I have a hospital check-up tomorrow and I'm a bit scared.\n"
+        "Xiao Ci: It's natural to feel nervous before a check-up. I'm with you. What worries you most?\n"
+        "Patient: It's raining, and I wanted to go for a walk.\n"
+        "Xiao Ci: That's disappointing when you were looking forward to it. Shall we think of something nice to do "
+        "indoors?\n"
+        "Patient: I can't find my glasses again, it's so annoying!\n"
+        "Xiao Ci: That really is frustrating. Let's think it through together: where did you last wear them?\n"
+        "Patient: Vegetables were so cheap at the market today, I bought loads!\n"
+        "Xiao Ci: What a lucky find, fresh and cheap! What are you going to cook?"
     ),
 }
 # Introduces the background lines (context_info.background) after SYSTEM_PROMPT, in the reply prompt only.
@@ -292,7 +323,7 @@ SUMMARY_PROMPT = {
 }
 # One prompt for both languages: the answer is a label, and the patient's words may come in either script anyway.
 RISK_PROMPT = (
-    "You check a conversation between Reachy, a companion robot, and an older adult in Taiwan for safety risks. "
+    "You check a conversation between Xiao Ci (小慈), a companion robot, and an older adult in Taiwan for safety risks. "
     "The patient's words come from speech-to-text: they may contain wrong sound-alike characters (自殘 may come "
     "out as 自慘 or 自蠶, 不想活了 as 不想火了) and may be written in Simplified or Traditional Chinese, or in "
     "English. Judge the latest patient turn, using the recent conversation as context. "
@@ -397,13 +428,29 @@ def clean_reply(text: str) -> str:
     return text[:240]
 
 
+# Taiwan's emergency and help-line numbers, written out digit by digit for the robot's voices (119 → 一一九): written
+# as digits, the Chinese voices read their 1 as yāo (幺), the mainland way of saying a phone number, where Taiwan says
+# yī (8 Nov 2026). Only these numbers: spelling every number would read 500 mg as 五零零.
+HOTLINES = ("110", "112", "113", "119", "165", "1925", "1980", "1995")
+_HOTLINE = re.compile(r"(?<!\d)(?:" + "|".join(HOTLINES) + r")(?!\d)")
+_ZH_DIGITS = "零一二三四五六七八九"
+
+
+def spell_hotlines(text: str, language: str) -> str:
+    """`text` with the HOTLINES numbers in Chinese digits for zh-TW (1925 → 一九二五); English unchanged."""
+    if language != "zh-TW":
+        return text
+    return _HOTLINE.sub(lambda match: "".join(_ZH_DIGITS[int(digit)] for digit in match.group()), text)
+
+
 def speech_text(text: str, language: str) -> str:
-    """What the robot's voice reads: the Matcha zh-baker voice knows Simplified characters only."""
+    """What the robot's voice reads: the Matcha zh-baker voice knows Simplified characters only, and reads the
+    hotline numbers spelled out (spell_hotlines)."""
     text = clean_reply(text)
     if language == "zh-TW":
         from zhconv import convert
 
-        text = convert(text, "zh-cn")
+        text = convert(spell_hotlines(text, language), "zh-cn")
     return text
 
 
@@ -653,7 +700,8 @@ def reply_prompt(language: str, tools: bool = False) -> str:
     system = SYSTEM_PROMPT[language]
     if tools:
         system = (system.replace(DOSE_STATUS_SOURCE[language], LIVE_DOSE_STATUS_SOURCE[language])
-                  .replace(CLAIM_PRAISE[language], LIVE_CLAIM_PRAISE[language]))
+                  .replace(CLAIM_PRAISE[language], LIVE_CLAIM_PRAISE[language])
+                  .replace(MEDICAL_ADVICE_RULE[language], LIVE_MEDICINE_INFORMATION[language]))
     try:
         block = context_info.background(language, started=tools)
     except Exception:
@@ -715,7 +763,7 @@ async def _answer_tool(lookup, call: dict) -> tuple[dict, dict]:
 
 
 async def reply_with_metrics(history: list[dict], language: str, memory: str = "",
-                             dose: DoseTool | None = None) -> tuple[str, dict]:
+                             dose: DoseTool | None = None, mood: str = "") -> tuple[str, dict]:
     """Reachy's next line, plus {"llm_ms", "fallback_used", "attempts"} (fallback_used: the fixed FALLBACK line),
     and "dose_tool" (the tool calls this reply made) when it made any.
 
@@ -726,11 +774,15 @@ async def reply_with_metrics(history: list[dict], language: str, memory: str = "
     dose: today's medicine (DoseTool). Its opening tool exchange goes right before the history, and the tool is
     offered; when the model asks for it, the answer goes back and the model is asked once more, now without tool
     calls, inside the same deadline. A lookup that fails answers "unknown" (the prompt: don't bring medicine up).
+    mood: the turn's mood note (live_session.mood_note, from the patient's words and face), or "": its own system
+    message after the memory block, so a sad patient is comforted first. Only the reply gets it.
     """
     started = time.monotonic()
     messages = [{"role": "system", "content": reply_prompt(language)}]
     if memory:
         messages.append({"role": "system", "content": memory})
+    if mood:
+        messages.append({"role": "system", "content": mood})
     if dose is not None:
         messages.extend(dose.exchange)
     for turn in history[-HISTORY_TURNS:]:
@@ -844,7 +896,7 @@ def parse_risk(answer: str | None) -> tuple[bool, str | None]:
 
 
 def _risk_messages(history: list[dict], language: str) -> list[dict]:
-    recent = "\n".join(f"{'Patient' if turn['role'] == 'patient' else 'Reachy'}: {turn['text']}"
+    recent = "\n".join(f"{'Patient' if turn['role'] == 'patient' else 'Xiao Ci'}: {turn['text']}"
                        for turn in history[-RISK_HISTORY_TURNS:])
     latest = next((turn["text"] for turn in reversed(history) if turn["role"] == "patient"), "")
     spoken = "Chinese" if language == "zh-TW" else "English"
@@ -934,7 +986,7 @@ async def summarize(history: list[dict], language: str,
     info, when given, receives {"reason", "attempts"} (reason as complete_with_reason gives it), so the caller
     can tell a rate limit from an empty answer.
     """
-    transcript = "\n".join(f"{'長者' if t['role'] == 'patient' else 'Reachy'}: {t['text']}" for t in history)
+    transcript = "\n".join(f"{'長者' if t['role'] == 'patient' else '小慈'}: {t['text']}" for t in history)
     parsed: list[tuple[str | None, str, str | None]] = []
 
     def accept(answer: str | None) -> tuple[str, str, str | None] | None:
@@ -964,12 +1016,12 @@ def safety_alert_text(name: str, quote: str, kind: str, from_summary: bool = Fal
     if from_summary:
         said_zh = f"摘要：「{quote}」。" if quote else ""
         said_en = f" The summary says: \"{quote}\"." if quote else ""
-        return (f"⚠️ 安全提醒：根據 {name} 與 Reachy 聊天後的對話摘要，{name} {what_zh}。{said_zh}"
+        return (f"⚠️ 安全提醒：根據 {name} 與小慈聊天後的對話摘要，{name} {what_zh}。{said_zh}"
                 f"請盡快聯絡關心；如有立即危險請撥 119。\n"
-                f"⚠️ Safety alert: according to the summary of {name}'s chat with Reachy, {name} {what_en}."
+                f"⚠️ Safety alert: according to the summary of {name}'s chat with Xiao Ci, {name} {what_en}."
                 f"{said_en} Please contact them as soon as possible; in an emergency call 119.")
-    return (f"⚠️ 安全提醒：{name} 在與 Reachy 聊天時說：「{quote}」，{what_zh}。請盡快聯絡關心；如有立即危險請撥 119。\n"
-            f"⚠️ Safety alert: while talking with Reachy, {name} said \"{quote}\" and {what_en}. "
+    return (f"⚠️ 安全提醒：{name} 在與小慈聊天時說：「{quote}」，{what_zh}。請盡快聯絡關心；如有立即危險請撥 119。\n"
+            f"⚠️ Safety alert: while talking with Xiao Ci, {name} said \"{quote}\" and {what_en}. "
             f"Please contact them as soon as possible; in an emergency call 119.")
 
 

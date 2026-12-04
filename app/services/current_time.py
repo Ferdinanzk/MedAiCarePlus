@@ -19,7 +19,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo, available_timezones
 
 from app import config
-from app.services import context_info
+from app.services import context_info, reachy_names
 from app.services.conversation import _traditional
 
 HOME_WORDS = ("台灣", "臺灣", "台北", "臺北", "新北", "桃園", "新竹", "苗栗", "台中", "臺中", "彰化", "南投", "雲林", "嘉義",
@@ -80,10 +80,10 @@ LABELS = {"Asia/Tokyo": ("東京", "Tokyo"), "Asia/Seoul": ("首爾", "Seoul"), 
           "Pacific/Honolulu": ("夏威夷", "Hawaii")}
 # The question around the place (「東京現在幾點」, "what time is it in Tokyo now"), dropped before the lookup
 QUESTION_ZH = re.compile(r"(現在|目前|今天|今日|那邊|那裡|這邊|這裡|的|是|時間|幾點|幾點鐘|點鐘|幾號|幾月|星期幾|禮拜幾|什麼時候|什麼日子|"
-                         r"請問|告訴我|我想知道|你知道|知道|嗎|呢|了|啊|喔|哦|啦|呀|和|跟|與|在|rishi|reachy|日希|瑞奇|瑞希|"
-                         r"richy|richie)")
+                         r"請問|告訴我|我想知道|你知道|知道|嗎|呢|了|啊|喔|哦|啦|呀|和|跟|與|在|"
+                         + reachy_names.ZH + "|" + reachy_names.EN + ")")   # the call name: services/reachy_names.py
 QUESTION_EN = re.compile(r"\b(what|whats|what's|is|the|time|date|day|it|now|right|currently|in|at|please|tell|me|do|you|"
-                         r"know|over|there|here|today|and|reachy|rishi|richy)\b")
+                         r"know|over|there|here|today|and|" + reachy_names.EN + r")\b")
 _PUNCT = re.compile(r"[^\w\s]")
 
 

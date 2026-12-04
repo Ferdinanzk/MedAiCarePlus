@@ -278,9 +278,30 @@ def test_transcripts_become_text_events_and_bad_audio_is_dropped():
         await client.close()
         return got
 
-    assert asyncio.run(run()) == [LiveEvent("started", text="sess_test"), LiveEvent("input_text", text="我今天"),
-                                  LiveEvent("output_text", text="聽起來"),
+    # The deltas' timings come along (the relay attributes the patient's fragments to an utterance with them)
+    assert asyncio.run(run()) == [LiveEvent("started", text="sess_test"),
+                                  LiveEvent("input_text", text="我今天", start_ms=2200, end_ms=2400),
+                                  LiveEvent("output_text", text="聽起來", start_ms=4800, end_ms=5000),
                                   LiveEvent("audio", data=b"\x10\x00\x20\x00")]
+
+
+def test_a_transcript_delta_without_usable_timings_carries_none():
+    async def run():
+        socket = FakeSocket(gpt_live)
+        client = LiveClient(KEY, "gpt-live-1", "marin", "x", connect=connector(socket))
+        await client.start()
+        events = client.events()
+        for event in ({"type": "session.input_transcript.delta", "delta": "小慈"},
+                      {"type": "session.input_transcript.delta", "delta": "你好", "start_ms": "300", "end_ms": True},
+                      {"type": "session.input_transcript.delta", "delta": "嗎", "start_ms": 900.0, "end_ms": None}):
+            socket.push(event)
+        got = await take(events, 4)
+        await client.close()
+        return got
+
+    assert asyncio.run(run()) == [LiveEvent("started", text="sess_test"), LiveEvent("input_text", text="小慈"),
+                                  LiveEvent("input_text", text="你好"),
+                                  LiveEvent("input_text", text="嗎", start_ms=900)]
 
 
 def test_a_bad_audio_delta_is_dropped_with_a_warning(caplog):
@@ -585,6 +606,46 @@ def test_an_error_event_carries_only_the_mapped_code_and_openais_code():
     got = asyncio.run(run())
     assert got[1] == LiveEvent("error", code="live_unavailable", text="context_injection_incomplete")
     assert got[2].code == "live_unavailable" and KEY not in got[2].text
+
+
+def test_input_audio_too_fast_and_a_refused_note_have_codes_of_their_own(caplog):
+    """16 Nov 2026: OpenAI's input_audio_rate_limit_exceeded (our audio ran ahead of real time) left the session open,
+    and an error naming one of our notes (instructions-N, commentary-N) refused that note, not the session; both were
+    live_unavailable, which the relay took for a broken session. The warning line now has OpenAI's message (redacted,
+    cut short) and the event id, so the limit can be read off the log; the events still carry codes only."""
+    async def run():
+        socket = FakeSocket(gpt_live)
+        client = LiveClient(KEY, "gpt-live-1", "marin", "x", connect=connector(socket))
+        await client.start()
+        events = client.events()
+        socket.push({"type": "error", "error": {"type": "invalid_request_error",
+                                                "code": "input_audio_rate_limit_exceeded",
+                                                "message": "Input audio is arriving too fast for " + KEY + ". " + "x" * 400}})
+        socket.push({"type": "error", "error": {"type": "invalid_request_error", "code": "context_injection_incomplete",
+                                                "message": "The session closed before the context injection completed.",
+                                                "client_event_id": "instructions-7"}})
+        socket.push({"type": "error", "error": {"type": "server_error", "code": "server_error", "message": "busy",
+                                                "client_event_id": "commentary-9"}})
+        socket.push({"type": "error", "error": {"type": "invalid_request_error", "code": "content_filter",
+                                                "message": "cut", "client_event_id": "commentary-10"}})
+        socket.push({"type": "error", "error": {"type": "invalid_request_error", "code": "rate_limit_exceeded",
+                                                "message": "quota"}})
+        with caplog.at_level(logging.WARNING, logger="app.services.live_client"):
+            got = await take(events, 6)
+        await client.close()
+        return got
+
+    got = asyncio.run(run())
+    assert [event.code for event in got[1:]] == ["input_rate_limited", "injection_refused", "injection_refused",
+                                                 "content_filter", "rate_limit_exceeded"]
+    assert got[1] == LiveEvent("error", code="input_rate_limited", text="input_audio_rate_limit_exceeded")
+    assert {"input_rate_limited", "injection_refused"} <= set(live_client.CODES)
+    lines = [record.getMessage() for record in caplog.records if "GPT-Live error" in record.getMessage()]
+    assert lines[0].startswith("GPT-Live error: input_rate_limited (input_audio_rate_limit_exceeded; event -): "
+                               "Input audio is arriving too fast for [key removed].")
+    assert len(lines[0].split("): ", 1)[1]) == live_client.ERROR_MESSAGE_CHARS
+    assert "event instructions-7" in lines[1] and "context injection" in lines[1]
+    assert all(KEY not in line for line in lines)
 
 
 def test_a_dropped_connection_ends_the_events_and_fails_a_waiting_mute():

@@ -7,6 +7,17 @@ export type EmotionClass = typeof EMOTION_CLASSES[number];
 export type DoseEmotionOutcome =
   'recorded' | 'taken_other' | 'sent_to_family' | 'patient_claim' | 'skipped' | 'unresolved';
 export type DoseEmotionBasis = 'event' | 'event_during' | 'session' | 'occluded_only' | 'none';
+export type DoseMoodSource = 'face' | 'voice' | 'words';
+
+/** The dose's mood from the face, the voice and the words together (app/services/dose_emotion.fuse_modalities).
+ * Shown in the app only: family's LINE message reads the face alone. */
+export interface DoseMood {
+  label: EmotionClass;
+  /** null for a calm (neutral) reading: nothing clear was found. */
+  confidence: number | null;
+  /** The branches behind it, in the order face, voice, words. */
+  sources: DoseMoodSource[];
+}
 
 /** Facial expression while a dose was taken, as /api/medications/today and /api/history/intakes rows carry it
  * (only for a dose taken or waiting for family whose camera session recorded it, saw it taken, or sent it on). */
@@ -18,11 +29,15 @@ export interface DoseEmotion {
   mostly_occluded: boolean;
   /** Thin evidence: few clear frames behind the result, or a weak top class. */
   uncertain: boolean;
+  /** The dose is not taken or waiting now (family said not taken, an undo): the chip stays, marked. */
+  not_taken?: boolean;
   basis: DoseEmotionBasis;
   basis_samples: number;
   samples: number;
   unoccluded_samples: number;
   outcome: DoseEmotionOutcome;
+  /** From face, voice and words (null for results written before Nov 2026). */
+  mood?: DoseMood | null;
 }
 
 export interface DoseEmotionPhase {
@@ -68,6 +83,8 @@ export interface MedicationEmotion {
   samples: number;
   unoccluded_samples: number;
   phases: DoseEmotionPhases | null;
+  /** From face, voice and words (null for results written before Nov 2026). */
+  mood?: DoseMood | null;
 }
 
 /** The dose statuses a camera session's outcome leaves the dose in; any other status now means it changed since. */

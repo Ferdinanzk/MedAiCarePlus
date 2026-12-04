@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Pill } from 'lucide-react';
 import DoseEmotionChip from './DoseEmotionChip';
+import DoseMoodLine from './DoseMoodLine';
 import { fetchMedicationEmotions, OUTCOME_STATUSES, percent, type MedicationEmotion } from '../lib/dose-emotion';
 
 const PHASES = ['before', 'during', 'after'] as const;
@@ -78,6 +79,7 @@ export default function MedicationEmotions() {
             {item.dominant && item.uncertain && (
               <p className="text-sm text-amber-700">{t('doseEmotion.uncertain')}</p>
             )}
+            <DoseMoodLine mood={item.mood} />
           </li>
           );
         })}

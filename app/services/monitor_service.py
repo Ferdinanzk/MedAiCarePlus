@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 
 import cv2
 import numpy as np
@@ -34,6 +35,16 @@ FPS_MIN_SPAN_SECONDS = 1.0
 FPS_MIN = 12.0
 FPS_MAX_GAP_SECONDS = 0.25
 
+# A gap in the patient's hand ownership during a hand-to-mouth event (identity not fresh, or the hand and body can't
+# be tied to the face: typically the frames where the hand crosses the face) no longer resets the detector at once.
+# The event survives a gap shorter than this (on the packets' capture clock); the detector's own grace windows
+# (intake_temporal.py: occlusion_grace_seconds 0.55, track_grace_seconds 0.65) decide what to make of the missing
+# frames, which it never sees. An event that crossed any gap can prompt but never auto-log (intake_v1.policy's
+# ownership_gap). Measured on 33 labelled clips (C:\pilldetector, 3 Nov 2026): the immediate reset threw away 9 of
+# 20 real intakes after the pill had reached the mouth; with 0.55 s of grace and this cap, 11 of 20 raise a prompt
+# or a record and no "not taken" clip is auto-logged.
+OWNERSHIP_GRACE_SECONDS = 0.5
+
 MODES = ("dose", "observe")
 CLIENT_TYPES = ("browser", "reachy")
 LIVE_SESSION_SECONDS = 5.0
@@ -51,6 +62,11 @@ ACTIVE_EVENT_STAGES = ("APPROACHING", "AT_MOUTH", "OCCLUDED", "WITHDRAWING")
 # verified, and afterwards at most every 0.5 s (its verified_at gate), so identity never exceeds 2 Hz.
 VISION_INTERVAL = 0.5
 DOSE_VISION_INTERVAL = 0.25
+# A check-in's camera (openvino_only: the companion chat's observe session, robot app 0.18.1 streams it at 10 fps) has
+# its verified patient's face scored on every frame up to 10 a second (the user, 16 Nov 2026: "maintain 10 fps for
+# accurate emotion recognition"), so the chat's mood note averages up to 40 faces over MOOD_FACE_SECONDS instead of 8.
+# Identity stays at most 2 Hz (vision()'s verified_at gate); one emotion call is ~4.5 ms on this laptop.
+CHAT_VISION_INTERVAL = 0.1
 # A robot session's identity log (_log_identity): a line on every change of identity_status, otherwise at most one
 # per IDENTITY_LOG_SECONDS (identity runs up to 2 Hz).
 IDENTITY_LOG_SECONDS = 5.0
@@ -85,57 +101,206 @@ def full_points(compact, indices):
     return points
 
 
-def select_owned_observations(faces: list, poses: list, hands: list, target_box: list | None):
-    """Associate the enrolled face to exactly one pose, then its visible wrists to hands."""
-    if target_box is None or len(faces) >= 4 or len(poses) >= 4 or len(hands) >= 8:
+# The hand-to-body rule remembers what it confirmed (OwnershipMemory, one per session, on the packets' capture
+# clock). A hand confirmed as the patient's within OWNERSHIP_CARRY_SECONDS stays theirs while it moves on smoothly
+# (within OWNERSHIP_CARRY_DISTANCE + OWNERSHIP_CARRY_SPEED x the time since it was last seen) on the frames where
+# this frame's own vote fails: the patient's pose lost or its wrists hidden (a hand over the face does both),
+# another person's wrist nearly as close, or a neighbour's wrist a little closer. The patient's body likewise: when
+# no pose has its nose in the face box, the pose whose shoulders stay within POSE_CARRY_DISTANCE of the last
+# matched ones, for POSE_CARRY_SECONDS. A frame that rests on memory is marked `carried`: an event that uses one
+# may prompt, never auto-log (monitor_service.landmarks sets event_ownership_gap). Before 3 Nov 2026 the rule had
+# no memory, refused any frame with 4 faces, poses or 8 hands, and refused the whole frame when one hand's owner
+# was unclear: on the C:\pilldetector clips that cost 4 of the 5 real intakes still missed after the grace.
+OWNERSHIP_CARRY_SECONDS = 3.0
+OWNERSHIP_CARRY_DISTANCE = 0.06
+OWNERSHIP_CARRY_SPEED = 0.4           # frame widths per second
+POSE_CARRY_SECONDS = 2.0
+POSE_CARRY_DISTANCE = 0.12
+SAME_POSE_FACE_WIDTHS = 0.25          # two poses whose noses are this close (in face widths) are one person twice
+WEAK_RIVAL_MIN = 0.04                 # a neighbour's wrist nearer than this to a hand's root is that neighbour's hand
+
+
+@dataclass
+class OwnershipMemory:
+    """What select_owned_observations remembers between a session's frames (times are the packets' timestamps)."""
+    shoulders: tuple | None = None          # the patient's shoulder midpoint when a nose last matched the face
+    shoulders_at: float = 0.0
+    hands: list = field(default_factory=list)   # [[wrist (x, y), confirmed_at, seen_at]] of the patient's hands
+
+    def clear(self) -> None:
+        self.shoulders, self.shoulders_at, self.hands = None, 0.0, []
+
+    def update(self, selected: dict | None, timestamp: float) -> None:
+        """Record a frame's selection: the shoulders a nose matched, each owned hand (a confirmed one afresh, a
+        carried one at its new place with its old confirmation), and forget hands confirmed too long ago."""
+        if selected is not None:
+            if selected.get("shoulders") is not None and not selected.get("pose_carried"):
+                self.shoulders, self.shoulders_at = selected["shoulders"], timestamp
+            for hand, carried, index in zip(selected["hands"], selected["carried_hands"], selected["memory_indices"]):
+                wrist = (float(hand[0][0]), float(hand[0][1]))
+                if index is not None and index < len(self.hands):
+                    entry = self.hands[index]
+                    entry[0], entry[2] = wrist, timestamp
+                    if not carried:
+                        entry[1] = timestamp
+                elif not carried:
+                    self.hands.append([wrist, timestamp, timestamp])
+        self.hands = [entry for entry in self.hands if timestamp - entry[1] <= OWNERSHIP_CARRY_SECONDS][-4:]
+
+
+def _shoulder_mid(pose: dict):
+    shoulders = pose.get("shoulders") or []
+    if len(shoulders) != 2:
         return None
+    return ((shoulders[0][0] + shoulders[1][0]) / 2, (shoulders[0][1] + shoulders[1][1]) / 2)
+
+
+def _shoulder_width(pose: dict) -> float:
+    shoulders = pose.get("shoulders") or []
+    return point_distance(shoulders[0], shoulders[1]) if len(shoulders) == 2 else 0.0
+
+
+def _distinct_poses(poses: list, face_width: float) -> list:
+    """(index, pose) for every person once: a pose whose nose is within SAME_POSE_FACE_WIDTHS of an earlier
+    pose's is the same person seen twice, and the one with the wider shoulders is kept."""
+    kept = []
+    for index, pose in enumerate(poses):
+        nose = pose.get("nose")
+        if not nose:
+            continue
+        twin = next((k for k, (_, other) in enumerate(kept)
+                     if point_distance(nose, other["nose"]) <= SAME_POSE_FACE_WIDTHS * max(face_width, 1e-6)), None)
+        if twin is None:
+            kept.append((index, pose))
+        elif _shoulder_width(pose) > _shoulder_width(kept[twin][1]):
+            kept[twin] = (index, pose)
+    return kept
+
+
+def _continuations(memory, root, now: float) -> list:
+    """(distance, index) of every remembered hand this root may continue: confirmed within the carry time, and
+    within the continuity distance of where it was last seen."""
+    out = []
+    for index, (wrist, confirmed_at, seen_at) in enumerate(memory.hands):
+        if now - confirmed_at > OWNERSHIP_CARRY_SECONDS:
+            continue
+        distance = point_distance(root, wrist)
+        if distance <= OWNERSHIP_CARRY_DISTANCE + OWNERSHIP_CARRY_SPEED * max(0.0, now - seen_at):
+            out.append((distance, index))
+    return out
+
+
+def select_owned_observations(faces: list, poses: list, hands: list, target_box: list | None,
+                              memory: OwnershipMemory | None = None, timestamp: float | None = None,
+                              explain: bool = False):
+    """Associate the enrolled face to one pose, then its visible wrists to hands; with `memory`, carry what an
+    earlier frame confirmed (OwnershipMemory, above). Returns the selection (at most 2 owned hands, possibly
+    none), or None when the patient's face can't be told from the others. With explain=True, (selection, reason):
+    the reason of a None, or why a selection has no hands ('' when it has)."""
+    def fail(reason):
+        return (None, reason) if explain else None
+
+    if target_box is None:
+        return fail("identity")
     face_matches = sorted(((overlap(face["box"], target_box), i) for i, face in enumerate(faces)), reverse=True)
     if not face_matches or face_matches[0][0] < .20 or (len(face_matches) > 1 and face_matches[0][0] - face_matches[1][0] < .12):
-        return None
+        return fail("face_ambiguous")
     target_index = face_matches[0][1]
     face = faces[target_index]
     if len(face.get("points", [])) != len(FACE_INDICES):
-        return None
+        return fail("face_points")
     x, y, width, height = face["box"]
     center = (x + width / 2, y + height / 2)
-    pose_matches = []
-    for i, pose in enumerate(poses):
-        nose = pose.get("nose")
-        if nose and x - .04 <= nose[0] <= x + width + .04 and y - .04 <= nose[1] <= y + height + .04:
-            pose_matches.append((point_distance(nose, center), i))
-    pose_matches.sort()
-    if not pose_matches or (len(pose_matches) > 1 and pose_matches[1][0] - pose_matches[0][0] < .03):
-        return None
-    pose_index = pose_matches[0][1]
-    pose = poses[pose_index]
-    shoulders = pose.get("shoulders", [])
-    if len(shoulders) != 2:
-        return None
-    shoulder_width = point_distance(shoulders[0], shoulders[1])
-    if shoulder_width < .04:
-        return None
-    owned = []
-    for hand in hands:
+    now = float(timestamp or 0.0)
+    bodies = _distinct_poses(poses, width)
+    remembered = (memory.shoulders if memory is not None and memory.shoulders is not None
+                  and now - memory.shoulders_at <= POSE_CARRY_SECONDS else None)
+    # The patient's body: the pose with its nose in the face box (two of them: the remembered shoulders decide);
+    # none: the pose whose shoulders stayed where the last matched ones were.
+    note = ""
+    pose_index, pose_carried = None, False
+    nose_matches = sorted((point_distance(pose["nose"], center), index) for index, pose in bodies
+                          if x - .04 <= pose["nose"][0] <= x + width + .04 and y - .04 <= pose["nose"][1] <= y + height + .04)
+    if nose_matches and (len(nose_matches) == 1 or nose_matches[1][0] - nose_matches[0][0] >= .03):
+        pose_index = nose_matches[0][1]
+    elif nose_matches:
+        near = [index for _, index in nose_matches[:2] if remembered is not None and _shoulder_mid(poses[index]) is not None
+                and point_distance(_shoulder_mid(poses[index]), remembered) <= POSE_CARRY_DISTANCE]
+        if len(near) == 1:
+            pose_index = near[0]
+        else:
+            note = "two_bodies"
+    else:
+        candidates = sorted((point_distance(mid, remembered), index) for index, pose in bodies
+                            for mid in [_shoulder_mid(pose)]
+                            if remembered is not None and mid is not None and point_distance(mid, remembered) <= POSE_CARRY_DISTANCE)
+        if candidates:
+            pose_index, pose_carried = candidates[0][1], True
+        else:
+            note = "no_body"
+    shoulders, shoulder_width = None, 0.0
+    if pose_index is not None:
+        shoulder_width = _shoulder_width(poses[pose_index])
+        if shoulder_width < .04:
+            pose_index, note = None, "shoulders"
+        else:
+            shoulders = _shoulder_mid(poses[pose_index])
+    # Hands: each to the nearest visible wrist of any body, unless another body's wrist is nearly as close (that
+    # hand alone is then undecided). A hand the memory carries stays the patient's when undecided, or when a
+    # neighbour's wrist won it by little; a neighbour's wrist right on the root is that neighbour's hand.
+    reach = max(.06, shoulder_width * .8) if pose_index is not None else .06
+    margin = max(.02, shoulder_width * .15) if pose_index is not None else .02
+    votes = []   # (hand_index, hand, confirmed by this frame, may be carried)
+    for hand_index, hand in enumerate(hands):
         if len(hand) != len(HAND_INDICES):
             continue
         root = hand[0]
-        distances = []
-        for other_index, other_pose in enumerate(poses):
-            for wrist in other_pose.get("wrists", []):
-                if wrist and len(wrist) >= 3 and wrist[2] >= .5:
-                    distances.append((point_distance(root, wrist), other_index))
-        distances.sort()
-        if not distances:
+        distances = sorted((point_distance(root, wrist), index) for index, pose in bodies
+                           for wrist in pose.get("wrists", []) if wrist and len(wrist) >= 3 and wrist[2] >= .5)
+        tie = tie_distance = None
+        if distances and distances[0][0] <= reach:
+            nearest, owner = distances[0]
+            rival = next((d for d, index in distances[1:] if index != owner), None)
+            if rival is None or rival - nearest >= margin:
+                tie, tie_distance = owner, nearest
+        patient_distance = min((d for d, index in distances if index == pose_index), default=None)
+        confirmed = tie is not None and tie == pose_index
+        weak = tie is None or tie_distance >= max(WEAK_RIVAL_MIN,
+                                                   0.5 * patient_distance if patient_distance is not None else 0.0)
+        votes.append((hand_index, hand, confirmed, weak))
+    # Each remembered hand continues at most one hand of this frame, the nearest; the hands this frame confirmed
+    # claim theirs first (so a carried hand never takes a confirmed one's memory).
+    claims = {}
+    if memory is not None:
+        used = set()
+        for confirmed_first in (True, False):
+            candidates = sorted((distance, hand_index, entry)
+                                for hand_index, hand, confirmed, weak in votes
+                                if confirmed == confirmed_first and (confirmed or weak)
+                                for distance, entry in _continuations(memory, hand[0], now))
+            for _, hand_index, entry in candidates:
+                if hand_index not in claims and entry not in used:
+                    claims[hand_index] = entry
+                    used.add(entry)
+    owned, owned_indices, carried_flags, memory_indices = [], [], [], []
+    for hand_index, hand, confirmed, weak in votes:
+        if confirmed:
+            carried = False
+        elif hand_index in claims:
+            carried = True
+        else:
             continue
-        nearest, owner = distances[0]
-        margin = max(.02, shoulder_width * .15)
-        if nearest > max(.06, shoulder_width * .8):
-            continue
-        if len(distances) > 1 and distances[1][1] != owner and distances[1][0] - nearest < margin:
-            return None
-        if owner == pose_index:
-            owned.append(hand)
-    return {"face": face["points"], "hands": owned[:2], "box": face["box"], "face_index": target_index}
+        owned.append(hand)
+        owned_indices.append(hand_index)
+        carried_flags.append(carried)
+        memory_indices.append(claims.get(hand_index))
+    selection = {"face": face["points"], "hands": owned[:2], "hand_indices": owned_indices[:2], "box": face["box"],
+                 "face_index": target_index, "pose_index": pose_index, "pose_carried": pose_carried,
+                 "shoulders": shoulders, "carried_hands": carried_flags[:2], "memory_indices": memory_indices[:2],
+                 "carried": pose_carried or any(carried_flags[:2])}
+    if explain:
+        return selection, (note if not owned else "")
+    return selection
 
 
 @dataclass
@@ -175,6 +340,10 @@ class MonitorSession:
     last_identity_box: list | None = None
     identity_distance: float | None = None
     identity_status: str = "searching"
+    # A positive other-person match, never merely a patient below the match threshold.
+    stranger_frame_seq: int | None = None
+    stranger_at: float = float("-inf")
+    stranger_logged_at: float = float("-inf")   # _log_stranger's last line
     # The identity log (_log_identity): the status it last logged, and when (monotonic).
     identity_logged_status: str | None = None
     identity_logged_at: float = float("-inf")
@@ -197,8 +366,23 @@ class MonitorSession:
     dose_emotion_resolved_at: datetime.datetime | None = None
     dose_emotion_timer: asyncio.Task | None = None
     dose_emotion_done: bool = False
+    # The voice and the words around a robot's dose (dose_emotion.add_voice / add_words, 16 Nov 2026): one reading per
+    # segment of the robot's 「我吃完了」 listener that reached /api/device/stt while this dose session ran, labels and
+    # numbers only, never the words or the audio; and the robot's own summary filed with the dose (evidence.emotion of
+    # its request or event; robot app 0.18.4 adds its voice and words), for the dose's result.
+    voice_samples: list = field(default_factory=list)
+    words_samples: list = field(default_factory=list)
+    robot_mood: dict | None = None
     # Kept for dose_video: set at the first APPROACHING of the session.
     event_started_at: float | None = None
+    # A gap in the patient's hand ownership during an active detector stage: when it began (the packets' capture
+    # clock) and the stage then, until OWNERSHIP_GRACE_SECONDS pass (a reset) or an owned frame arrives (the event
+    # goes on). event_ownership_gap says the event under way crossed such a gap: the policy caps it at 'uncertain'.
+    ownership_lost_at: float | None = None
+    ownership_lost_stage: str | None = None
+    event_ownership_gap: bool = False
+    # What the hand-to-body rule remembers between frames (OwnershipMemory); cleared when identity is lost.
+    ownership: OwnershipMemory = field(default_factory=OwnershipMemory)
     candidate: dict | None = None
     # What used the current candidate (mark_candidate_used): 'confirmation' (the robot's request named its event),
     # 'auto_commit', or the browser's 'confirmed_by_user' / 'not_taken'; None while nothing has. A dose candidate
@@ -246,6 +430,10 @@ class MonitorSession:
                 "frame_seq": self.last_frame_seq,
                 "identity_status": "verified" if self.verified() else self.identity_status,
                 "identity_distance": self.identity_distance,
+                # The recognition frame, not last_frame_seq (landmarks can advance without recognition).
+                "stranger_frame_seq": (self.stranger_frame_seq if not self.ended
+                                       and self.identity_status == "mismatch"
+                                       and 0 <= time.monotonic() - self.stranger_at <= 1.5 else None),
                 "emotion": self.emotion if self.verified() else None,
                 # The face was last scored with its mouth covered (the live emotion then stays empty).
                 "emotion_occluded": self.emotion_occluded if self.verified() else False,
@@ -267,6 +455,10 @@ EVIDENCE_KEYS = {
     "withdrawal": ("withdrew_enough", "partial_withdrawal_seen"),
     "trajectory": ("trajectory_contribution", "mouth_contact_contribution", "dwell_contribution",
                    "withdrawal_contribution", "fingertip_delivery_contribution"),
+    # The depth model's reading of the contact (robot frames; services/landmarks/depth.py, intake_temporal.py)
+    "depth": ("depth_front_median", "depth_samples", "depth_no_contact"),
+    # What the hand held through the contact (robot frames; services/landmarks/objects.py)
+    "objects": ("object_in_hand", "object_samples"),
 }
 
 
@@ -348,6 +540,8 @@ async def _new_detector_session(state: MonitorSession) -> None:
     await IntakeDetectionService.get_instance().end_session(state.u_id, state.detector_session_id)
     state.detector_session_id = str(uuid.uuid4())
     state.event_started_at = None
+    state.ownership_lost_at = state.ownership_lost_stage = None
+    state.event_ownership_gap = False
 
 
 async def _expire_candidate(state: MonitorSession, now: float) -> None:
@@ -411,10 +605,13 @@ def _hold(candidate: dict, reason: str) -> None:
 
 def vision_interval(state: MonitorSession) -> float:
     """How often a robot's streamed frames get identity + emotion: 4 times a second while the verified patient's
-    dose has no emotion result yet (so its before/after windows get enough uncovered samples), otherwise every 0.5 s.
-    Never faster while unverified: each call then runs identity, which must stay at most 2 Hz."""
+    dose has no emotion result yet (so its before/after windows get enough uncovered samples), 10 times a second while
+    a verified patient is in a check-in's camera (CHAT_VISION_INTERVAL), otherwise every 0.5 s. Never faster while
+    unverified: each call then runs identity, which must stay at most 2 Hz."""
     if state.intk_id is not None and not state.dose_emotion_done and state.verified():
         return DOSE_VISION_INTERVAL
+    if openvino_only(state) and state.verified():
+        return CHAT_VISION_INTERVAL
     return VISION_INTERVAL
 
 
@@ -446,6 +643,28 @@ def _log_identity(state: MonitorSession, rule: str, distance: float | None, box_
              state.session_id, state.identity_status, rule,
              "none" if distance is None else f"{distance:.3f}", "none" if box_px is None else box_px,
              ov_faces, mp_faces)
+
+
+STRANGER_LOG_SECONDS = 1.0
+
+
+def _log_stranger(state: MonitorSession, box, shape, late: float, big_enough: bool) -> None:
+    """Diagnostic (30 Nov 2026: ferdinan was in view and the not-the-patient line stayed silent): for a robot session,
+    at most one INFO line per STRANGER_LOG_SECONDS while exactly one face that is not the patient is seen: its size
+    against the floor, and how long after its frame the face check ended (public() passes the flag on only within
+    1.5 s of the frame). Numbers only: no image, name or face label."""
+    if state.client_type != "reachy":
+        return
+    now = time.monotonic()
+    if now - state.stranger_logged_at < STRANGER_LOG_SECONDS:
+        return
+    state.stranger_logged_at = now
+    h, w = shape[:2]
+    verdict = "no (too small)" if not big_enough else ("no (too late)" if late > 1.5 else "yes")
+    log.info("identity of session %s: one face that is not the patient, %dx%d px of %dx%d (floor %dx%d), face check "
+             "ended %.2f s after the frame, counted=%s", state.session_id, int(box[2]), int(box[3]), w, h,
+             int(OPENVINO_ONLY_MIN_FACE_FRACTION * w + .999), int(OPENVINO_ONLY_MIN_FACE_FRACTION * h + .999), late,
+             verdict)
 
 
 class MonitorRegistry:
@@ -568,22 +787,53 @@ class MonitorRegistry:
             if state.mode == "dose" and (state.recorded or state.candidate):
                 return state.public()
             verified = state.verified(now)
-            selected = select_owned_observations(packet["faces"], packet["poses"], packet["hands"], state.target_box) if verified else None
+            timestamp = float(packet["timestamp"])
+            if not verified:
+                state.ownership.clear()
+            selected = (select_owned_observations(packet["faces"], packet["poses"], packet["hands"], state.target_box,
+                                                  memory=state.ownership, timestamp=timestamp) if verified else None)
+            if selected is not None:
+                state.ownership.update(selected, timestamp)
             if not selected:
-                stage = (state.latest_detector or {}).get("stage")
-                if stage in ("APPROACHING", "AT_MOUTH", "OCCLUDED", "WITHDRAWING"):
+                if state.ownership_lost_at is None:
+                    stage = (state.latest_detector or {}).get("stage")
+                    if stage in ACTIVE_EVENT_STAGES:
+                        # The first frame of a gap in an active event: it survives OWNERSHIP_GRACE_SECONDS.
+                        state.ownership_lost_at, state.ownership_lost_stage = timestamp, stage
+                        state.event_ownership_gap = True
+                    else:
+                        state.emotion_event_start = None
+                if state.ownership_lost_at is not None and timestamp - state.ownership_lost_at >= OWNERSHIP_GRACE_SECONDS:
+                    stage = state.ownership_lost_stage
                     await _new_detector_session(state)
                     log.info("intake detector of session %s: reset at stage %s (%s)", state.session_id, stage,
                              "ownership" if verified else "identity")
-                state.emotion_event_start = None
+                    state.emotion_event_start = None
                 state.latest_detector = {"stage": "WAITING_FOR_PEARL", "decision": "none"}
                 return state.public()
+            state.ownership_lost_at = state.ownership_lost_stage = None
+            if selected.get("carried"):
+                # This frame's ownership rests partly on memory, not on its own vote: an event that uses it may
+                # prompt, never auto-log (the ownership-gap cap).
+                state.event_ownership_gap = True
             payload = {"frame_seq": frame_seq, "timestamp": float(packet["timestamp"]),
                        "width": packet["width"], "height": packet["height"],
                        "face_landmarks": full_points(selected["face"], FACE_INDICES),
                        "hand_landmarks": [full_points(hand, HAND_INDICES) for hand in selected["hands"]]}
+            hand_depth = packet.get("hand_depth")
+            if hand_depth is not None:
+                # Robot frames with the depth model: the owned hands' depth against the patient's face, in step
+                # with hand_landmarks (services/landmarks/depth.py).
+                payload["hand_depth"] = [hand_depth[index] if index < len(hand_depth) else None
+                                         for index in selected["hand_indices"]]
+            hand_objects = packet.get("hand_objects")
+            if hand_objects is not None:
+                # Robot frames with the object detector: what each owned hand holds (services/landmarks/objects.py).
+                payload["hand_objects"] = [hand_objects[index] if index < len(hand_objects) else None
+                                           for index in selected["hand_indices"]]
             result = await IntakeDetectionService.get_instance().process_frame(
-                state.u_id, state.detector_session_id, payload, result_transform=apply_policy)
+                state.u_id, state.detector_session_id, payload,
+                result_transform=partial(apply_policy, ownership_gap=state.event_ownership_gap))
             if result.get("reset_reason"):
                 # The temporal pipeline gave up on an event (a timeout, or a closed-mouth sequence): once per event.
                 log.info("intake detector of session %s: reset at stage %s (%s)", state.session_id,
@@ -604,6 +854,8 @@ class MonitorRegistry:
                 state.emotion_event_start = None     # the next event starts at its own first active stage
             elif stage not in EVENT_STAGES:
                 state.emotion_event_start = None     # an approach that came to nothing
+            if stage not in EVENT_STAGES:
+                state.event_ownership_gap = False    # the event closed, or the detector gave it up
             if is_event and state.mode != "dose":
                 # Observe mode: report the event, never turn it into a candidate.
                 if all(event["event_id"] != event_id for event in state.extra_events):
@@ -672,6 +924,20 @@ class MonitorRegistry:
             if matches is not None:
                 rule = "openvino_only" if openvino_only(state) else "with_mediapipe"
                 targets = [face for face in matches["faces"] if face["label"].lower() == state.face_label]
+                state.stranger_frame_seq = None
+                # Exactly one usable face that is not the patient: 30 Nov 2026, the user asked that 小慈 says the
+                # not-the-patient line on mismatch, so an unknown face counts too, not only another account's (it was
+                # left out because the patient below the threshold is unknown as well). Still never two faces, a
+                # crowd, an error or a face under the size floor; the robot adds 3 s of it and at most two lines.
+                if not matches["error"] and not matches["saturated"] and not targets and len(matches["faces"]) == 1:
+                    other = matches["faces"][0]
+                    big_enough = (other["box"][2] >= OPENVINO_ONLY_MIN_FACE_FRACTION * frame.shape[1]
+                                  and other["box"][3] >= OPENVINO_ONLY_MIN_FACE_FRACTION * frame.shape[0])
+                    if big_enough:
+                        state.stranger_frame_seq = frame_seq
+                        state.stranger_at = state.packet_times.get(frame_seq, float("-inf"))
+                    _log_stranger(state, other["box"], frame.shape, now - state.packet_times.get(frame_seq, now),
+                                  big_enough)
                 if matches["error"] or matches["saturated"] or len(targets) != 1:
                     state.identity_hits = 0
                     state.target_box = None

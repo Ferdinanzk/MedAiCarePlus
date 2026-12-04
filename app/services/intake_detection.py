@@ -36,6 +36,14 @@ PINCH_RATIO_THRESH = 0.38
 LOOSE_GRIP_RATIO_THRESH = 0.75
 FLAT_PALM_RATIO_THRESH = 0.95
 FINGER_EXTENDED_THRESH = 1.12
+# A "palm touch" contradiction (the knuckles in the mouth box with no grip recognised) needs an open hand: at least
+# this many of the four fingers extended (16 Nov 2026, C:\pilldetector\RULES_AND_ACCURACY.md rule 2). Before, any
+# hand without a recognised grip counted, and the grip recogniser reads a natural bent-index pinch as a fist, so a
+# normal intake became a contradiction and could never auto-log. On the 99 labelled clips (60 took, 39 not) it
+# raises the detector's 0.82 band on intakes from 12 to 21 and the auto-logged intakes from 5 to 9; no not-taken
+# clip changes (their contradictions are flat palms over the mouth, which flat_cover keeps), and the any-alert
+# accuracy stays 71.7 %.
+PALM_TOUCH_MIN_EXTENDED = 3
 
 FEATURE_BUFFER = 8
 OCCLUSION_HEAVY_SCORE = 0.65
@@ -1137,16 +1145,31 @@ def build_temporal_observations(
     timestamp: float = 0.0,
     temporal_stage: str = "CALIBRATING",
     mouth_cues: Optional[dict] = None,
+    hand_depth: Optional[List[Optional[dict]]] = None,
+    hand_objects: Optional[List[Optional[dict]]] = None,
 ) -> Tuple[dict, List[Observation]]:
-    """Convert raw MediaPipe landmarks into the live temporal contract."""
+    """Convert raw MediaPipe landmarks into the live temporal contract.
+
+    `hand_depth`, in step with `hand_landmarks`, is the depth model's reading of each hand against the face
+    (services/landmarks/depth.py, robot frames only): its `front` becomes the observation's `front`.
+    `hand_objects`, the same way, is what the object detector saw in each hand ({"label": None} when nothing;
+    services/landmarks/objects.py): the observation's `held_object`, with `object_checked` when it ran.
+    """
     mouth_geom = detector.compute_mouth_geometry(face_landmarks, width, height)
     hand_features = []
-    for hand_lm in hand_landmarks:
+    for position, hand_lm in enumerate(hand_landmarks):
         if len(hand_lm) < 21:
             continue
         features = detector.compute_hand_features(
             hand_lm, mouth_geom, width, height
         )
+        depth = hand_depth[position] if hand_depth and position < len(hand_depth) else None
+        front = depth.get("front") if isinstance(depth, dict) else None
+        features["front"] = float(front) if isinstance(front, (int, float)) and math.isfinite(front) else None
+        held = hand_objects[position] if hand_objects and position < len(hand_objects) else None
+        features["object_checked"] = isinstance(held, dict)
+        label = held.get("label") if isinstance(held, dict) else None
+        features["held_object"] = str(label) if label else None
         hand_features.append(features)
 
     cues = mouth_cues if isinstance(mouth_cues, dict) else {}
@@ -1190,6 +1213,7 @@ def build_temporal_observations(
         palm_touch = bool(
             features["palm_center_in_mouth_roi"]
             and not features["holding_object"]
+            and features["extended_count"] >= PALM_TOUCH_MIN_EXTENDED
         )
         style = (
             "palm_cover"
@@ -1214,6 +1238,9 @@ def build_temporal_observations(
             delivery_like=bool(features["holding_object"]),
             contradiction=flat_cover or palm_touch,
             style=style,
+            front=features["front"],
+            object_checked=features["object_checked"],
+            held_object=features["held_object"],
         ))
     return mouth_geom, observations
 
@@ -1463,6 +1490,8 @@ class IntakeDetectionService:
             "mouth_open_ratio", "mouth_open_baseline", "mouth_open_delta",
             "mouth_motion_cycles", "tongue_score", "tongue_quality",
             "tongue_peak_score", "tongue_support",
+            "depth_samples", "depth_front_median", "depth_no_contact",
+            "object_in_hand", "object_samples",
         )
         compact = {name: deepcopy(result.get(name)) for name in fields if name in result}
         policy = result.get("policy")
@@ -1600,9 +1629,11 @@ class IntakeDetectionService:
             timestamp=timestamp,
             temporal_stage=pipeline.event.stage.value,
             mouth_cues=payload.get("mouth_cues"),
+            hand_depth=payload.get("hand_depth"),
+            hand_objects=payload.get("hand_objects"),
         )
 
-        result = pipeline.process(timestamp, True, observations)
+        result = pipeline.process(timestamp, True, observations, mouth_open=bool(mouth_geom["mouth_open"]))
         if result.get("candidate_id") is not None:
             key = self._key(state.user_id, state.session_id)
             token_source = f"{key}:{result['candidate_id']}".encode("utf-8")

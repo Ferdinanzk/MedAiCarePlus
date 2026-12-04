@@ -1,0 +1,3 @@
+# The attention gate's name spotter and side-talk recogniser (services/side_talk.py, models/attention/SOURCE.md).
+# Its own Docker layer; it brings its own ONNX Runtime, apart from the app's onnxruntime pin.
+sherpa-onnx==2.0.1

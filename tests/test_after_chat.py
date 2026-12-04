@@ -51,7 +51,9 @@ class Conn:
 
     async def fetch(self, query, *args):
         if "FROM conversation_turn" in query:
-            return self.s.turns
+            played = after_chat.NOT_SUPPRESSED_SQL in query   # a reply the robot never played is left out
+            return [{"role": t["role"], "text": t["text"]} for t in self.s.turns
+                    if not (played and ((t.get("metrics") or {}).get("live") or {}).get("suppressed") is True)]
         if "DISTINCT ON (kind, subject)" in query:
             return [dict(f) for f in self.s.facts]
         if "FROM patient_memory_deleted" in query:
@@ -224,6 +226,19 @@ def test_rate_limit_leaves_the_chat_pending_and_does_not_count_the_attempt(world
     world.answer, world.reason = None, "rate_limited"
     assert run(world) == "pending"
     assert world.chat["after_chat_state"] == "pending" and world.chat["after_chat_attempts"] == 0
+
+
+@pytest.mark.parametrize("memory_on", [True, False])
+def test_a_reply_the_robot_never_played_stays_out_of_the_summarys_input(world, memory_on):
+    """A live chat stores GPT-Live's reply to side talk, or to a name that was a sound-alike, with
+    metrics.live.suppressed (16 Nov 2026): 小慈 never said it, so the summary (and the memory call) never read it."""
+    if not memory_on:
+        world.consent = {k: v for k, v in MEMORY_ON.items() if k != "conversation_memory"}
+    world.turns.insert(2, {"role": "reachy", "text": "聽得到喔，我在這裡。",
+                           "metrics": {"live": {"first_audio_ms": 900, "suppressed": True}}})
+    assert run(world) == "done"
+    (call,) = world.model_calls
+    assert "聽得到喔" not in str(call) and "真好！" in str(call) and "我很喜歡在陽台種花" in str(call)
 
 
 def test_short_chat_gets_a_summary_only(world):

@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>小慈的鏡頭</title>
+<style>
+  :root { --bg: #f6f4ef; --panel: #fff; --ink: #1c1b19; --muted: #5f5b53; --line: #e2ddd3; --accent: #b4532a;
+          --ok: #2f6b4f; --danger: #b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151412; --panel: #1f1d1a; --ink: #eeeae3; --muted: #aaa498; --line: #36332e; --accent: #e08a5f;
+            --ok: #7cc39c; --danger: #f2948c; }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 18px/1.5 system-ui, -apple-system, "PingFang TC", "Microsoft JhengHei", sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 16px 16px calc(24px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 1.3rem; margin: 4px 0 8px; }
+  #status { font-size: 1.15rem; font-weight: 600; margin: 0 0 12px; }
+  #status.ok { color: var(--ok); } #status.bad { color: var(--danger); }
+  .video { position: relative; background: #000; border-radius: 14px; overflow: hidden; aspect-ratio: 4 / 3; }
+  .video img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .video .wait { position: absolute; inset: 0; display: grid; place-items: center; color: #ddd; padding: 16px;
+                 text-align: center; font-size: 1rem; }
+  .row { display: flex; gap: 12px; margin-top: 14px; }
+  button { font: inherit; border: 0; border-radius: 14px; padding: 16px; min-height: 60px; cursor: pointer;
+           background: var(--panel); color: var(--ink); border: 1px solid var(--line); user-select: none;
+           -webkit-user-select: none; touch-action: none; }
+  button:disabled { opacity: .45; cursor: default; }
+  #talk { flex: 2; background: var(--accent); color: #fff; border: 0; font-weight: 700; font-size: 1.15rem; }
+  #talk.on { background: var(--ok); }
+  #hangup { flex: 1; background: var(--danger); color: #fff; border: 0; font-weight: 700; }
+  #start { width: 100%; background: var(--accent); color: #fff; border: 0; font-weight: 700; font-size: 1.2rem;
+           margin-top: 14px; }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; }
+  .pad button { min-height: 56px; font-size: 1.3rem; }
+  .pad .blank { visibility: hidden; }
+  .hint { color: var(--muted); font-size: .95rem; margin-top: 14px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">小慈的鏡頭</h1>
+  <p id="status">按下「打開鏡頭」，就能透過小慈看看長輩。</p>
+  <div class="video"><img id="video" alt="小慈看到的畫面"><div class="wait" id="wait">鏡頭打開後，這裡會出現小慈看到的畫面。</div></div>
+  <button id="start">打開鏡頭</button>
+  <div id="controls" hidden>
+    <div class="row">
+      <button id="talk" disabled>按住說話</button>
+      <button id="hangup">關閉鏡頭</button>
+    </div>
+    <div class="pad" aria-label="讓小慈轉頭看">
+      <span class="blank"></span><button data-look="0,-1" disabled>▲</button><span class="blank"></span>
+      <button data-look="1,0" disabled>◀</button><span class="blank"></span><button data-look="-1,0" disabled>▶</button>
+      <span class="blank"></span><button data-look="0,1" disabled>▼</button><span class="blank"></span>
+    </div>
+  </div>
+  <p class="hint">鏡頭打開時，小慈會跟長輩說您在看，長輩說「關掉」就會關閉。按住「按住說話」時，您的聲音會從小慈的喇叭播出；放開後，您會聽到房間裡的聲音。箭頭可以讓小慈慢慢轉頭。畫面和聲音不會錄下或儲存。如果在 LINE 裡無法說話，請用 Safari 或 Chrome 開啟這個連結。</p>
+</main>
+<script>
+"use strict";
+// The pet cam page (MedAiCarePlus services/family_call.py): one WebSocket; binary messages are one type byte, then the
+// payload: 1 = the robot's microphone (PCM16 mono 16 kHz), 2 = this person's voice (same), 3 = one JPEG of the camera.
+const MIC = 1, TALK = 2, VIDEO = 3, RATE = 16000;
+const CUSHION_S = 0.15, MAX_LAG_S = 0.6, MIC_KEEP_MS = 20000, LOOK_EVERY_MS = 100;
+const $ = (id) => document.getElementById(id);
+const token = location.pathname.split("/").filter(Boolean).pop();
+let ws = null, state = "idle", patient = "長輩", caller = "";
+let playCtx = null, playAt = 0, talking = false, videoUrl = null;
+let captureCtx = null, captureReady = null, capture = null, micOpening = null, micTimer = null;
+let looking = null, lookTimer = null;
+
+function say(text, kind) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = kind || "";
+}
+
+const STATES = {
+  connecting: () => ["小慈正在打開鏡頭，請稍等…（小慈正在忙的話，可能要等一兩分鐘）", ""],
+  connected: () => [`可以看到${patient}了。`, "ok"],
+  busy: () => ["其他家人正在用小慈的鏡頭，請稍後再試。", "bad"],
+  unavailable: () => ["小慈的鏡頭現在打不開（可能沒有連線，或長輩關閉了鏡頭／麥克風）。", "bad"],
+  ended: (reason) => [reason === "patient_hangup" ? `${patient}請小慈把鏡頭關掉了。`
+    : reason === "no_robot" ? "小慈沒有回應，請稍後再試。" : "鏡頭已關閉。", ""],
+};
+
+function onState(message) {
+  state = message.state;
+  if (message.patient) patient = message.patient;
+  if (message.caller) caller = message.caller;
+  const [text, kind] = (STATES[state] || (() => ["", ""]))(message.reason);
+  if (text) say(text, kind);
+  const live = state === "connected";
+  $("talk").disabled = !live;
+  document.querySelectorAll("[data-look]").forEach((b) => { b.disabled = !live; });
+  $("wait").hidden = live;
+  if (["busy", "unavailable", "ended"].includes(state)) finish();
+}
+
+function start() {
+  $("start").hidden = true;
+  $("controls").hidden = false;
+  try { playCtx = new AudioContext(); playCtx.resume(); } catch { playCtx = null; }
+  say("連線中…");
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/call/${token}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = (e) => {
+    if (typeof e.data === "string") { try { const m = JSON.parse(e.data); if (m.t === "state") onState(m); } catch {} return; }
+    const kind = new Uint8Array(e.data, 0, 1)[0];
+    if (kind === VIDEO) showFrame(e.data);
+    else if (kind === MIC) playRoom(e.data);
+  };
+  ws.onclose = (e) => {
+    if (e.code === 4404) say("這個連結已經失效了（超過時間，或已經不能使用）。", "bad");
+    else if (!["busy", "unavailable", "ended"].includes(state)) say("連線中斷了。", "bad");
+    finish();
+  };
+}
+
+function finish() {
+  talkEnd();
+  releaseMic();
+  stopLook();
+  $("talk").disabled = true;
+  document.querySelectorAll("[data-look]").forEach((b) => { b.disabled = true; });
+  $("hangup").disabled = true;
+}
+
+function send(message) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(typeof message === "string" ? message : JSON.stringify(message));
+}
+
+function showFrame(buffer) {
+  const url = URL.createObjectURL(new Blob([buffer.slice(1)], { type: "image/jpeg" }));
+  const img = $("video");
+  img.onload = () => { if (videoUrl && videoUrl !== url) URL.revokeObjectURL(videoUrl); videoUrl = url; };
+  img.src = url;
+}
+
+function playRoom(buffer) {
+  if (!playCtx || talking) return;   // while this person talks, the room is not played back to them
+  const pcm = new Int16Array(buffer.slice(1));
+  if (!pcm.length) return;
+  const samples = new Float32Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
+  const now = playCtx.currentTime;
+  if (playAt < now) playAt = now + CUSHION_S;
+  else if (playAt - now > MAX_LAG_S) return;   // too far behind: drop to catch up
+  const chunk = playCtx.createBuffer(1, samples.length, RATE);
+  chunk.copyToChannel(samples, 0);
+  const source = playCtx.createBufferSource();
+  source.buffer = chunk;
+  source.connect(playCtx.destination);
+  source.start(playAt);
+  playAt += chunk.duration;
+}
+
+// This device's microphone resampled to 16 kHz in the audio thread (the pet cam's windowed-sinc resampler), 20 ms a
+// message.
+const CAPTURE_WORKLET = `
+class CallCapture extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const cutoff = Math.min(7200, 0.45 * sampleRate) / sampleRate;
+    this.step = sampleRate / options.processorOptions.rate;
+    this.half = Math.ceil(64 * sampleRate / 48000);
+    this.phases = 128;
+    const taps = 2 * this.half;
+    this.table = new Float32Array((this.phases + 1) * taps);
+    for (let p = 0; p <= this.phases; p++) {
+      let sum = 0;
+      for (let k = 0; k < taps; k++) {
+        const d = p / this.phases + this.half - 1 - k;
+        const x = Math.PI * 2 * cutoff * d;
+        const w = 0.42 + 0.5 * Math.cos(Math.PI * d / this.half) + 0.08 * Math.cos(2 * Math.PI * d / this.half);
+        sum += this.table[p * taps + k] = (d === 0 ? 1 : Math.sin(x) / x) * w;
+      }
+      for (let k = 0; k < taps; k++) this.table[p * taps + k] /= sum;
+    }
+    this.buf = new Float32Array(4096); this.len = 0; this.t = this.half - 1;
+    this.out = new Int16Array(320); this.n = 0;
+  }
+  process(inputs) {
+    const input = inputs[0][0];
+    if (!input) return true;
+    this.buf.set(input, this.len);
+    this.len += input.length;
+    const taps = 2 * this.half, table = this.table, buf = this.buf;
+    while (Math.floor(this.t) + this.half < this.len) {
+      const i = Math.floor(this.t), f = (this.t - i) * this.phases, p = Math.floor(f), w = f - p;
+      const a = p * taps, b = a + taps, first = i - this.half + 1;
+      let y = 0;
+      for (let k = 0; k < taps; k++) y += buf[first + k] * (table[a + k] + (table[b + k] - table[a + k]) * w);
+      this.out[this.n++] = Math.max(-1, Math.min(1, y)) * 32767;
+      if (this.n === this.out.length) { this.port.postMessage(this.out.buffer, [this.out.buffer]); this.out = new Int16Array(320); this.n = 0; }
+      this.t += this.step;
+    }
+    const used = Math.floor(this.t) - this.half + 1;
+    buf.copyWithin(0, used, this.len); this.len -= used; this.t -= used;
+    return true;
+  }
+}
+registerProcessor("call-capture", CallCapture);`;
+
+function openMic() {
+  if (capture) return Promise.resolve(capture);
+  micOpening = micOpening || (async () => {
+    const stream = await navigator.mediaDevices.getUserMedia(
+      { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    try {
+      captureCtx = captureCtx || new AudioContext();
+      await captureCtx.resume();
+      captureReady = captureReady || captureCtx.audioWorklet.addModule(
+        URL.createObjectURL(new Blob([CAPTURE_WORKLET], { type: "text/javascript" })));
+      await captureReady;
+      const source = captureCtx.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(captureCtx, "call-capture", { processorOptions: { rate: RATE } });
+      const silent = captureCtx.createGain();
+      silent.gain.value = 0;
+      node.port.onmessage = (e) => {
+        if (!talking || !ws || ws.readyState !== WebSocket.OPEN) return;
+        const pcm = new Uint8Array(e.data);
+        const message = new Uint8Array(pcm.length + 1);
+        message[0] = TALK;
+        message.set(pcm, 1);
+        ws.send(message.buffer);
+      };
+      source.connect(node).connect(silent).connect(captureCtx.destination);
+      capture = { stream, source, node };
+      return capture;
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw err;
+    }
+  })().finally(() => { micOpening = null; });
+  return micOpening;
+}
+
+function releaseMic() {
+  clearTimeout(micTimer);
+  if (!capture) return;
+  capture.node.port.onmessage = null;
+  capture.source.disconnect();
+  capture.node.disconnect();
+  capture.stream.getTracks().forEach((t) => t.stop());
+  capture = null;
+}
+
+async function talkStart(e) {
+  e && e.preventDefault();
+  if (talking || state !== "connected") return;
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) {
+    say("這個瀏覽器不能說話：請用 Safari 或 Chrome 開啟這個連結。", "bad");
+    return;
+  }
+  talking = true;
+  clearTimeout(micTimer);
+  $("talk").classList.add("on");
+  $("talk").textContent = "正在說話…";
+  try {
+    await openMic();
+  } catch (err) {
+    talkEnd();
+    say(err.name === "NotAllowedError" ? "麥克風被擋住了：請在瀏覽器設定裡允許使用麥克風。" : "無法使用麥克風。", "bad");
+  }
+}
+
+function talkEnd(e) {
+  e && e.preventDefault();
+  if (!talking) return;
+  talking = false;
+  playAt = 0;
+  $("talk").classList.remove("on");
+  $("talk").textContent = "按住說話";
+  clearTimeout(micTimer);
+  micTimer = setTimeout(releaseMic, MIC_KEEP_MS);
+}
+
+function startLook(e) {
+  e.preventDefault();
+  if (state !== "connected") return;
+  const [yaw, pitch] = e.currentTarget.dataset.look.split(",").map(Number);
+  looking = { yaw, pitch };
+  send({ t: "look", yaw, pitch });
+  clearInterval(lookTimer);
+  lookTimer = setInterval(() => looking && send({ t: "look", ...looking }), LOOK_EVERY_MS);
+}
+
+function stopLook(e) {
+  e && e.preventDefault();
+  if (!looking) return;
+  looking = null;
+  clearInterval(lookTimer);
+  send({ t: "look", yaw: 0, pitch: 0 });
+}
+
+$("start").addEventListener("click", start);
+$("hangup").addEventListener("click", () => { send({ t: "hangup" }); finish(); });
+for (const type of ["pointerdown"]) $("talk").addEventListener(type, talkStart);
+for (const type of ["pointerup", "pointercancel", "pointerleave"]) $("talk").addEventListener(type, talkEnd);
+document.querySelectorAll("[data-look]").forEach((b) => {
+  b.addEventListener("pointerdown", startLook);
+  for (const type of ["pointerup", "pointercancel", "pointerleave"]) b.addEventListener(type, stopLook);
+});
+document.addEventListener("visibilitychange", () => { if (document.hidden) { talkEnd(); stopLook(); } });
+window.addEventListener("pagehide", () => { send({ t: "hangup" }); });
+</script>
+</body>
+</html>

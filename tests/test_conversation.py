@@ -120,6 +120,30 @@ def test_goodbye_and_speech_text():
     assert conversation.speech_text("Hello *there*", "en") == "Hello there"
 
 
+def test_the_robots_voice_reads_the_hotline_numbers_digit_by_digit():
+    """Written as digits, the Chinese voices said 119 as yāo-yāo-jiǔ (8 Nov 2026); Taiwan says yī-yī-jiǔ."""
+    spoken = conversation.speech_text(conversation.HELPLINE["zh-TW"], "zh-TW")
+    assert "一一九" in spoken and "一九二五" in spoken and "119" not in spoken and "1925" not in spoken
+    assert "24 小时" in spoken                                  # "24 小時" stays a number
+    assert conversation.speech_text("這顆藥是 500 毫克，2119 年", "zh-TW") == "这颗药是 500 毫克，2119 年"   # other numbers stay
+    assert conversation.speech_text("Call 119.", "en") == "Call 119."
+
+
+def test_empathy_is_reachys_personality_for_every_topic_with_varied_examples():
+    """Until 8 Nov 2026 empathy was one sentence at the end of the medicine rules and the only example was a rainy
+    day; now it is the personality, ahead of the medicine rules, with examples of several feelings, not to copy."""
+    for language, said in (("zh-TW", "小慈："), ("en", "Xiao Ci:")):   # the robot's name since 15 Nov 2026
+        prompt = conversation.SYSTEM_PROMPT[language]
+        personality = conversation.PERSONALITY[language]
+        assert prompt.index(personality) < prompt.index(conversation.MEDICATION_RULES[language])
+        assert personality not in conversation.MEDICATION_RULES[language]
+        examples = conversation.CONVERSATION_EXAMPLES[language]
+        assert examples.count(said) == 5
+        assert conversation.reply_prompt(language).endswith(examples)
+    assert "不要照抄" in conversation.CONVERSATION_EXAMPLES["zh-TW"]
+    assert "never copy" in conversation.CONVERSATION_EXAMPLES["en"]
+    assert "不要講大道理" in conversation.PERSONALITY["zh-TW"] and "陪著他" in conversation.PERSONALITY["zh-TW"]
+
 def _model_answers(monkeypatch, *answers):
     """Stands in for OpenRouter (conversation._post): call n gets answers[n], or the last one when they run out."""
     calls = []
@@ -537,6 +561,16 @@ class FakeDB:
             return TASK_ID if args[0] in self.conversations else None
         if query == dose_status.TASK_SQL:
             return list(self.task["intk_ids"]) if args[0] == str(self.task["task_id"]) else None
+        if query == api_reachy.RUNNING_CHAT_SQL:   # the Reachy card's End conversation: the newest open chat of the
+            open_chats = [cid for cid, row in self.conversations.items()   # visit the robot runs (its task in progress)
+                          if row["u_id"] == args[0] and row["ended_at"] is None]
+            return uuid.UUID(open_chats[-1]) if open_chats and self.task["status"] == "in_progress" else None
+        if query == api_reachy.END_CHAT_SQL:
+            row = self.conversations[args[0]]
+            if row["ended_at"] is not None:
+                return None
+            row.update(ended_at="now", end_reason=args[1], after_chat_state="pending")
+            return uuid.UUID(args[0])
         if "RETURNING after_chat_state" in query:   # after_chat: a last attempt that never finished
             row = self.conversations[args[0]]
             if row["after_chat_state"] != "pending" or row["after_chat_attempts"] < args[2]:
@@ -549,7 +583,9 @@ class FakeDB:
 
     async def fetch(self, query, *args):
         if "SELECT role, text FROM conversation_turn" in query:
-            return [{"role": t["role"], "text": t["text"]} for t in self.turns if t["conversation_id"] == args[0]]
+            played = after_chat.NOT_SUPPRESSED_SQL in query   # a live reply the robot never played is left out
+            return [{"role": t["role"], "text": t["text"]} for t in self.turns if t["conversation_id"] == args[0]
+                    and not (played and (((t["metrics"] or {}).get("live") or {}).get("suppressed") is True))]
         if query in (dose_status.TODAY_SQL, dose_status.DOSES_SQL):
             return []   # no doses today
         raise AssertionError(query)
@@ -607,7 +643,7 @@ def robot(monkeypatch):
     prompts / memories / summaries record each reply's history, each reply's memory block, each summary's history."""
     from app.main import app
 
-    db, alerts, prompts, checks, memories, summaries = FakeDB(), [], [], [], [], []
+    db, alerts, prompts, checks, memories, summaries, moods = FakeDB(), [], [], [], [], [], []
     state = {"consent": dict(CHECKIN), "family_contacts": 1, "risk": "none", "late_risk": "none",
              "summary": ("談到散步，心情愉快。", "happy", None)}
     real = {name: getattr(conversation, name) for name in ("reply_with_metrics", "classify_risk", "summarize")}
@@ -619,9 +655,10 @@ def robot(monkeypatch):
         alerts.append({"u_id": u_id, **kwargs})
         return state["family_contacts"]
 
-    async def reply_with_metrics(history, language, memory="", dose=None):
+    async def reply_with_metrics(history, language, memory="", dose=None, mood=""):
         prompts.append(list(history))
         memories.append(memory)
+        moods.append(mood)
         return "真好，您走了多久呢？", {"llm_ms": 1234, "fallback_used": False, "attempts": [ATTEMPT]}
 
     async def classify_risk(history, language, late=False):
@@ -651,7 +688,7 @@ def robot(monkeypatch):
     with anyio.from_thread.start_blocking_portal() as portal:
         client.portal = portal
         yield types.SimpleNamespace(client=client, db=db, alerts=alerts, prompts=prompts, checks=checks,
-                                    memories=memories, summaries=summaries, state=state, real=real)
+                                    memories=memories, summaries=summaries, state=state, real=real, moods=moods)
 
 
 def _eventually(check, seconds=3.0):
@@ -789,6 +826,153 @@ def test_end_is_idempotent_writes_a_summary_and_blocks_more_turns(robot):
     assert robot.db.conversations[cid]["summary"] == "談到散步，心情愉快。"
     assert robot.db.conversations[cid]["mood"] == "happy" and robot.db.conversations[cid]["end_reason"] == "finished"
     assert _turn(robot, cid, "還有").status_code == 409
+
+
+def _web(robot, monkeypatch):
+    """The web page's client (the Reachy card) on the robot fixture's database and event loop."""
+    from app.main import app
+
+    monkeypatch.setattr(api_reachy, "get_pool", lambda: Pool(robot.db))
+    app.dependency_overrides[get_current_user] = lambda: {"u_id": 7, "name": "Pearl"}   # the fixture's own dict
+    web = TestClient(app, base_url=f"http://testserver:{config.PUBLIC_PORT}")
+    web.portal = robot.client.portal   # the same event loop, so the post-chat work it starts can finish
+    return web
+
+
+def test_a_text_chat_ended_on_the_web_page_stops_at_the_robots_next_turn(robot, monkeypatch):
+    """The Reachy card's End conversation on today's text chat (api_reachy.end_checkin): the conversation ends with
+    ended_on_web and its summary is made. The robot learns it at its next turn: the words are still judged for a risk,
+    and without one the turn gets 409 and nothing is stored (robot app 0.18 then ends its chat as stopped, says its
+    closing and rests); its own /end then keeps the web page's reason."""
+    web = _web(robot, monkeypatch)
+    cid = _start(robot)["conversation_id"]
+    _turn(robot, cid, "我早上去散步了")
+    ended = web.post("/api/reachy/checkin/end", json={"conversation_id": cid})
+    assert ended.status_code == 200 and ended.json() == {"ended": True, "live": False}
+    assert _eventually(lambda: robot.db.conversations[cid]["summary"] is not None)
+    assert robot.db.conversations[cid]["end_reason"] == "ended_on_web" and len(robot.summaries) == 1
+    turns, checks = len(robot.db.turns), len(robot.checks)
+    turn = _turn(robot, cid, "小慈你還在嗎")
+    assert turn.status_code == 409 and turn.json()["detail"] == "Conversation has ended"
+    assert len(robot.checks) == checks + 1 and robot.checks[-1]["history"][-1] == {"role": "patient",
+                                                                                   "text": "小慈你還在嗎"}
+    assert len(robot.db.turns) == turns   # no risk: nothing stored
+    stopped = robot.client.post(f"/api/device/conversations/{cid}/end", json={"reason": "stopped"})
+    assert stopped.json() == {"ended": True} and robot.db.conversations[cid]["end_reason"] == "ended_on_web"
+    assert web.post("/api/reachy/checkin/end", json={"conversation_id": cid}).json()["detail"] == "no_chat_running"
+    assert robot.alerts == [] and len(robot.summaries) == 1   # nobody alerted, one post-chat run
+
+
+@pytest.mark.parametrize("layer", ["keyword", "model", "earlier"])
+def test_after_a_web_end_a_risk_in_the_patients_next_words_gets_the_help_line(robot, monkeypatch, layer):
+    """The robot kept listening after the press, so the patient's next words come to an ended conversation. A risk in
+    them, from the keyword list, the model, or a late risk check that flagged the chat after the press (earlier), is
+    answered as a risk turn: the words stored (flagged when they were the risk, as in an open chat), family alerted
+    once, and the help line with end and risk true (the robot says it and ends its chat as risk), not the 409 after
+    which it says its goodbye."""
+    web = _web(robot, monkeypatch)
+    cid = _start(robot)["conversation_id"]
+    _turn(robot, cid, "我早上去散步了")
+    assert web.post("/api/reachy/checkin/end", json={"conversation_id": cid}).json() == {"ended": True, "live": False}
+    assert _eventually(lambda: robot.db.conversations[cid]["summary"] is not None)
+    words = "我想自殺" if layer == "keyword" else "我今天什麼都不想做"
+    assert bool(conversation.screen(words)) == (layer == "keyword")
+    if layer == "model":
+        robot.state["risk"] = "self_harm"
+    if layer == "earlier":
+        robot.db.conversations[cid]["risk_flag"] = True   # the late check's flag (it alerted family then)
+    checks = len(robot.checks)
+    answer = _turn(robot, cid, words)
+    assert answer.status_code == 200, answer.text
+    body = answer.json()
+    assert (body["end"], body["risk"], body["reply"]) == (True, True, conversation.HELPLINE["zh-TW"])
+    patient, reply = robot.db.turns[-2:]
+    # an everyday sentence after a late check's flag is no risk itself: no red ring, the usual 30-day retention
+    assert (patient["role"], patient["text"], patient["flagged"]) == ("patient", words, layer != "earlier")
+    assert reply["role"] == "reachy" and reply["text"] == conversation.HELPLINE["zh-TW"]
+    assert body["reply_turn_id"] == reply["turn_id"] and reply["metrics"]["server"]["risk_source"] == layer
+    assert len(robot.checks) == checks + (layer == "model")   # the model judges what the keywords and the flag did not
+    assert len(robot.alerts) == (0 if layer == "earlier" else 1)
+    assert robot.db.conversations[cid]["risk_flag"] is True
+    assert robot.db.conversations[cid]["end_reason"] == "ended_on_web"
+
+
+@pytest.mark.parametrize("late_risk", ["self_harm", "none"])
+def test_after_a_web_end_words_the_model_could_not_judge_go_to_the_late_risk_check(robot, monkeypatch, late_risk):
+    """The model's risk check of the patient's next words had no answer (unknown), as can happen in an open chat: the
+    words are kept unflagged and the late risk check judges them in the background, as it does there (a risk flags
+    them and alerts family once). The turn still gets 409: the robot ends as stopped and says its closing."""
+    web = _web(robot, monkeypatch)
+    cid = _start(robot)["conversation_id"]
+    _turn(robot, cid, "我早上去散步了")
+    assert web.post("/api/reachy/checkin/end", json={"conversation_id": cid}).json() == {"ended": True, "live": False}
+    assert _eventually(lambda: robot.db.conversations[cid]["summary"] is not None)
+    robot.state.update(risk="unknown", late_risk=late_risk)
+    words = "我今天什麼都不想做"
+    answer = _turn(robot, cid, words)
+    assert answer.status_code == 409 and answer.json()["detail"] == "Conversation has ended"
+    patient = robot.db.turns[-1]
+    assert (patient["role"], patient["text"]) == ("patient", words)
+    assert _eventually(lambda: "late_risk_result" in patient["metrics"]["server"])
+    late = robot.checks[-1]
+    assert late["late"] is True and late["history"][-1] == {"role": "patient", "text": words}
+    server = patient["metrics"]["server"]
+    assert (server["after_end"], server["risk_result"], server["late_risk_result"]) == (
+        "ended_on_web", "unknown", late_risk)
+    found = late_risk == "self_harm"
+    assert _eventually(lambda: len(robot.alerts) == found)   # the alert comes last, in the same transaction
+    assert patient["flagged"] is found and robot.db.conversations[cid]["risk_flag"] is found
+    assert len(robot.alerts) == found and robot.db.turns[-1] is patient   # no reply: the robot got 409
+    assert robot.db.conversations[cid]["end_reason"] == "ended_on_web"
+
+
+def test_after_any_other_ending_a_turn_is_refused_as_before(robot):
+    """Only a chat ended on the web page has words still on their way: after any other ending the robot itself (or a
+    risk) ended the chat, and a turn keeps its plain 409, unscreened and unstored."""
+    cid = _start(robot)["conversation_id"]
+    assert robot.client.post(f"/api/device/conversations/{cid}/end", json={"reason": "goodbye"}).json() == {"ended": True}
+    turns, checks = len(robot.db.turns), len(robot.checks)
+    answer = _turn(robot, cid, "我想自殺")
+    assert answer.status_code == 409 and answer.json()["detail"] == "Conversation has ended"
+    assert len(robot.db.turns) == turns and len(robot.checks) == checks and robot.alerts == []
+
+
+@pytest.mark.parametrize("late_flag", [False, True])
+def test_a_press_while_a_turn_is_answered_runs_the_post_chat_work_after_that_turn(robot, monkeypatch, late_flag):
+    """The press commits while the robot's turn waits for its reply: the post-chat work waits for that turn
+    (after_chat.turn_running), so the summary has Reachy's reply, and a late risk check the turn starts (its risk
+    check had no answer) is waited for too: its flag means no post-chat model call."""
+    web = _web(robot, monkeypatch)
+    cid = _start(robot)["conversation_id"]
+    release = threading.Event()
+
+    async def slow_reply(history, language, memory="", dose=None, mood=""):
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return "真好，您走了多久呢？", {"llm_ms": 1234, "fallback_used": False, "attempts": [ATTEMPT]}
+
+    monkeypatch.setattr(conversation, "reply_with_metrics", slow_reply)
+    if late_flag:
+        robot.state.update(risk="unknown", late_risk="self_harm")
+    answers = []
+    turn = threading.Thread(target=lambda: answers.append(_turn(robot, cid, "我早上去散步了")))
+    turn.start()
+    try:
+        assert _eventually(lambda: any(t["text"] == "我早上去散步了" for t in robot.db.turns))   # stored, reply due
+        ended = web.post("/api/reachy/checkin/end", json={"conversation_id": cid})
+        assert ended.json() == {"ended": True, "live": False}
+        time.sleep(0.3)
+        assert robot.summaries == [] and robot.db.conversations[cid]["after_chat_state"] == "pending"
+    finally:
+        release.set()
+        turn.join(5)
+    assert answers[0].status_code == 200 and answers[0].json()["end"] is False
+    if late_flag:
+        assert _eventually(lambda: robot.db.conversations[cid]["after_chat_state"] == "skipped")
+        assert robot.db.conversations[cid]["risk_flag"] is True and robot.summaries == []
+    else:
+        assert _eventually(lambda: len(robot.summaries) == 1)
+        assert robot.summaries[0][-1] == {"role": "reachy", "text": "真好，您走了多久呢？"}
 
 
 def test_conversations_of_other_tasks_and_patients_are_not_found(robot):
@@ -995,7 +1179,7 @@ def test_no_summary_alert_when_a_turn_already_raised_one(robot):
 
 
 def _slow_models(monkeypatch, reply_seconds, risk_seconds, risk="none"):
-    async def reply_with_metrics(history, language, memory="", dose=None):
+    async def reply_with_metrics(history, language, memory="", dose=None, mood=""):
         await asyncio.sleep(reply_seconds)
         return "好呀。", {"llm_ms": int(reply_seconds * 1000), "fallback_used": False, "attempts": [ATTEMPT]}
 
@@ -1034,12 +1218,17 @@ def _turn_metrics(robot, cid, turn_id, metrics):
     return robot.client.post(f"/api/device/conversations/{cid}/turns/{turn_id}/metrics", json={"metrics": metrics})
 
 
+# The mood stored with a patient turn whose words, and the face (no camera session here), show nothing
+NEUTRAL_TURN = {"label": "neutral", "confidence": None, "source": None, "weights": {}, "probs": None, "words": None,
+                "voice": None, "face": None, "missing": {"face": "no_session", "voice": "no_audio"}, "v": 2}
+
+
 def test_timings_go_on_the_patient_turn_and_reachys_reply(robot):
     cid = _start(robot)["conversation_id"]
     body = robot.client.post(f"/api/device/conversations/{cid}/turn",
                              json={"text": "我早上去散步了", "metrics": HEARD}).json()
     patient, reachy = robot.db.turns[1:]
-    assert patient["metrics"] == {"robot": HEARD}
+    assert patient["metrics"] == {"robot": HEARD, "emotion": NEUTRAL_TURN}   # every patient turn has its mood
     assert body["reply_turn_id"] == reachy["turn_id"] == 3
     server = reachy["metrics"]["server"]
     assert set(server) == {"received_to_reply_ms", "consent_ms", "screen_ms", "db_ms", "llm_ms", "fallback_used",
@@ -1050,7 +1239,7 @@ def test_timings_go_on_the_patient_turn_and_reachys_reply(robot):
     assert server["risk_attempts"] == [RISK_ATTEMPT]
     assert all(isinstance(server[key], int) for key in ("consent_ms", "screen_ms", "db_ms"))
     _turn(robot, cid, "嗯")   # metrics are optional
-    assert robot.db.turns[3]["metrics"] is None
+    assert robot.db.turns[3]["metrics"] == {"emotion": NEUTRAL_TURN}
 
 
 def test_fixed_lines_record_no_model_call(robot):
@@ -1081,7 +1270,7 @@ def test_timing_limits_are_inclusive(robot):
     assert len(metrics) == 30
     cid = _start(robot)["conversation_id"]
     turn = robot.client.post(f"/api/device/conversations/{cid}/turn", json={"text": "嗯", "metrics": metrics})
-    assert turn.status_code == 200 and robot.db.turns[1]["metrics"] == {"robot": metrics}
+    assert turn.status_code == 200 and robot.db.turns[1]["metrics"] == {"robot": metrics, "emotion": NEUTRAL_TURN}
     assert _turn_metrics(robot, cid, 1, metrics).status_code == 200
 
 
@@ -1110,7 +1299,7 @@ def test_playback_timings_only_for_this_robots_reachy_turns(robot):
         assert _turn_metrics(robot, conversation_id, turn_id, {"tts_total_ms": 1}).status_code == 404
     robot.db.conversations[other]["u_id"] = 8   # another patient's conversation
     assert _turn_metrics(robot, other, 4, {"tts_total_ms": 1}).status_code == 404
-    assert robot.db.turns[1]["metrics"] is None and "robot" not in (robot.db.turns[3]["metrics"] or {})
+    assert robot.db.turns[1]["metrics"] == {"emotion": NEUTRAL_TURN} and "robot" not in (robot.db.turns[3]["metrics"] or {})
 
 
 def test_numbers_up_to_a_billion_either_way_are_kept(robot):
@@ -1118,7 +1307,7 @@ def test_numbers_up_to_a_billion_either_way_are_kept(robot):
     cid = _start(robot)["conversation_id"]
     assert robot.client.post(f"/api/device/conversations/{cid}/turn",
                              json={"text": "嗯", "metrics": metrics}).status_code == 200
-    assert robot.db.turns[1]["metrics"] == {"robot": metrics}
+    assert robot.db.turns[1]["metrics"] == {"robot": metrics, "emotion": NEUTRAL_TURN}
 
 
 def test_merged_playback_timings_keep_the_key_cap(robot):
@@ -1532,6 +1721,23 @@ def test_after_a_live_chat_falls_back_the_turn_limit_counts_from_the_fallback(ro
     assert len(robot.prompts[0]) == 10   # the replies still read the live chat's turns
 
 
+def test_after_a_live_chat_falls_back_a_reply_the_robot_never_played_stays_out_of_the_text_chat(robot):
+    # Review of 17 Nov 2026: a live chat stored GPT-Live's reply to side talk (or to a name that was a sound-alike) with
+    # metrics.live.suppressed; after the fallback, the text chat's reply and its risk check read only what 小慈 said.
+    cid = _start(robot)["conversation_id"]
+    for role, text, metrics in (("patient", "小词典在哪里", None),
+                                ("reachy", "小詞典在書架上。", {"live": {"first_audio_ms": 900, "suppressed": True}}),
+                                ("patient", "今天天氣怎麼樣", None),
+                                ("reachy", "今天天氣很好。", {"live": {"first_audio_ms": 900}})):
+        robot.db.turns.append({"turn_id": len(robot.db.turns) + 1, "conversation_id": cid, "role": role,
+                               "text": text, "flagged": False, "metrics": metrics})
+    robot.db.conversations[cid]["live"] = json.dumps({"fallback_reason": "live_closed", "live_patient_turns": 2})
+    assert _turn(robot, cid, "我想出去走走").json()["end"] is False
+    texts = [turn["text"] for turn in robot.prompts[0]]
+    assert "今天天氣很好。" in texts and "小詞典在書架上。" not in texts
+    assert "小詞典在書架上。" not in [turn["text"] for turn in robot.checks[0]["history"]]
+
+
 # ── Companion sessions (spec 2026-10-12-companion-session-design.md 3.3, 3.5): robot app 0.9.0 ──
 
 def _start_companion(robot):
@@ -1576,3 +1782,34 @@ def test_end_accepts_the_companion_reasons(robot, reason):
     assert response.status_code == 200 and response.json() == {"ended": True}
     assert robot.db.conversations[cid]["end_reason"] == reason
     assert _eventually(lambda: robot.db.conversations[cid]["summary"] == "談到散步，心情愉快。")
+
+
+# ── the mood of each turn (8 Nov 2026): the words and the face, for the reply only ────────────────────────────────
+
+def test_a_sad_face_reaches_the_reply_as_a_mood_note_and_is_kept_with_the_turn(robot, monkeypatch):
+    from app.services import live_session
+
+    monkeypatch.setattr(live_session, "patient_face", lambda u_id, since=None: {"top": "sad", "confidence": 0.7})
+    cid = _start(robot)["conversation_id"]
+    _turn(robot, cid, "今天天氣還好")
+    assert robot.moods[-1] == live_session.mood_note("zh-TW", "sad", "face", 0.7)
+    emotion = robot.db.turns[1]["metrics"]["emotion"]
+    assert (emotion["label"], emotion["source"], emotion["face"]) == ("sad", "face", {"top": "sad", "confidence": 0.7})
+    assert emotion["v"] == 2 and emotion["weights"] == {"face": 1.0}
+    assert emotion["missing"] == {"face": None, "voice": "no_audio"}
+
+
+def test_sad_words_reach_the_reply_as_a_mood_note(robot):
+    from app.services import live_session
+
+    cid = _start(robot)["conversation_id"]
+    _turn(robot, cid, "我今天很難過")
+    assert robot.moods[-1] == live_session.mood_note("zh-TW", "sad", "words")
+    assert robot.db.turns[1]["metrics"]["emotion"]["label"] == "sad"
+    assert robot.checks and all("心情提示" not in str(check) for check in robot.checks)   # never the risk check
+
+
+def test_an_everyday_turn_sends_no_mood_note(robot):
+    cid = _start(robot)["conversation_id"]
+    _turn(robot, cid, "我早上去散步了")
+    assert robot.moods[-1] == ""

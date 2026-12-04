@@ -1,6 +1,7 @@
-"""The tunnel's proxy (scripts/line-webhook/nginx.conf) has three doors: 8080 for LINE (the webhook and dose-video
-links only), since 15 Nov 2026 8081 for the web app on phones, and since 15 Nov 2026 8082 for the robot (the device
-API only, to the app's device port). These checks read the file; nginx itself is not run."""
+"""The tunnel's proxy (scripts/line-webhook/nginx.conf) has three doors: 8080 for LINE (the webhook, dose-video
+links and the family call page with its WebSocket, plus the opt-in remote-device include), since 15 Nov 2026 8081
+for the web app on phones, and since 15 Nov 2026 8082 for the robot (the device API only, to the app's device port).
+These checks read the file; nginx itself is not run."""
 
 import re
 from pathlib import Path
@@ -17,13 +18,17 @@ def _servers():
     return blocks
 
 
-def test_the_line_door_still_forwards_only_the_webhook_and_the_video_links():
+def test_the_line_door_still_forwards_only_the_webhook_the_video_links_and_the_family_call():
     line = _servers()["8080"]
     locations = re.findall(r"^\s*location (.+) \{$", line, re.M)
     assert locations == ["= /api/notify/webhook/line",
-                         '~ "^/api/media/line/[A-Za-z0-9_-]{43}\\.(mp4|jpg)$"', "/"]
+                         '~ "^/api/media/line/[A-Za-z0-9_-]{43}\\.(mp4|jpg)$"',
+                         '~ "^/call/[A-Za-z0-9_-]{43}$"',                # family call page (app/routers/family_call.py)
+                         '~ "^/api/call/[A-Za-z0-9_-]{43}/ws$"', "/"]   # and its WebSocket
     assert re.search(r"location / \{\s*return 404;\s*\}", line)       # everything else stays closed
     assert "client_max_body_size 256k;" in line
+    # The robot's path on this hostname is opt-in: empty unless remote-device/device.conf exists.
+    assert "include /etc/nginx/remote-device/*.conf;" in line
 
 
 def test_the_web_door_is_its_own_port_and_never_the_device_port():
@@ -31,7 +36,8 @@ def test_the_web_door_is_its_own_port_and_never_the_device_port():
     assert sorted(servers) == ["8080", "8081", "8082"]
     web = servers["8081"]
     assert "server_name" not in web                                    # no hostname in a public repository
-    assert re.findall(r"set \$app_upstream (\S+);", CONF) == ["http://app:8000;".rstrip(";")] * 3
+    # 8080: webhook, video links, call page, call WebSocket; 8081: the web app.
+    assert re.findall(r"set \$app_upstream (\S+);", CONF) == ["http://app:8000;".rstrip(";")] * 5
     for port in ("8080", "8081"):                                      # only the robot's door may name the robot's port
         code = re.sub(r"#.*", "", servers[port])
         assert "8001" not in code and "$device_upstream" not in code

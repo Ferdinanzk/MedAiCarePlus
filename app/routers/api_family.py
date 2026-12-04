@@ -37,6 +37,9 @@ class ContactPayload(BaseModel):
     notify_weekly: bool = False
     notify_skipped: bool = True
     notify_taken: bool = True
+    # The robot notice (section 6): check-in summaries reach this person only when sharing is on (off by default);
+    # the family call alert quotes the latest one (services/family_call.py).
+    share_summary: bool = False
 
 
 @router.post("/contacts")
@@ -59,8 +62,8 @@ async def create_contact(
                 """
                 INSERT INTO family_contacts
                     (u_id, name, relationship, phone, verification_code,
-                     notify_missed, notify_emotion, notify_weekly, notify_skipped, notify_taken)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                     notify_missed, notify_emotion, notify_weekly, notify_skipped, notify_taken, share_summary)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                 RETURNING id
                 """,
                 u_id,
@@ -73,6 +76,7 @@ async def create_contact(
                 payload.notify_weekly,
                 payload.notify_skipped,
                 payload.notify_taken,
+                payload.share_summary,
             )
         except Exception as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
@@ -91,7 +95,8 @@ async def list_contacts(user: dict = Depends(get_consented_user)):
         rows = await conn.fetch(
             """
             SELECT id, name, relationship, phone, line_id,
-                   verified, verified_at, notify_missed, notify_emotion, notify_weekly, notify_skipped, notify_taken
+                   verified, verified_at, notify_missed, notify_emotion, notify_weekly, notify_skipped, notify_taken,
+                   share_summary
             FROM family_contacts
             WHERE u_id = $1
             ORDER BY created_at
@@ -117,7 +122,8 @@ async def update_contact(
             """
             UPDATE family_contacts
             SET name=$1, relationship=$2, phone=$3,
-                notify_missed=$4, notify_emotion=$5, notify_weekly=$6, notify_skipped=$7, notify_taken=$8
+                notify_missed=$4, notify_emotion=$5, notify_weekly=$6, notify_skipped=$7, notify_taken=$8,
+                share_summary=$11
             WHERE id=$9 AND u_id=$10
             RETURNING id
             """,
@@ -131,6 +137,7 @@ async def update_contact(
             payload.notify_taken,
             contact_id,
             u_id,
+            payload.share_summary,
         )
         if not updated:
             return JSONResponse({"detail": "Contact not found"}, status_code=404)

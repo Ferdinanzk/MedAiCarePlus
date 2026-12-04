@@ -149,7 +149,7 @@ test('every medicine on the paper is a card, and each kept one is saved', async 
   await expect(names.nth(2)).toHaveValue('OTOMYX OTIC DROPS.');
   // The ear drops are not a tablet: the robot never records them by itself.
   await expect(page.getByLabel('劑型').nth(2)).toHaveValue('other');
-  await expect(page.getByText('Reachy 無法自行記錄此藥物，將請家人協助確認。')).toHaveCount(1);
+  await expect(page.getByText('小慈無法自行記錄此藥物，將請家人協助確認。')).toHaveCount(1);
   await expect(page.getByLabel('一天幾次').nth(0)).toHaveValue('3');
   await expect(page.getByText('藥局', { exact: true })).toBeVisible();
   await expect(page.getByText('◎請按時服藥!!')).toHaveCount(1);     // the paper's note, once

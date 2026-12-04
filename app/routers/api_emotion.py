@@ -82,14 +82,16 @@ _DOSE_EMOTION_COLUMNS = (
     "de.dose_emotion_id AS id, de.intk_id, m.med_name, i.intake_time_stamp AS scheduled_time, "
     "i.intake_stats AS status, de.outcome, de.client_type, de.session_started_at, de.resolved_at, de.created_at, "
     "de.dominant, de.dominant_score AS score, de.probabilities, de.occluded_share, de.basis, de.basis_samples, "
-    "de.samples, de.unoccluded_samples, de.phases")
+    "de.samples, de.unoccluded_samples, de.phases, de.modalities")
 
 
 def _dose_emotion_row(row, timeline: bool = False) -> dict:
+    """`modalities`: the face, the voice, the words and the fused mood (null before Nov 2026); `mood`: the fused one."""
     item = dict(row)
-    for key in ("probabilities", "phases", "timeline"):
+    for key in ("probabilities", "phases", "timeline", "modalities"):
         if key in item:
             item[key] = dose_emotion.parse_json(item[key])
+    item["mood"] = item["modalities"].get("fused") if isinstance(item.get("modalities"), dict) else None
     item["mostly_occluded"] = dose_emotion.mostly_occluded(item.get("basis"), item.get("occluded_share"))
     item["uncertain"] = dose_emotion.uncertain(item.get("basis_samples"), item.get("score"), item["mostly_occluded"])
     item["phases"] = dose_emotion.phase_flags(item.get("phases"))

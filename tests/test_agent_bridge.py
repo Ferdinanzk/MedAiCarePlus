@@ -64,7 +64,7 @@ def test_session_start_carries_the_delegation_with_the_tools():
     assert delegation["type"] == "responses" and delegation["responses"]["model"] == "backend-x"
     assert delegation["responses"]["parallel_tool_calls"] is False
     assert [tool["name"] for tool in delegation["responses"]["tools"]] == list(gpt_live_config.TOOL_NAMES)
-    assert len(gpt_live_config.TOOLS_SCHEMA) == 25
+    assert len(gpt_live_config.TOOLS_SCHEMA) == 26
     assert json.dumps(start, ensure_ascii=False)   # serialisable, as the socket needs it
 
 
@@ -131,6 +131,8 @@ def test_the_applause_of_a_medication_workflow_appends_the_celebration_once():
     notes = [e for e in sent if e["type"] == "session.instructions.append"]
     assert len(notes) == 1 and gpt_live_config.CELEBRATION["zh-TW"] in notes[0]["content"]
     assert notes[0]["delegation_id"] is None
+    # its own id: an error naming it is the tool layer's, never taken for the relay's mood note (instructions-N)
+    assert notes[0]["event_id"].startswith(agent_bridge.TOOL_EVENTS + "note-")
     kinds = [e["type"] for e in sent]
     # the note goes out before the applause call's output, so GPT-Live speaks as the gesture starts
     assert kinds.index("session.instructions.append") < [i for i, e in enumerate(sent)
@@ -306,7 +308,8 @@ def test_a_call_that_arrives_while_the_session_closes_is_not_run():
 def test_an_error_naming_a_tool_event_stops_the_tools_but_never_the_chat():
     async def run():
         socket = FakeSocket(starts_only)
-        c = client(socket, Registry())
+        registry = Registry()
+        c = client(socket, registry)
         await c.start()
         events = c.events()
         socket.push(call_event("get_medication_schedule", "{}", call_id="e1"))
@@ -325,8 +328,106 @@ def test_an_error_naming_a_tool_event_stops_the_tools_but_never_the_chat():
                 if event.type == "output_text":
                     break
         await c.close()
-        return c.delegation_rejected, got, socket.sent_types().count("response.item.create")
+        return c.delegation_rejected, got, socket.sent_types().count("response.item.create"), registry.calls, c
 
-    rejected, got, outputs = asyncio.run(run())
+    rejected, got, outputs, calls, c = asyncio.run(run())
     assert rejected is True and "error" not in got and got[-1] == "output_text"
-    assert outputs == 1   # the second call ran but no further tool event went out
+    assert outputs == 1   # no further tool event went out
+    # 16 Nov 2026: the second call is neither run (a dance, a note to family nobody would hear of) nor counted as
+    # GPT-Live's own, so the relay's backstop (live_session._told) answers what it covers
+    assert calls == [("get_medication_schedule", {})] and c.requested == ["get_medication_schedule"]
+
+
+def test_a_safety_alert_still_runs_after_a_refusal_but_its_result_never_goes_back():
+    """Review of 16 Nov 2026: after a refusal, 「我跌倒了，好痛，快叫我女兒」 had GPT-Live delegate emergency_alert, and
+    it was dropped: no backstop covers a fall, so family heard nothing. The alert still runs (as at a close, its
+    result dropped); a note to family or a dance still does not."""
+    class Holding(Registry):
+        def __init__(self):
+            super().__init__()
+            self.held = []
+
+        def hold(self, task, *names, queued=False):
+            self.held.append(names)
+
+    async def run():
+        socket = FakeSocket(starts_only)
+        registry = Holding()
+        c = client(socket, registry)
+        await c.start()
+        socket.push({"type": "error", "error": {"type": "invalid_request_error", "code": "unknown_event",
+                                                "message": "Unknown event", "client_event_id": "tool-result-1"}})
+        socket.push(call_event("notify_family", '{"message": "x", "severity": "high"}', call_id="n1"))
+        socket.push(call_event("emergency_alert", '{"severity": "high", "reason": "fell"}', call_id="a1"))
+        async with asyncio.timeout(1):
+            while not registry.calls:
+                await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        await c.close()
+        return c, registry, socket.sent_types()
+
+    c, registry, sent = asyncio.run(run())
+    assert c.delegation_rejected is True
+    assert registry.calls == [("emergency_alert", {"severity": "high", "reason": "fell"})]   # the alert ran
+    assert registry.held == [("emergency_alert",)] and c.requested == ["emergency_alert"]
+    assert "response.item.create" not in sent and "response.create" not in sent   # nothing goes back to GPT-Live
+
+
+@pytest.mark.parametrize("named, kind, code, closing", [
+    ("instructions-7", "invalid_request_error", "context_injection_incomplete", False),   # the 16 Nov mood note
+    ("commentary-4", "invalid_request_error", "unknown_event", False),                    # a line of commentary
+    ("tool-result-3", "invalid_request_error", "context_injection_incomplete", False),    # caught by a session closing
+    ("tool-continue-4", "server_error", "server_error", False),                           # no protocol refusal
+    ("tool-result-3", "invalid_request_error", "unknown_event", True),                    # while the session closes
+])
+def test_only_a_real_refusal_of_a_tool_event_stops_the_tools(named, kind, code, closing):
+    """16 Nov 2026: the one "refused the agent's tool event" line was the relay's own mood note (instructions-7),
+    refused with context_injection_incomplete because the session was closing. An error naming the relay's notes is
+    no tool refusal: it reaches the relay as injection_refused, which the relay goes on after. An error naming a tool
+    event stops the tools only for a real protocol refusal (invalid_request_error, not context_injection_incomplete)
+    while the session is not closing; it never reaches the relay."""
+    async def run():
+        socket = FakeSocket(starts_only)
+        registry = Registry()
+        c = client(socket, registry)
+        await c.start()
+        events = c.events()
+        if closing:
+            c._closing = True
+        socket.push({"type": "error", "error": {"type": kind, "code": code, "message": "refused",
+                                                "client_event_id": named}})
+        socket.push({"type": "session.output_transcript.delta", "delta": "還在"})
+        got = []
+        async with asyncio.timeout(1):
+            while True:
+                event = await anext(events)
+                got.append(event)
+                if event.type == "output_text":
+                    break
+        c._closing = False
+        socket.push(call_event("get_medication_schedule", "{}", call_id="later"))
+        await settle(socket, "response.create", 1)
+        await c.close()
+        return c.delegation_rejected, got, registry.calls
+
+    rejected, got, calls = asyncio.run(run())
+    assert rejected is False and calls == [("get_medication_schedule", {})]   # the tools go on
+    errors = [event for event in got if event.type == "error"]
+    if named.startswith(agent_bridge.TOOL_EVENTS):
+        assert errors == []                                      # the tool layer's own: the relay never sees it
+    else:
+        assert [event.code for event in errors] == ["injection_refused"]
+
+
+def test_a_refused_applause_note_stops_the_tools():
+    async def run():
+        socket = FakeSocket(starts_only)
+        c = client(socket, Registry())
+        await c.start()
+        socket.push({"type": "error", "error": {"type": "invalid_request_error", "code": "unknown_event",
+                                                "message": "Unknown event", "client_event_id": "tool-note-5"}})
+        await asyncio.sleep(0.05)
+        await c.close()
+        return c.delegation_rejected
+
+    assert asyncio.run(run()) is True

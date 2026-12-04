@@ -458,6 +458,23 @@ export default function Medications() {
             {med.warning && <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
           </div>
           {med.dosage && <p className="text-sm text-gray-500 font-medium mt-0.5">{med.dosage}</p>}
+          {Boolean(med.prescription_meta?.demo) && (
+            <p className="mt-1 text-sm font-medium text-amber-700">{t('medications.demoOnly')}</p>
+          )}
+          <dl className="mt-3 space-y-2 text-base text-gray-700">
+            {[
+              ['mealTiming', med.instructions],
+              ['appearance', med.pill_description],
+              ['purpose', med.prescription_meta?.clinical_uses ?? med.prescription_meta?.purpose],
+            ].map(([label, value]) => (
+              <div key={String(label)}>
+                <dt className="font-semibold">{t(`medications.${label}`)}</dt>
+                <dd className="mt-0.5 whitespace-pre-wrap break-words">
+                  {typeof value === 'string' && value.trim() ? value : t('medications.notRecorded')}
+                </dd>
+              </div>
+            ))}
+          </dl>
           <div className="flex items-center gap-3 mt-1 text-sm text-gray-400 flex-wrap">
             <span className="flex items-center gap-1">
               <Package className="w-3 h-3" />

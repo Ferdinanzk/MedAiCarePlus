@@ -26,6 +26,7 @@ family to confirm it, as every robot-seen dose is today.
 import asyncio
 import datetime
 import inspect
+import json
 import logging
 import time
 import unicodedata
@@ -36,20 +37,26 @@ from typing import Protocol
 from app import config
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import (ai_settings, consent_service, conversation, current_time, dose_confirmation, dose_emotion,
-                          dose_event, dose_safety, dose_status, dose_video, memory, monitor_service, outbox, reminders,
-                          schedule, weather_lookup, web_search)
+from app.services import (affect, ai_settings, consent_service, conversation, current_time, dose_confirmation,
+                          dose_emotion, dose_event, dose_safety, dose_status, dose_video, memory, monitor_service,
+                          outbox, reminders, schedule, weather_lookup, web_search)
 from app.services.gpt_live_config import (DANCES, DEFAULT_DANCE_REPEAT, EMOTE_PRESETS, EMOTION_MOVES, MAX_DANCE_REPEAT,
                                           MEMORY_CATEGORIES, POSTURES, SEVERITIES, TIME_SCOPES, TOOL_NAMES, URGENCIES)
 
 log = logging.getLogger(__name__)
 
 DB_TIMEOUT_SECONDS = 5.0
-FRAME_FRESHNESS_SECONDS = 2.5    # identify_medicine / verify_medication take a frame this fresh, else a new one
+FRAME_FRESHNESS_SECONDS = 2.5    # identify_medicine / verify_medication / describe_view take a frame this fresh,
+                                 # else a new one (camera())
 OCR_SECONDS = 30.0               # the OCR's own budget is 45 s (OCR_GEMINI_IMAGE_BUDGET); a tool waits this long
-EMOTION_RECENT_SECONDS = 30.0    # get_current_emotion averages the server's uncovered samples this recent
+EMOTION_RECENT_SECONDS = 30.0    # get_current_emotion averages the server's uncovered samples this recent (and
+                                 # pools the patient's voice reading and words this recent with them)
 DETECTOR_CONFIDENCE = 0.70       # record without the patient's word needs the detector at least this sure
 DEFAULT_WATCH_SECONDS = 30
+# A watch this long past its window (until) no longer holds the Reachy card's End conversation (watch_unreported):
+# nothing may ever ask for its result again (GPT-Live paused, the talk moved on), and the chat's end reports it to
+# family as unresolved anyway (close)
+WATCH_STALE_GRACE_SECONDS = 15.0
 NAME_MIN_PARTIAL = 3             # a label name containing the expected name (or the reverse) matches from this length
 # Medication events to family (dose_event.py): a verification that did not match is reported at most once per
 # expected medicine and result in this long; a watch's uncertain or empty result waits this long before its report
@@ -74,7 +81,8 @@ TIMEOUTS = {"camera": 6.0, "identify_medicine": OCR_SECONDS + 6.0, "verify_medic
                                         + REVIEW_WAIT_SECONDS),
             "get_current_emotion": 8.0, "get_emotion_history": 6.0, "trigger_antenna_emote": 6.0, "remember": 8.0,
             "get_patient_memory": 8.0, "notify_family": 8.0, "emergency_alert": 12.0,
-            "get_weather": 30.0,   # the geocoder (spaced 1.1 s) and Open-Meteo, 12 s and 15 s each at most
+            "recall_memory": 2.5,
+            "get_weather": 6.0,    # one geocoder request (2.5 s) and one Open-Meteo forecast (3 s) at most
             "dance": 12.0, "stop_dance": 6.0, "play_emotion": 12.0,
             "get_current_time": 3.0, "search_web": web_search.TIMEOUT + 4.0,   # measured 6-12 s (14 Oct 2026)
             "set_reminder": 10.0, "cancel_reminder": 6.0}
@@ -109,7 +117,10 @@ DOSE_SQL = ("SELECT i.intk_id, i.med_id, m.med_name, i.intake_stats, i.intake_ti
             "WHERE i.u_id = $1 AND i.intk_id = $2")
 MEDICINE_SQL = "SELECT med_id, med_name, COALESCE(is_active, TRUE) AS active FROM medication WHERE u_id = $1 AND med_id = $2"
 MEDICINES_SQL = "SELECT med_id, med_name FROM medication WHERE u_id = $1 AND COALESCE(is_active, TRUE) ORDER BY med_id"
-MEDICINE_TIMES_SQL = ("SELECT med_id, med_name, schedule_time FROM medication WHERE u_id = $1 "
+MEDICINE_NAMES_SQL = ("SELECT med_name FROM medication WHERE u_id = $1 "
+                      "AND COALESCE(is_active, TRUE) AND archived_at IS NULL")
+MEDICINE_TIMES_SQL = ("SELECT med_id, med_name, schedule_time, dosage, instructions, pill_description, "
+                      "warning, prescription_meta FROM medication WHERE u_id = $1 "
                       "AND COALESCE(is_active, TRUE) ORDER BY med_id")
 EMOTION_HISTORY_SQL = ("SELECT dominant, dominant_score, basis, resolved_at FROM dose_emotion "
                        "WHERE u_id = $1 AND resolved_at >= $2 ORDER BY resolved_at DESC LIMIT 20")
@@ -197,13 +208,21 @@ class ServerCareBackend:
     `monotonic`; `ocr` is the OCR service, found on first use."""
 
     def __init__(self, u_id: int, conversation_id: str, task_id: str | None, language: str, *, pool=get_pool,
-                 clock=time.time, monotonic=time.monotonic, ocr=None):
+                 clock=time.time, monotonic=time.monotonic, ocr=None, memory_enabled: bool = True,
+                 native_medication_visit: bool = False):
         self.u_id, self.conversation_id, self.task_id, self.language = u_id, conversation_id, task_id, language
         self._pool, self.clock, self.monotonic, self._ocr = pool, clock, monotonic, ocr
+        self.memory_enabled = memory_enabled
+        self.native_medication_visit = native_medication_visit
+        self.medicine_names: set[str] = set()
+        self._medicine_names_task: asyncio.Task | None = None
         self._watch: dict | None = None   # start_pill_intake_detection's window (the detector session the tool watches)
         self._notes_sent: list[str] = []  # notify_family texts this conversation sent (NOTE_LIMIT, no repeats)
         self._last_verification: dict | None = None   # verify_medication's last result, quoted with the dose's events
         self._verification_reports: dict[tuple, float] = {}   # (expected, result) -> when family were last told
+        # () -> {voice, voice_age, words, words_age}: the live relay's patient voice reading and words
+        # (live_session.LiveRelay._mood_context), set by the relay; None: get_current_emotion has the face alone
+        self.mood_context = None
 
     async def _db(self, work):
         """`work(conn)` on a pooled connection within DB_TIMEOUT_SECONDS."""
@@ -214,6 +233,18 @@ class ServerCareBackend:
             return await asyncio.wait_for(run(), DB_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             raise ToolError("database_timeout") from None
+
+    async def load_medicine_names(self) -> None:
+        """Seed the spoken-name backstop without making chat startup depend on the database."""
+        async def work(conn):
+            return await conn.fetch(MEDICINE_NAMES_SQL, self.u_id)
+        try:
+            rows = await self._db(work)
+            # Merge: a medication tool may have learned a newly added/renamed medicine during this read.
+            self.medicine_names.update(row["med_name"] for row in rows if row["med_name"])
+        except Exception as exc:
+            log.warning("live chat %s: medicine name preload failed (%s); chat continues",
+                        self.conversation_id, type(exc).__name__)
 
     def _session(self):
         """The patient's camera session in the monitor registry (the companion chat keeps one open), or None."""
@@ -233,6 +264,7 @@ class ServerCareBackend:
         if not ids:
             return [], {}
         rows = [dict(row) for row in await conn.fetch(DOSES_SQL, self.u_id, ids)]
+        self.medicine_names.update(row["med_name"] for row in rows)
         open_ids = [row["intk_id"] for row in rows if row["intake_stats"] in dose_status.OPEN]
         verdicts = await dose_safety.verdicts(conn, self.u_id, open_ids, at=at) if open_ids else {}
         return rows, verdicts
@@ -241,6 +273,7 @@ class ServerCareBackend:
         """Every dose of today with its verdict."""
         at = schedule.current_time()
         rows = [dict(row) for row in await conn.fetch(SCHEDULE_SQL, self.u_id, at, MEDCARE_TIMEZONE)]
+        self.medicine_names.update(row["med_name"] for row in rows)
         open_ids = [row["intk_id"] for row in rows if row["intake_stats"] in dose_status.OPEN]
         verdicts = await dose_safety.verdicts(conn, self.u_id, open_ids, at=at) if open_ids else {}
         return rows, verdicts
@@ -252,7 +285,9 @@ class ServerCareBackend:
                 "med_name": row["med_name"], "scheduled_time": _local(row["intake_time_stamp"]),
                 "taken_time": _local(row.get("actual_intake_time")),
                 "status": dose_status.dose_status(row, refused),
-                "refusal": getattr(refused, "detail", None) if refused is not None else None}
+                "refusal": getattr(refused, "detail", None) if refused is not None else None,
+                "next_allowed_time": dose_status.summarize([row], verdicts)["next_allowed_time"],
+                "due_from": _local(getattr(refused, "due_from", None))}
 
     async def check_medication_due(self) -> dict:
         async def work(conn):
@@ -270,9 +305,28 @@ class ServerCareBackend:
         is due (18 Oct 2026: a medicine added in the evening had no dose left that day). weekdays None: every day."""
         medicines = []
         for row in await conn.fetch(MEDICINE_TIMES_SQL, self.u_id):
+            row = dict(row)
+            self.medicine_names.add(row["med_name"])
             days = schedule.weekdays(row["schedule_time"])
-            medicines.append({"medication_name": row["med_name"], "daily_times": schedule.dose_times(row["schedule_time"]),
-                              "weekdays": None if days == schedule.ALL_WEEKDAYS else list(days)})
+            medicine = {"medication_name": row["med_name"], "daily_times": schedule.dose_times(row["schedule_time"]),
+                        "weekdays": None if days == schedule.ALL_WEEKDAYS else list(days)}
+            medicine["schedule_configured"] = bool(medicine["daily_times"])
+            meta = row.get("prescription_meta") or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except (ValueError, TypeError):
+                    meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            # Stored label facts only: no inference from a drug name or pill colour.
+            details = {key: row.get(key) for key in ("dosage", "instructions", "pill_description", "warning")}
+            details.update(purpose=meta.get("clinical_uses") or meta.get("purpose"),
+                           meal_timing=meta.get("meal_timing"))
+            medicine.update({key: value for key, value in details.items() if value})
+            if meta.get("demo"):
+                medicine["is_demo"] = True
+            medicines.append(medicine)
         return medicines
 
     async def get_medication_schedule(self, time_scope: str = "today") -> dict:
@@ -292,18 +346,30 @@ class ServerCareBackend:
                 doses = [{"medication_id": f"dose-{row['intk_id']}", "medication_name": row["med_name"],
                           "med_name": row["med_name"], "scheduled_time": _local(row["intake_time_stamp"]),
                           "status": "scheduled"} for row in rows]
-                return {"time_scope": "tomorrow", "date": schedule.local_iso(day)[:10], "doses": doses,
-                        "medicines": await self._medicines(conn)}
-            rows, verdicts = await self._today(conn)
-            return {"time_scope": "today", "date": schedule.local_iso(at)[:10],
-                    "doses": [self._dose(row, verdicts) for row in rows], "medicines": await self._medicines(conn)}
+            else:
+                day = at
+                rows, verdicts = await self._today(conn)
+                doses = [self._dose(row, verdicts) for row in rows]
+            medicines = await self._medicines(conn)
+            return {"time_scope": "tomorrow" if time_scope == "tomorrow" else "today",
+                    "date": schedule.local_iso(day)[:10], "doses": doses, "medicines": medicines,
+                    "schedule_status": "doses_scheduled" if doses else "no_doses_scheduled",
+                    "has_active_medicines": bool(medicines),
+                    "schedule_note": ("Medicine records exist, but no doses are scheduled for this date. "
+                                      "This does not mean there are no medicines or that treatment should stop. "
+                                      "List the medicines and identify demo examples. Say dosing times are missing "
+                                      "only for medicines with schedule_configured=false."
+                                      if medicines and not doses else None)}
         return await self._db(work)
 
     async def _dose_by_name(self, conn, medication_name: str) -> dict | None:
         """Today's dose of the medicine named: the open one nearest to now, else today's latest; None when no
         medicine of today matches the name."""
+        from app.services import tool_intents
+
         rows, verdicts = await self._today(conn)
-        mine = [row for row in rows if names_match(medication_name, row["med_name"])]
+        name = tool_intents.requested_medication(medication_name, {row["med_name"] for row in rows})
+        mine = [row for row in rows if row["med_name"] == name]
         if not mine:
             return None
         now = schedule.current_time()
@@ -396,7 +462,11 @@ class ServerCareBackend:
     async def describe_view(self, jpeg: bytes, question: str) -> dict:
         """What the camera shows, from the OCR's vision model (OCRService._call_gemini: the frame as JPEG plus a
         prompt that asks for JSON), for questions that are not about medicine. The frame leaves the server, so
-        only with config.LIVE_VISION_CLOUD; the answer carries the description and the model's answer only."""
+        only with config.LIVE_VISION_CLOUD; the answer carries the description and the model's answer only. Both
+        follow the same limits (review of 17 Nov 2026: "look at this" now comes here directly, and a held pharmacy
+        bag could have its patient's name and hospital read out in the answer, which goes on to the backend and is
+        spoken): no names or identity guesses, and no printed personal details or medicine names, as _read_labels
+        keeps only medicine names; which medicine it is stays identify_medicine's."""
         if not config.LIVE_VISION_CLOUD:
             return {"available": False, "reason": "vision_off", "description": None, "answer": None}
         service = self._vision()
@@ -404,9 +474,13 @@ class ServerCareBackend:
             return {"available": False, "reason": "ocr_unavailable", "description": None, "answer": None}
         prompt = ("You see one frame from a home-care robot's camera. Answer in Traditional Chinese (zh-TW). Return "
                   "JSON only, with exactly these keys: \"description\" (one or two short sentences of what is "
-                  "visible: people, clothing colours, objects, the room; no names, no guesses about identity, age or "
-                  "health), \"answer\" (a short direct answer to the question, or \"看不清楚\" when the frame does "
-                  "not show it), \"people_visible\" (an integer). The question: " + question.strip()[:300])
+                  "visible: people, clothing colours, objects, the room), \"answer\" (a short direct answer to the "
+                  "question, or \"看不清楚\" when the frame does not show it), \"people_visible\" (an integer). In "
+                  "both \"description\" and \"answer\": no names, no guesses about identity, age or health; never "
+                  "read out a person's name, an ID number, an address, a phone number, a hospital, clinic or "
+                  "pharmacy, a diagnosis or a medicine name printed or written in view; call a medicine bag, box, "
+                  "label, prescription or letter only that (「一個藥袋」, 「一盒藥」, 「一張紙」). The question: "
+                  + question.strip()[:300])
 
         def call():
             import cv2
@@ -486,12 +560,22 @@ class ServerCareBackend:
                             needs_review=True, emotion=self._emotion_now())
 
     def _emotion_now(self) -> dict | None:
-        """The server's face reading of the moment ({top, confidence}) for a family message, or None."""
+        """The server's face reading of the moment for a family message (dose_event, and evidence.emotion of a
+        confirmation request): the patient's scored faces of the last EMOTION_RECENT_SECONDS as a robot dose's is read
+        (dose_emotion.summarize and face_reading: the uncovered faces' mean, `uncertain` with fewer than
+        MIN_RELIABLE_SAMPLES of them or a weak top, `mostly_occluded`), so family's mood line (dose_report.emotion_note)
+        keeps the same reliable-face rule. Review of 16 Nov 2026: a bare {top, confidence} of the latest single frame
+        passed that rule as it was. None without a camera session or a scored face."""
         try:
-            face = self._server_face()
+            state = self._session()
+            if state is None:
+                return None
+            now = self.monotonic()
+            recent = [sample for sample in state.emotion_samples if now - EMOTION_RECENT_SECONDS <= sample[0] <= now]
+            totals = {"n": len(recent), "occluded": sum(1 for sample in recent if len(sample) > 2 and sample[2])}
+            return dose_emotion.face_reading(dose_emotion.summarize(recent, totals, None, now))
         except Exception:
             return None
-        return {"top": face["top"], "confidence": face["confidence"]} if face.get("available") else None
 
     def _verification_for(self, medication_name: str | None) -> dict | None:
         """The last label check of this medicine, when recent enough to describe the dose's events."""
@@ -505,6 +589,8 @@ class ServerCareBackend:
     # ── pill intake (the server's detector on the robot's frames) ────────
     async def start_pill_intake_detection(self, timeout_seconds: int = DEFAULT_WATCH_SECONDS,
                                           medication_name: str | None = None) -> dict:
+        if self.native_medication_visit:
+            return await self._queue_medication_visit(medication_name)
         state = self._session()
         if state is None:
             raise ToolError("no_camera_session")
@@ -526,6 +612,103 @@ class ServerCareBackend:
                 "medication_known": dose is not None if medication_name else None,
                 "camera_fps": round(float(state.landmark_fps), 1), "degraded": bool(state.degraded),
                 "note": "supporting evidence only: the chat's camera runs at 2 frames a second"}
+
+    async def _queue_medication_visit(self, medication_name: str | None) -> dict:
+        """Use the dedicated robot dose flow, never the chat's low-rate evidence watch.
+
+        Only an existing open dose that passes the current safety verdict can be
+        queued. Pending family confirmation and taken doses are never reset.
+        The robot's existing medicine-due handoff drains the chat before starting.
+        """
+        from app.jobs.missed_dose_job import _slot_key
+        from app.services import demo_medicine, reachy_tasks
+
+        async def work(conn):
+            async with conn.transaction():
+                if medication_name:
+                    dose = await self._dose_by_name(conn, medication_name)
+                    doses = [dose] if dose else []
+                else:
+                    rows, verdicts = await self._slot(conn)
+                    self.medicine_names.update(row["med_name"] for row in rows)
+                    doses = [self._dose(row, verdicts) for row in rows]
+                allowed = [dose for dose in doses if dose["status"] == "pending_allowed"]
+                if not allowed:
+                    status = next((dose["status"] for dose in doses), "none")
+                    refused = doses[0] if doses else {}
+                    return {"state": "not_started", "result": status, "status": status,
+                            "medication_name": refused.get("med_name") or medication_name,
+                            "reason": refused.get("refusal") or status,
+                            "scheduled_time": refused.get("scheduled_time"),
+                            "next_allowed_time": refused.get("next_allowed_time"),
+                            "due_from": refused.get("due_from"), "doses": doses,
+                            "note": "No medicine visit started. Report this current status; do not say the dose "
+                                    "was taken or that it may be taken. Explain the reason and next_allowed_time "
+                                    "or due_from when present. Never reset a family confirmation."}
+                intk_ids = [parse_id(dose["medication_id"])[1] for dose in allowed]
+                locked = await conn.fetch(
+                    "SELECT intk_id, intake_stats, intake_time_stamp FROM intake WHERE u_id = $1 "
+                    "AND intk_id = ANY($2::int[]) ORDER BY intk_id FOR UPDATE", self.u_id, intk_ids)
+                if len(locked) != len(intk_ids):
+                    raise ToolError("dose_not_found")
+                changed = next((row for row in locked if row["intake_stats"] not in dose_status.OPEN), None)
+                if changed is not None:
+                    status = dose_status.dose_status(changed, None)
+                    return {"state": "not_started", "result": status, "status": status,
+                            "note": "The dose changed while starting. Respect its current state; do not repeat it."}
+                now = schedule.current_time()
+                slot = _slot_key(locked[0]["intake_time_stamp"])
+                expires = await reachy_tasks.manual_expires_at(conn, self.u_id, slot, now)
+                task_id = await reachy_tasks.enqueue_reachy_task(
+                    conn, self.u_id, slot, intk_ids, "manual", expires, at=now)
+                if task_id is None:
+                    raise ToolError("robot_not_available_or_consent_required")
+                task = await conn.fetchrow(
+                    "SELECT intk_ids, status, not_before FROM reachy_task WHERE task_id = $1::uuid FOR UPDATE", task_id)
+                if task is None or not set(intk_ids).issubset(task["intk_ids"]):
+                    raise ToolError("medicine_slot_busy")
+                if task["not_before"] is not None and task["not_before"] > now:
+                    raise ToolError("medicine_visit_not_ready")
+                if task["status"] != "queued":
+                    if str(task_id) != str(self.task_id) or task["status"] != "in_progress":
+                        raise ToolError("medicine_slot_busy")
+                    # This chat holds the dose task itself. The existing retry handoff ends
+                    # the chat, releases its slot, then rechecks and queues these open doses.
+                    await conn.execute(
+                        "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || "
+                        "jsonb_build_object('retry_due', jsonb_build_object('intk_ids', $2::int[], "
+                        "'expires_at', $3::text)) WHERE task_id = $1::uuid",
+                        task_id, intk_ids, expires.isoformat())
+                await demo_medicine.begin(conn, task_id)
+                # 29 Nov 2026, 15:48:23 yes -> 15:49:05.9 WATCHING: avoid lying down and waking again.
+                # Mark even a reused reminder, after safety/busy checks, only for this still-open companion slot.
+                relay = reachy_tasks.companion_chat(self.u_id)
+                if relay is not None and relay.conversation_id == self.conversation_id:
+                    await conn.execute(
+                        "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || "
+                        "jsonb_build_object('handoff', $2::jsonb) WHERE task_id = $1::uuid",
+                        task_id, json.dumps({"from": "chat", "conversation_id": self.conversation_id,
+                                             "at": schedule.current_time().isoformat()}))
+                    log.info("live chat %s: the patient agreed; the medicine task %s is handed off from the chat",
+                             self.conversation_id, task_id)
+                return {"state": "medicine_visit_queued", "result": "medicine_visit_queued",
+                        "task_id": str(task_id), "intk_ids": intk_ids,
+                        "medication_name": allowed[0]["med_name"],
+                        "note": "The dedicated medicine mode is queued. Tell the patient to sit in front of "
+                                "Reachy. End this tool workflow here: do not poll the chat detector, record "
+                                "intake, or claim the medicine was taken. The robot verifies and watches it."}
+        try:
+            return await self._db(work)
+        except schedule.DoseRefused as refused:
+            return {"state": "not_started", "result": dose_status.REFUSED.get(refused.detail, "unknown"),
+                    "status": dose_status.REFUSED.get(refused.detail, "unknown"),
+                    "medication_name": refused.med_name or medication_name,
+                    "scheduled_time": _local(refused.scheduled_time),
+                    "next_allowed_time": _local(getattr(refused, "next_allowed_at", None)
+                                                or getattr(refused, "due_from", None)),
+                    "due_from": _local(getattr(refused, "due_from", None)),
+                    "reason": refused.detail, "note": "The current dose safety check refused this visit. "
+                    "Explain the refusal; do not encourage taking another dose."}
 
     @staticmethod
     def _score(value) -> float | None:
@@ -661,6 +844,14 @@ class ServerCareBackend:
         """Whether a watch is open: started (start_pill_intake_detection), neither settled by a record nor closed."""
         return self._watch is not None
 
+    def watch_unreported(self) -> bool:
+        """Whether a watch is open whose reading has not gone to family yet: the chat's end would report it to them as
+        unresolved (close). Not once its window ended more than WATCH_STALE_GRACE_SECONDS ago: a watch nobody polls
+        again would otherwise hold the card's End conversation for the rest of the chat."""
+        watch = self._watch
+        return (watch is not None and watch.get("reported") is None
+                and self.monotonic() <= watch["until"] + WATCH_STALE_GRACE_SECONDS)
+
     def _watch_for(self, dose: dict) -> dict | None:
         """The open watch when it watches exactly this dose (the dose its medicine named when it started): a record
         settles it whether or not the call names it. Another dose of the same medicine never does, nor a watch
@@ -672,6 +863,10 @@ class ServerCareBackend:
     async def close(self) -> None:
         """The chat is over: a watch still open with no result reported goes to family as unresolved, with the clip
         (the agent never got to a verdict, so nobody else would tell them)."""
+        if self._medicine_names_task is not None:
+            self._medicine_names_task.cancel()
+            await asyncio.gather(self._medicine_names_task, return_exceptions=True)
+            self._medicine_names_task = None
         watch, self._watch = self._watch, None
         if watch is None or watch.get("reported") is not None:
             return
@@ -835,31 +1030,70 @@ class ServerCareBackend:
             return {"available": False, "reason": "no_uncovered_face_lately",
                     "identity": public["identity_status"], "mouth_covered": bool(public.get("emotion_occluded"))}
         top = max(probabilities, key=probabilities.get)
+        since = self.monotonic() - EMOTION_RECENT_SECONDS
+        samples = sum(1 for sample in state.emotion_samples
+                      if sample[0] >= since and not (len(sample) > 2 and sample[2]))
         return {"available": True, "top": top, "confidence": round(float(probabilities[top]), 3),
                 "probabilities": {k: round(float(v), 3) for k, v in probabilities.items()}, "basis": basis,
-                "identity": public["identity_status"]}
+                "samples": max(samples, 1), "identity": public["identity_status"]}
+
+    def _server_voice_and_words(self) -> tuple[dict | None, str | None]:
+        """The live relay's latest reading of the patient's voice and the affect of their latest words
+        (mood_context), each only when under EMOTION_RECENT_SECONDS old; (None, None) without a relay."""
+        try:
+            context = self.mood_context() if self.mood_context is not None else None
+        except Exception:
+            log.exception("live agent: the relay's voice and words could not be read for the emotion")
+            context = None
+        if not isinstance(context, dict):
+            return None, None
+        fresh = {key: isinstance(context.get(f"{key}_age"), (int, float))
+                 and context[f"{key}_age"] <= EMOTION_RECENT_SECONDS for key in ("voice", "words")}
+        voice = context.get("voice") if fresh["voice"] else None
+        return (voice if isinstance(voice, dict) else None), (context.get("words") if fresh["words"] else None)
 
     async def get_current_emotion(self, robot_report: dict | None = None) -> dict:
         """The fused emotion with its confidence and the FER / SER / TER outputs: the robot's multimodal engine's
-        report when the robot answered (`robot_report`: multimodal/engine.py report()), else the server's face
-        result alone (the robot's voice and text branches then have no output here)."""
+        report when the robot answered (`robot_report`: multimodal/engine.py report()), else the server's own
+        multimodal reading (source server_multimodal, 16 Nov 2026): the server's face pooled with the patient's
+        latest voice reading on the server (services/voice_emotion.py) and the affect of their latest words, through
+        affect.fuse (the words decide when they carry a feeling; face and voice weighted by their reliability), whose
+        verdict is the fused block: a clear mood with its confidence and probabilities, or neutral with neither, and
+        none for the voice alone. `modalities` names what it used; `voice` and `words` are the server's readings
+        (labels and numbers only)."""
         face = self._server_face()
         robot = robot_report if isinstance(robot_report, dict) else None
         fused = robot.get("fused") if robot and robot.get("available") else None
+        voice = words = None
         if fused:
             modalities = sorted(fused.get("used") or {})
             source = "robot_multimodal"
-        elif face.get("available"):
-            fused = {"top": face["top"], "confidence": face["confidence"], "probabilities": face["probabilities"],
-                     "used": {"face": 1.0}, "age_seconds": 0.0}
-            modalities, source = ["face"], "server_face"
         else:
-            modalities, source = [], None
+            voice, words = self._server_voice_and_words()
+            face_reading = ({"top": face["top"], "confidence": face["confidence"], "probs": face["probabilities"],
+                             "n": face.get("samples")} if face.get("available") else None)
+            mood = affect.fuse(words, voice, face_reading)
+            # The fused block says affect.fuse's verdict and nothing else (review of 16 Nov 2026: top neutral at
+            # P(neutral) 0.02 beside probabilities showing sad 0.93): a clear mood with its confidence and the pooled
+            # probabilities (their top is that mood), or neutral with neither when nothing was clear. A pool with only
+            # the voice in it is no fused reading at all, since the voice alone never decides; its own reading stays
+            # under `voice`
+            if mood["weights"] and set(mood["weights"]) != {"voice"}:
+                clear = mood["source"] is not None
+                fused = {"top": mood["label"], "confidence": mood["confidence"] if clear else None,
+                         "probabilities": mood["probs"] if clear else None, "used": mood["weights"],
+                         "age_seconds": 0.0}
+                modalities, source = sorted(mood["weights"]), "server_multimodal"
+            else:
+                modalities, source = [], None
         unavailable = {"status": "robot_unavailable"}
         return {"available": fused is not None, "source": source, "fused": fused, "modalities": modalities,
                 "fer": {"server": face, "robot": robot.get("fer") if robot else unavailable},
                 "ser": robot.get("ser") if robot else unavailable,
                 "ter": robot.get("ter") if robot else unavailable,
+                "voice": ({key: voice[key] for key in ("top", "confidence", "probs", "seconds", "snr_db")
+                           if key in voice} if voice else None),
+                "words": words,
                 "robot_branches": robot.get("branches") if robot else None,
                 "identity": face.get("identity")}
 
@@ -910,13 +1144,26 @@ class ServerCareBackend:
                            "event_date": f["event_date"].isoformat() if f.get("event_date") else None}
                           for f in found[:10]]}
 
+    async def recall_memory(self, query: str) -> dict:
+        if not self.memory_enabled or not await self._memory_on():
+            return {"available": False, "reason": "memory_off"}
+        from app.services import memory_graph
+
+        try:
+            notes = await asyncio.wait_for(
+                self._db(lambda conn: memory_graph.recall(conn, self.u_id, query, limit=5)), timeout=2.0)
+        except Exception:
+            return {"available": False, "reason": "unavailable"}
+        log.info("[TOOL] recall_memory returned %d notes", len(notes))
+        return {"available": True, "notes": notes}
+
     # ── family ───────────────────────────────────────────────────────────
     async def notify_family(self, message: str, urgency: str | None = None, reason: str | None = None,
                             severity: str | None = None) -> dict:
         """A text note to the patient's verified family contacts, through the outbox (outbox.enqueue_to_contacts
         picks the recipients from family_contacts; nothing from the conversation names one)."""
         level = severity or urgency or "normal"
-        text = f"🤖 Reachy（{reason}）：{message}" if reason else f"🤖 Reachy：{message}"
+        text = f"🤖 小慈（{reason}）：{message}" if reason else f"🤖 小慈：{message}"
         priority = 0 if level in ("high", "emergency") else 1
         base = {"severity": level, "urgency": level, "reason": reason, "recipients": "verified_family_contacts"}
         if text in self._notes_sent:
@@ -968,6 +1215,9 @@ class ToolRegistry:
         self._steps: dict[object, float] = {}                   # MEDICATION_TOOLS calls running -> until (checking)
         self.finished_at = float("-inf")                        # when the last held call or medication step ended
                                                                 # (monotonic)
+        self._calls: dict[object, tuple[float, float]] = {}     # every run going on -> (started, until), call_due
+        self._last_call = (float("-inf"), float("-inf"))        # the last run that ended: (started, ended), monotonic
+        self.last_dose_check: dict | None = None  # this chat only; context for a spoken medicine offer
 
     def hold(self, run: asyncio.Future, *names: str, queued: bool = False) -> None:
         """A FINISH_ON_CLOSE call (a record, a note to family or an alert) that closing GPT-Live leaves to finish
@@ -995,6 +1245,18 @@ class ToolRegistry:
         still runs, within its TIMEOUTS entry counted from its start: the companion's quiet pause waits for it."""
         now = self.monotonic()
         return any(now < until for until in self._steps.values())
+
+    def call_due(self, now: float, wait: float, after: float = float("-inf")) -> bool:
+        """Whether GPT-Live may still owe the patient the answer to a tool run (any tool, a lookup such as get_weather or
+        describe_view as much as a record; GPT-Live's call or the backstop's) that started after `after`: one still
+        runs, within its TIMEOUTS entry counted from its start (as checking: a call past its bound never holds a pause),
+        or the last one ended less than `wait` seconds before `now`, all on the relay's clock (monotonic). Why (chat aeae6a52, 17 Nov 2026): out of view, the answer to 「小慈，你可以幫我看
+        花蓮的…」 came 10.8 s after 「好，我來看看喔。」, once the name's carry was over, and was dropped as an answer to side
+        talk (live_session.LiveRelay._tool_answer_due)."""
+        if any(started > after and now < until for started, until in self._calls.values()):
+            return True
+        started, ended = self._last_call
+        return started > after and now - ended < wait
 
     def finish_wait(self) -> float:
         """How long the held calls still running may yet take: each its TIMEOUTS entries, counted from when it
@@ -1029,6 +1291,13 @@ class ToolRegistry:
         """Whether a camera watch is open (ServerCareBackend.watching): GPT-Live starting or reading it then takes the
         patient's claim of a dose (live_session.LiveRelay._told)."""
         return self.backend.watching()
+
+    def watch_unreported(self) -> bool:
+        """A camera watch whose reading has not gone to family yet, until WATCH_STALE_GRACE_SECONDS after its window
+        (ServerCareBackend.watch_unreported): the Reachy card's End conversation waits for it
+        (live_session.LiveRelay.medicine_busy). The chat's end reports a watch to family as unresolved also after that
+        (close)."""
+        return self.backend.watch_unreported()
 
     def dancing(self) -> bool:
         """Whether a dance started recently enough that it may still run (a bare "stop" then stops it)."""
@@ -1093,6 +1362,16 @@ class ToolRegistry:
         return result
 
     async def _run(self, name: str, args: dict | None) -> dict:
+        call = object()   # every run, GPT-Live's call or the backstop's, counts while it runs and as it ends (call_due)
+        started = self.monotonic()
+        self._calls[call] = (started, started + TIMEOUTS.get(name, 10.0))
+        try:
+            return await self._run_tool(name, args)
+        finally:
+            del self._calls[call]
+            self._last_call = (started, self.monotonic())
+
+    async def _run_tool(self, name: str, args: dict | None) -> dict:
         if name not in MEDICATION_TOOLS:
             return await self._call(name, args)
         # A step of the medication workflow: the companion's quiet pause waits while it runs, at most its TIMEOUTS
@@ -1106,6 +1385,10 @@ class ToolRegistry:
             self.finished_at = self.monotonic()
 
     async def _call(self, name: str, args: dict | None) -> dict:
+        dose_check = name == "check_medication_due" or (
+            name == "get_medication_schedule" and isinstance(args, dict) and args.get("time_scope") == "now")
+        if dose_check:
+            self.last_dose_check = None  # failed/unfinished newer checks cannot leave an old permission in context
         handler = self._handlers.get(name)
         if handler is None:
             return {"ok": False, "tool": name, "error": "unknown_tool"}
@@ -1116,6 +1399,8 @@ class ToolRegistry:
         try:
             inspect.signature(handler).bind(**args)   # missing or unexpected arguments fail fast
             result = await asyncio.wait_for(handler(**args), timeout=TIMEOUTS.get(name, 10.0))
+            if dose_check:
+                self.last_dose_check = result
             return {"ok": True, "tool": name, "result": result}
         except TypeError as error:
             return {"ok": False, "tool": name, "error": f"invalid_arguments: {error}"}
@@ -1165,6 +1450,11 @@ class ToolRegistry:
         return {**result, "frame_id": frame.frame_id}
 
     async def describe_view(self, question: str) -> dict:
+        """A look in one step (16 Nov 2026 22:54: the backend called camera, then describe_view about 2 s later; one
+        step since 17 Nov 2026): the frame
+        is its own, taken by camera() over this chat's robot link as the camera tool takes it, or a camera frame
+        still FRAME_FRESHNESS_SECONDS fresh; the backend sends it to the vision model only with
+        config.LIVE_VISION_CLOUD (ServerCareBackend.describe_view)."""
         asked = self._text(question, "question", 300)
         frame = await self._fresh_frame()
         result = await self.backend.describe_view(frame.jpeg, asked)
@@ -1351,6 +1641,10 @@ class ToolRegistry:
 
     async def get_patient_memory(self, query: str) -> dict:
         return await self.backend.get_patient_memory(self._text(query, "query", 500))
+
+    async def recall_memory(self, query: str) -> dict:
+        text = self._text(query, "query", 500)
+        return await self.backend.recall_memory(text)
 
     async def notify_family(self, message: str = "", urgency: str | None = None, reason: str | None = None,
                             severity: str | None = None) -> dict:

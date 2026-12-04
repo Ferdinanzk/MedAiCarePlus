@@ -40,11 +40,18 @@ import uuid
 from collections import defaultdict
 
 from app.services import gpt_live_config
-from app.services.live_client import LiveClient, LiveError
+from app.services.ai_crypto import redact
+from app.services.live_client import ERROR_MESSAGE_CHARS, LiveClient, LiveError
 from app.services.tool_registry import FINISH_ON_CLOSE, MEDICATION_TOOLS, ServerCareBackend, ToolError, ToolRegistry
 
 log = logging.getLogger(__name__)
 
+# The event ids of this layer's own events (tool-result-N, tool-continue-N, and the applause's note tool-note-N): an
+# error naming one is the tool protocol's (AgentLiveClient._handle), never the relay's notes (instructions-N)
+TOOL_EVENTS = "tool-"
+# The calls that still run after the session refused our tool events (AgentLiveClient._on_delegated): the safety
+# alert, whose result is dropped as at a close (FINISH_ON_CLOSE), because family must hear of a fall either way
+RUN_AFTER_REFUSAL = frozenset(("emergency_alert",))
 CAMERA_SECONDS = 5.0    # the robot's frame must come within this (it captures and encodes one JPEG)
 EMOTE_SECONDS = 5.0     # the robot's emote answer (it only queues the gesture)
 EMOTION_SECONDS = 4.0   # the robot's emotion report (its engine's last result; no model runs for it)
@@ -155,7 +162,16 @@ class RelayRobotLink:
 def make_registry(relay) -> ToolRegistry:
     """The relay's tool registry: the robot link over its WebSocket and the care backend for its patient and
     conversation (the conversation id is set once the row exists; the relay keeps it in step)."""
-    backend = ServerCareBackend(relay.u_id, relay.conversation_id, relay.task_id, relay.language)
+    backend = ServerCareBackend(relay.u_id, relay.conversation_id, relay.task_id, relay.language,
+                                memory_enabled=getattr(relay, "_memory_on", False),
+                                native_medication_visit=bool(getattr(relay, "companion", False)))
+    # The relay keeps this registry across companion stretches; seed names while the client connects.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:   # no event loop (a synchronous caller): the medication tools still learn names later
+        pass
+    else:
+        backend._medicine_names_task = asyncio.create_task(backend.load_medicine_names())
     return ToolRegistry(RelayRobotLink(relay._to_robot), backend, monotonic=relay.clock)
 
 
@@ -195,17 +211,29 @@ class AgentLiveClient(LiveClient):
             self._on_delegated(event)
             return False
         if kind == "error":
-            # An error naming one of our tool events (tool-result-N, tool-continue-N, celebrate-N): the service
-            # refused the delegation protocol as sent. That is this layer's failure, never the chat's: it is logged,
-            # no more tool events go out, and the live chat goes on without tools (the relay never sees it)
             error = event.get("error") if isinstance(event.get("error"), dict) else {}
             named = str(error.get("client_event_id") or event.get("client_event_id") or "")
-            if named.startswith(("tool-", "instructions-")):   # instructions-N: the celebration note
-                if not self.delegation_rejected:
+            if named.startswith(TOOL_EVENTS):
+                # An error naming one of our tool events (tool-result-N, tool-continue-N, tool-note-N) is this layer's,
+                # never the chat's: the relay never sees it. Only a real refusal of the protocol as sent (an
+                # invalid_request_error, but not context_injection_incomplete, which a session closing gives any
+                # event: 16 Nov 2026) while the session is not closing stops the tools: no more tool events go out,
+                # and new calls are not run (_on_delegated), so the relay's backstop answers what it covers
+                code = str(error.get("code") or "")
+                message = redact(str(error.get("message") or ""), self._api_key)[:ERROR_MESSAGE_CHARS]
+                refused = (error.get("type") == "invalid_request_error" and code != "context_injection_incomplete"
+                           and not self._closing and not self._ended.is_set())
+                if refused and not self.delegation_rejected:
                     log.warning("GPT-Live refused the agent's tool event %s: %s %s; the chat goes on without "
-                                "tools", named, error.get("code"), str(error.get("message") or "")[:160])
-                self.delegation_rejected = True
+                                "tools", named, code, message)
+                elif not refused:
+                    log.info("GPT-Live did not take the agent's tool event %s: %s %s; the tools go on", named, code,
+                             message)
+                self.delegation_rejected = self.delegation_rejected or refused
                 return False
+            # An error naming the relay's own notes (instructions-N: the mood note, the spoken-line note; commentary-N)
+            # is no tool refusal: LiveClient logs it (redacted) and maps it to injection_refused, which the relay
+            # counts and goes on (live_session.NON_FATAL_CODES)
         return super()._handle(event)
 
     @staticmethod
@@ -228,6 +256,13 @@ class AgentLiveClient(LiveClient):
         call_id, name = item.get("call_id"), item.get("name")
         if not isinstance(call_id, str) or not isinstance(name, str) or not call_id or not name:
             log.warning("GPT-Live sent a function_call without a call_id or a name; ignored")
+            return
+        if self.delegation_rejected and name not in RUN_AFTER_REFUSAL:
+            # The session refused our tool events (_handle): a call run now would act (a dance, a note to family)
+            # without GPT-Live ever hearing its result. So it is neither run nor counted as GPT-Live's own, and the
+            # relay's backstop (live_session._told) answers the requests it covers. A safety alert still runs: it
+            # matters because it reaches family, heard of or not, and no backstop covers a fall (review of 16 Nov)
+            log.info("GPT-Live asked for %s after it refused the agent's tool events; not run", name)
             return
         self.requested.append(name)   # the relay's backstop (live_session._intent_due) reads it at once
         task = asyncio.create_task(self._run_call(str(envelope.get("delegation_id") or ""), call_id, name,
@@ -259,7 +294,11 @@ class AgentLiveClient(LiveClient):
                 if (name == "trigger_antenna_emote" and result.get("ok") and self._preset(arguments) == "applaud_cheer"
                         and self._medication_context(delegation_id) and delegation_id not in self._celebrated):
                     self._celebrated.add(delegation_id)
-                    await self.instructions_append(self._celebration_note())
+                    # The note's own id (tool-note-N), not instructions_append's instructions-N: an error naming it
+                    # is this layer's (_handle), never taken for one of the relay's mood or spoken-line notes
+                    self._sequence += 1
+                    await self._send({"type": "session.instructions.append", "event_id": f"tool-note-{self._sequence}",
+                                      "delegation_id": None, "content": self._celebration_note()})
                 output = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
                 self._sequence += 1
                 await self._send({"type": "response.item.create", "event_id": f"tool-result-{self._sequence}",

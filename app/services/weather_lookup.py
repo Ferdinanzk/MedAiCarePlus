@@ -26,15 +26,15 @@ import unicodedata
 import requests
 
 from app import config
-from app.services.context_info import OPEN_METEO_URL, WEATHER_TIMEOUT, WEATHER_WORDS
+from app.services.context_info import OPEN_METEO_URL, WEATHER_WORDS
 
 log = logging.getLogger(__name__)
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-NOMINATIM_TIMEOUT = 12
+NOMINATIM_TIMEOUT = 2.5
+WEATHER_TIMEOUT = 3.0          # one Open-Meteo forecast request; TIMEOUTS["get_weather"] covers both
 NOMINATIM_GAP_SECONDS = 1.1
 USER_AGENT = "MedAiCarePlus/1.0 (care robot weather lookup)"
-GEOCODE_CACHE_SECONDS = 24 * 3600
 GEOCODE_CACHE_LIMIT = 300
 CANDIDATES = 8                 # places Nominatim is asked for (the first is its best match)
 MAX_AMBIGUOUS = 4              # candidates the Live model is offered
@@ -53,8 +53,49 @@ VARIANT_SUFFIXES = ("市", "縣", "區", "鄉", "鎮")
 CJK = re.compile(r"[㐀-鿿]")
 
 _geocode_lock = threading.Lock()
-_geocode_cache: dict[str, tuple[float, dict]] = {}
+_geocode_cache: dict[str, dict] = {}
 _last_request_at = 0.0
+
+# Centers for Taiwan's cities and counties. These common names are reliable enough to avoid a network geocoder;
+# district, township and town names continue through Nominatim. Coordinates are sent only to Open-Meteo.
+_ADMIN_PLACES = {
+    "臺北市": (25.0375, 121.5637, "Taipei"), "新北市": (25.0169, 121.4628, "New Taipei City"),
+    "桃園市": (24.9937, 121.3009, "Taoyuan City"), "新竹市": (24.8138, 120.9675, "Hsinchu City"),
+    "新竹縣": (24.8387, 121.0177, "Hsinchu County"), "苗栗縣": (24.5602, 120.8214, "Miaoli County"),
+    "臺中市": (24.1477, 120.6736, "Taichung"), "彰化縣": (24.0757, 120.5444, "Changhua County"),
+    "南投縣": (23.9157, 120.6845, "Nantou County"), "雲林縣": (23.7092, 120.4313, "Yunlin County"),
+    "嘉義市": (23.4801, 120.4491, "Chiayi City"), "嘉義縣": (23.4589, 120.2939, "Chiayi County"),
+    "臺南市": (22.9999, 120.2269, "Tainan"), "高雄市": (22.6273, 120.3014, "Kaohsiung"),
+    "屏東縣": (22.5519, 120.5487, "Pingtung County"), "宜蘭縣": (24.7021, 121.7378, "Yilan County"),
+    "花蓮縣": (23.9872, 121.6015, "Hualien County"), "臺東縣": (22.7583, 121.1444, "Taitung County"),
+    "基隆市": (25.1276, 121.7392, "Keelung"), "澎湖縣": (23.5711, 119.5793, "Penghu County"),
+    "金門縣": (24.4493, 118.3767, "Kinmen County"), "連江縣": (26.1605, 119.9510, "Lienchiang County"),
+}
+_ADMIN_ALIASES = {
+    "台北": "臺北市", "臺北": "臺北市", "台北市": "臺北市", "臺北市": "臺北市",
+    "新北": "新北市", "新北市": "新北市", "桃園": "桃園市", "桃園市": "桃園市",
+    "新竹": "新竹市", "新竹市": "新竹市", "新竹縣": "新竹縣", "苗栗": "苗栗縣", "苗栗縣": "苗栗縣",
+    "台中": "臺中市", "臺中": "臺中市", "台中市": "臺中市", "臺中市": "臺中市",
+    "彰化": "彰化縣", "彰化縣": "彰化縣", "南投": "南投縣", "南投縣": "南投縣",
+    "雲林": "雲林縣", "雲林縣": "雲林縣", "嘉義": "嘉義市", "嘉義市": "嘉義市", "嘉義縣": "嘉義縣",
+    "台南": "臺南市", "臺南": "臺南市", "台南市": "臺南市", "臺南市": "臺南市",
+    "高雄": "高雄市", "高雄市": "高雄市", "屏東": "屏東縣", "屏東縣": "屏東縣",
+    "宜蘭": "宜蘭縣", "宜蘭縣": "宜蘭縣", "花蓮": "花蓮市", "花蓮市": "花蓮市",
+    "花蓮縣": "花蓮縣", "台東": "臺東縣", "臺東": "臺東縣", "台東縣": "臺東縣",
+    "臺東縣": "臺東縣", "基隆": "基隆市", "基隆市": "基隆市", "澎湖": "澎湖縣", "澎湖縣": "澎湖縣",
+    "金門": "金門縣", "金門縣": "金門縣", "連江": "連江縣", "連江縣": "連江縣",
+    "馬祖": "連江縣",
+}
+_ADMIN_ALIASES.update({
+    "taipei": "臺北市", "taipei city": "臺北市", "new taipei": "新北市", "new taipei city": "新北市",
+    "taoyuan": "桃園市", "taoyuan city": "桃園市", "hsinchu": "新竹市", "hsinchu city": "新竹市",
+    "hsinchu county": "新竹縣", "miaoli": "苗栗縣", "miaoli county": "苗栗縣", "taichung": "臺中市",
+    "changhua": "彰化縣", "nantou": "南投縣", "yunlin": "雲林縣", "chiayi": "嘉義市",
+    "chiayi city": "嘉義市", "chiayi county": "嘉義縣", "tainan": "臺南市", "kaohsiung": "高雄市",
+    "pingtung": "屏東縣", "yilan": "宜蘭縣", "hualien": "花蓮市", "hualien city": "花蓮市",
+    "hualien county": "花蓮縣", "taitung": "臺東縣", "taitung county": "臺東縣", "keelung": "基隆市",
+    "penghu": "澎湖縣", "kinmen": "金門縣", "lienchiang": "連江縣", "matsu": "連江縣",
+})
 
 
 def normalize(text: str) -> str:
@@ -72,6 +113,9 @@ def _base_name(name: str) -> str:
 def _fold(text: str) -> str:
     """For comparing names: 臺 and 台 alike, letters lowercase, no spaces or apostrophes."""
     return re.sub(r"[\s'’]", "", str(text or "").replace("臺", "台")).lower()
+
+
+_ADMIN_LOOKUP = {_fold(alias): canonical for alias, canonical in _ADMIN_ALIASES.items()}
 
 
 def _related(candidate: dict, asked: str) -> bool:
@@ -164,8 +208,9 @@ def _nominatim(query: str) -> list:
         wait = _last_request_at + NOMINATIM_GAP_SECONDS - time.monotonic()
         if wait > 0:
             time.sleep(wait)
+        request_timeout = max(0.1, NOMINATIM_TIMEOUT - max(wait, 0.0))
         try:
-            response = requests.get(NOMINATIM_URL, timeout=NOMINATIM_TIMEOUT, headers={"User-Agent": USER_AGENT},
+            response = requests.get(NOMINATIM_URL, timeout=request_timeout, headers={"User-Agent": USER_AGENT},
                                     params={"q": query, "countrycodes": "tw", "format": "jsonv2",
                                             "addressdetails": 1, "namedetails": 1, "accept-language": "zh-TW,en",
                                             "limit": CANDIDATES})
@@ -177,31 +222,41 @@ def _nominatim(query: str) -> list:
 
 
 def geocode(place: str) -> dict:
-    """Resolve a place in Taiwan: choose() over Nominatim's answers for the normalized name, remembered for
-    GEOCODE_CACHE_SECONDS. {"status": "geocoder_unavailable", "error"} when Nominatim cannot be reached."""
+    """Resolve a place in Taiwan using the built-in admin table or one Nominatim request; cache answers in memory."""
     query = normalize(place)
     if not query:
         return {"status": "not_found"}
-    now = time.monotonic()
-    cached = _geocode_cache.get(query)
-    if cached is not None and cached[0] > now:
-        return cached[1]
-    variants = [query]
-    if CJK.search(query) and not query.endswith(SUFFIXES):
-        variants += [query + suffix for suffix in VARIANT_SUFFIXES]
-    result = {"status": "not_found"}
-    for variant in variants:
-        try:
-            entries = _nominatim(variant)
-        except Exception as error:
-            log.warning("weather lookup: the geocoder did not answer for %r (%s)", variant, type(error).__name__)
-            return {"status": "geocoder_unavailable", "error": type(error).__name__}
-        result = choose(entries, query)
-        if result["status"] != "not_found":
-            break
-    if len(_geocode_cache) >= GEOCODE_CACHE_LIMIT:
-        _geocode_cache.clear()
-    _geocode_cache[query] = (now + GEOCODE_CACHE_SECONDS, result)
+    key = _fold(query)
+    cached = _geocode_cache.get(key)
+    if cached is not None:
+        return cached
+    canonical = _ADMIN_LOOKUP.get(key)
+    if canonical:
+        name = canonical
+        if key in {_fold("馬祖"), _fold("matsu")}:
+            name, parent = "馬祖列島", "連江縣"
+            place_data = (26.37, 120.50, "Matsu")
+        elif canonical == "花蓮市":
+            place_data = (23.9872, 121.6015, "Hualien City")
+            parent = "花蓮縣"
+        else:
+            place_data = _ADMIN_PLACES[canonical]
+            parent = ""
+        result = {"status": "ok", "place": {"name": name, "name_en": place_data[2], "parent": parent,
+                                               "kind": "city" if name.endswith("市") else "county",
+                                               "admin": True, "latitude": place_data[0], "longitude": place_data[1]}}
+        _geocode_cache[key] = result
+        return result
+    try:
+        entries = _nominatim(query)
+    except Exception as error:
+        log.warning("weather lookup: the geocoder did not answer for %r (%s)", query, type(error).__name__)
+        return {"status": "geocoder_unavailable", "error": type(error).__name__}
+    result = choose(entries, query)
+    if result["status"] == "ok":
+        if len(_geocode_cache) >= GEOCODE_CACHE_LIMIT:
+            _geocode_cache.clear()
+        _geocode_cache[key] = result
     return result
 
 
@@ -281,23 +336,27 @@ def lookup(location: str | None, language: str = "zh-TW") -> dict:
     weather_unavailable."""
     if location is None or not normalize(location):
         if not (config.WEATHER_LATITUDE and config.WEATHER_LONGITUDE):
-            return {"status": "no_location"}
+            return {"available": False, "reason": "place_not_found"}
         try:
             latitude, longitude = float(config.WEATHER_LATITUDE), float(config.WEATHER_LONGITUDE)
         except ValueError:
-            return {"status": "no_location"}
+            return {"available": False, "reason": "place_not_found"}
         place = {"name": config.WEATHER_PLACE or "home", "name_en": None, "parent": "", "latitude": latitude,
                  "longitude": longitude}
         source = "home_setting"
     else:
         found = geocode(location)
         if found["status"] != "ok":
-            return {**found, "asked": normalize(location)}
+            if found["status"] == "ambiguous":
+                return {**found, "asked": normalize(location)}
+            if found["status"] == "not_found":
+                return {"available": False, "reason": "place_not_found"}
+            return {"available": False, "reason": "weather_timeout"}
         place, source = found["place"], "geocoded"
     try:
         weather = fetch_forecast(place["latitude"], place["longitude"], language)
     except Exception as error:
         log.warning("weather lookup: no forecast for %s (%s)", place["name"], type(error).__name__)
-        return {"status": "weather_unavailable", "location": describe(place, language), "error": type(error).__name__}
+        return {"available": False, "reason": "weather_timeout"}
     return {"status": "ok", "location": describe(place, language), "location_source": source,
             "latitude": round(place["latitude"], 3), "longitude": round(place["longitude"], 3), **weather}

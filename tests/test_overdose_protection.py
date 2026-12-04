@@ -607,7 +607,9 @@ class _SettingsConn:
         return _Tx()
 
     async def fetchrow(self, query, *args):
-        assert "overdose_protection" in query
+        if "FROM reachy_device" in query:
+            return None
+        assert "overdose_protection" in query or "medicine_search_seconds" in query
         return dict(self.stored) if self.stored is not None else None
 
     async def fetchval(self, query, *args):
@@ -627,6 +629,8 @@ class _SettingsConn:
         return [{"id": 1, "line_id": "U-amy"}, {"id": 2, "line_id": "U-ben"}]
 
     async def execute(self, query, *args):
+        if query.startswith("INSERT INTO notification_settings (u_id) VALUES"):
+            return
         if "INSERT INTO notification_settings" in query:
             assert "overdose_protection = EXCLUDED.overdose_protection" in query
             self.saved = args

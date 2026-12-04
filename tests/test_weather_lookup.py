@@ -85,6 +85,7 @@ def web(monkeypatch):
     monkeypatch.setattr(weather_lookup.requests, "get", web.get)
     monkeypatch.setattr(weather_lookup.time, "sleep", lambda seconds: None)
     weather_lookup._geocode_cache.clear()
+    weather_lookup._last_request_at = 0.0
     return web
 
 
@@ -107,8 +108,8 @@ def test_english_answers_use_the_english_name_and_the_forecast_is_fetched_every_
     second = weather_lookup.lookup("花蓮", "en")
     assert first["location"] == "Hualien City, 花蓮縣, Taiwan"   # the county and its city: the city
     assert first["condition"] == "partly cloudy"
-    assert [call[0] for call in web.calls] == [weather_lookup.NOMINATIM_URL, weather_lookup.OPEN_METEO_URL,
-                                               weather_lookup.OPEN_METEO_URL]   # the place is remembered, not the weather
+    assert [call[0] for call in web.calls] == [weather_lookup.OPEN_METEO_URL,
+                                               weather_lookup.OPEN_METEO_URL]   # the built-in place is used; weather is fresh
     assert second == first
 
 
@@ -127,23 +128,23 @@ def test_stations_and_islands_give_way_to_the_administrative_area_and_duplicates
     assert weather_lookup.lookup("馬祖", "zh-TW")["location"] == "馬祖列島, 連江縣, 台灣"   # 連江縣 does not answer to 馬祖
 
 
-def test_a_bare_chinese_name_that_names_a_station_is_asked_again_with_a_suffix_and_near_matches_are_refused(web):
+def test_known_cities_skip_geocoding_and_unknown_townships_use_one_geocoder_request(web):
     assert weather_lookup.lookup("台中", "en")["location"] == "Taichung, Taiwan"
-    assert [call[1]["q"] for call in web.calls if call[0] == weather_lookup.NOMINATIM_URL] == ["台中", "台中市"]
+    assert [call[0] for call in web.calls] == [weather_lookup.OPEN_METEO_URL]
     web.calls.clear()
     assert weather_lookup.lookup("嘉義", "zh-TW")["location"] == "嘉義市, 台灣"        # 佳義 is not 嘉義; the city
-    assert [call[1]["q"] for call in web.calls if call[0] == weather_lookup.NOMINATIM_URL] == ["嘉義", "嘉義市"]
+    assert [call[0] for call in web.calls] == [weather_lookup.OPEN_METEO_URL]
     assert weather_lookup.lookup("Taipei", "en")["location"] == "Taipei, Taiwan"     # the exact name, not 新北市
     assert weather_lookup.lookup("Taoyuan", "en")["location"] == "Taoyuan City, Taiwan"   # the city, not a district
     web.calls.clear()
-    assert weather_lookup.lookup("玉里", "zh-TW")["location"] == "玉里鎮, 花蓮縣, 台灣"   # 白玉里 is not 玉里
+    assert weather_lookup.lookup("玉里", "zh-TW") == {"available": False, "reason": "place_not_found"}
     assert [call[1]["q"] for call in web.calls if call[0] == weather_lookup.NOMINATIM_URL] == [
-        "玉里", "玉里市", "玉里縣", "玉里區", "玉里鄉", "玉里鎮"]
+        "玉里"]
 
 
 def test_an_unknown_place_is_not_found_and_never_becomes_taipei(web):
     result = weather_lookup.lookup("Atlantis", "en")
-    assert result == {"status": "not_found", "asked": "Atlantis"}
+    assert result == {"available": False, "reason": "place_not_found"}
     assert [call[0] for call in web.calls] == [weather_lookup.NOMINATIM_URL]   # no forecast, no Chinese variants
 
 
@@ -155,17 +156,48 @@ def test_without_a_location_the_home_place_is_used_and_said_so(web, monkeypatch)
     assert result["status"] == "ok" and result["location"] == "花蓮, 台灣" and result["location_source"] == "home_setting"
     assert [call[0] for call in web.calls] == [weather_lookup.OPEN_METEO_URL]
     monkeypatch.setattr(config, "WEATHER_LATITUDE", "")
-    assert weather_lookup.lookup("", "zh-TW") == {"status": "no_location"}
+    assert weather_lookup.lookup("", "zh-TW") == {"available": False, "reason": "place_not_found"}
 
 
 def test_a_failing_geocoder_or_weather_service_is_reported_not_guessed(web):
-    web.places["花蓮"] = Response({}, status=503)
-    assert weather_lookup.lookup("花蓮", "zh-TW")["status"] == "geocoder_unavailable"
+    web.places["壽豐鄉"] = Response({}, status=503)
+    assert weather_lookup.lookup("壽豐鄉", "zh-TW") == {"available": False, "reason": "weather_timeout"}
     web.forecast = Response({}, status=500)
     result = weather_lookup.lookup("壽豐鄉", "zh-TW")
-    assert result["status"] == "weather_unavailable" and result["location"] == "壽豐鄉, 花蓮縣, 台灣"
+    assert result == {"available": False, "reason": "weather_timeout"}
     web.forecast = Response({"current": {}, "daily": {}})
-    assert weather_lookup.lookup("壽豐鄉", "zh-TW")["status"] == "weather_unavailable"
+    assert weather_lookup.lookup("壽豐鄉", "zh-TW") == {"available": False, "reason": "weather_timeout"}
+
+
+def test_known_places_skip_geocoder_and_answer_common_spellings(web):
+    for name in ("台北", "臺北", "台北市", "新北", "桃園", "新竹市", "新竹縣", "苗栗",
+                 "台中", "臺中", "彰化", "南投", "雲林", "嘉義市", "嘉義縣", "台南", "臺南", "高雄",
+                 "屏東", "宜蘭", "花蓮", "花蓮市", "花蓮縣", "台東", "臺東", "基隆", "澎湖", "金門",
+                 "連江", "馬祖", "Hualien"):
+        weather_lookup.lookup(name, "zh-TW")
+    assert all(call[0] == weather_lookup.OPEN_METEO_URL for call in web.calls)
+
+
+def test_geocoder_answer_is_cached_for_the_process_lifetime(web):
+    weather_lookup.lookup("壽豐鄉", "zh-TW")
+    weather_lookup.lookup("壽豐鄉", "zh-TW")
+    assert [call[0] for call in web.calls].count(weather_lookup.NOMINATIM_URL) == 1
+    assert [call[0] for call in web.calls].count(weather_lookup.OPEN_METEO_URL) == 2
+
+
+def test_geocoder_and_forecast_timeouts_are_bounded(monkeypatch, web):
+    durations = []
+
+    def timeout(url, timeout=None, **kwargs):
+        durations.append((url, timeout))
+        raise weather_lookup.requests.Timeout()
+
+    monkeypatch.setattr(weather_lookup.requests, "get", timeout)
+    assert weather_lookup.lookup("壽豐鄉", "zh-TW") == {"available": False, "reason": "weather_timeout"}
+    assert durations == [(weather_lookup.NOMINATIM_URL, 2.5)]
+    durations.clear()
+    assert weather_lookup.lookup("花蓮", "zh-TW") == {"available": False, "reason": "weather_timeout"}
+    assert durations == [(weather_lookup.OPEN_METEO_URL, 3.0)]
 
 
 def test_normalize_drops_the_words_around_the_place():

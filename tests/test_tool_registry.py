@@ -158,6 +158,83 @@ def backend(conn=None, **kw):
     return ServerCareBackend(7, "c-1", None, "zh-TW", pool=lambda: Pool(conn), **kw), conn
 
 
+def test_registry_preloads_names_without_blocking_and_keeps_them_across_stretches(monkeypatch):
+    from app.services import agent_bridge
+    from tests.test_live_tools import TARGET, relay
+
+    async def scenario():
+        b, conn = backend()
+        entered, release = asyncio.Event(), asyncio.Event()
+        queries = []
+
+        async def fetch(query, *args):
+            queries.append((query, args))
+            entered.set()
+            await release.wait()
+            return [{"med_name": "Amlodipine 氨氯地平（Norvasc）"}]
+
+        monkeypatch.setattr(conn, "fetch", fetch)
+        monkeypatch.setattr(agent_bridge, "ServerCareBackend", lambda *args, **kwargs: b)
+        monkeypatch.setattr(tool_registry.config, "LIVE_TOOLS", True)
+        r = relay()
+        first = r._new_client(TARGET, "rules")
+        await asyncio.wait_for(entered.wait(), 1)
+        assert first.registry is r.tools and not b._medicine_names_task.done()
+        assert b.medicine_names == set()
+        # A tool learns a new medicine while the initial snapshot is still loading.
+        b.medicine_names.add("New medicine")
+        release.set()
+        await b._medicine_names_task
+        second = r._new_client(TARGET, "next stretch")
+        assert second.registry is first.registry
+        assert b.medicine_names == {"Amlodipine 氨氯地平（Norvasc）", "New medicine"}
+        assert queries == [(tool_registry.MEDICINE_NAMES_SQL, (7,))]
+        assert "WHERE u_id = $1" in queries[0][0]
+        assert "COALESCE(is_active, TRUE)" in queries[0][0]
+        assert "archived_at IS NULL" in queries[0][0]
+        await r.tools.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["connection", "timeout", "close"])
+def test_name_preload_failure_or_chat_close_does_not_break_client(monkeypatch, caplog, failure):
+    from app.services import agent_bridge
+    from tests.test_live_tools import TARGET, relay
+
+    async def scenario():
+        b, conn = backend()
+        entered = asyncio.Event()
+
+        async def fetch(query, *args):
+            entered.set()
+            if failure == "connection":
+                raise ConnectionError("database unavailable")
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(conn, "fetch", fetch)
+        monkeypatch.setattr(agent_bridge, "ServerCareBackend", lambda *args, **kwargs: b)
+        monkeypatch.setattr(tool_registry.config, "LIVE_TOOLS", True)
+        if failure == "timeout":
+            monkeypatch.setattr(tool_registry, "DB_TIMEOUT_SECONDS", 0.01)
+        r = relay()
+        first = r._new_client(TARGET, "rules")
+        task = b._medicine_names_task
+        await asyncio.wait_for(entered.wait(), 1)
+        if failure == "close":
+            await r.tools.close()
+            assert task.cancelled()
+        else:
+            await asyncio.wait_for(task, 1)
+            assert b.medicine_names == set()
+            assert r._new_client(TARGET, "next stretch").registry is first.registry
+            assert any(record.levelname == "WARNING" and "medicine name preload failed" in record.message
+                       for record in caplog.records)
+            await r.tools.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.fixture(autouse=True)
 def quiet_events(monkeypatch):
     """Family's event messages (dose_event.schedule) are tests/test_medication_events.py's; here they are stubbed."""
@@ -220,10 +297,11 @@ def camera(monkeypatch):
 
 def test_the_seven_tools_are_registered_with_their_arguments():
     by_name = {tool["name"]: tool["parameters"] for tool in gpt_live_config.TOOLS_SCHEMA}
-    assert len(gpt_live_config.TOOLS_SCHEMA) == 25 and len(set(by_name)) == 25
+    assert len(gpt_live_config.TOOLS_SCHEMA) == 26 and len(set(by_name)) == 26
     assert by_name["play_emotion"]["properties"]["emotion"]["enum"] == list(gpt_live_config.EMOTION_MOVES)
     assert list(by_name["verify_medication"]["properties"]) == ["expected_medication"]
     assert list(by_name["get_weather"]["properties"]) == ["location"]
+    assert list(by_name["recall_memory"]["properties"]) == ["query"]
     assert by_name["dance"]["properties"]["dance"]["enum"] == [*gpt_live_config.DANCES, None]
     assert list(by_name["stop_dance"]["properties"]) == []
     assert list(by_name["describe_view"]["properties"]) == ["question"]
@@ -238,6 +316,7 @@ def test_the_seven_tools_are_registered_with_their_arguments():
         assert set(parameters["required"]) == set(parameters["properties"]), name
         assert parameters["additionalProperties"] is False
     assert set(tool_registry.TIMEOUTS) == set(gpt_live_config.TOOL_NAMES)
+    assert tool_registry.TIMEOUTS["get_weather"] == 6.0
     assert ToolRegistry(Robot(), backend()[0])._handlers.keys() == set(gpt_live_config.TOOL_NAMES)
 
 
@@ -266,6 +345,37 @@ def test_execute_always_answers_an_envelope(monkeypatch):
     assert tool_error == {"ok": False, "tool": "trigger_antenna_emote", "error": "invalid_emote_preset"}
     assert nulls["ok"] and nulls["result"]["state"] == "not_started"   # a strict schema's null is "not given"
     assert timeout == {"ok": False, "tool": "camera", "error": "tool_timeout"}
+
+
+def test_call_due_counts_a_run_while_it_runs_and_for_the_wait_after_it_ends():
+    """Any tool run (a lookup too) is owed an answer while it runs and `wait` seconds after; a run that started before
+    `after` (a name taken for a sound-alike since) is not (live_session.LiveRelay._answer_due)."""
+    async def run():
+        now = [100.0]
+        registry = ToolRegistry(Robot(), backend()[0], monotonic=lambda: now[0])
+        done = asyncio.Event()
+
+        async def get_weather(location=None):
+            await done.wait()
+            return {"place": location}
+        registry._handlers["get_weather"] = get_weather
+        seen = [registry.call_due(now[0], 6.0)]                   # nothing ran yet
+        lookup = asyncio.create_task(registry.execute("get_weather", {"location": "花蓮"}))
+        await asyncio.sleep(0)
+        now[0] = 103.0
+        seen += [registry.call_due(now[0], 6.0), registry.call_due(now[0], 6.0, after=105.0)]
+        now[0] = 100.0 + tool_registry.TIMEOUTS["get_weather"]
+        seen.append(registry.call_due(now[0], 6.0))               # still running, but past its own time limit
+        ended = now[0]
+        done.set()
+        assert (await lookup)["ok"]
+        now[0] = ended + 5.5
+        seen += [registry.call_due(now[0], 6.0), registry.call_due(now[0], 6.0, after=105.0)]
+        now[0] = ended + 6.0
+        seen.append(registry.call_due(now[0], 6.0))
+        return seen
+
+    assert asyncio.run(run()) == [False, True, False, False, True, False, False]
 
 
 def test_argument_validation_of_the_new_tools():
@@ -377,6 +487,160 @@ def test_verify_medication_says_no_match_or_uncertain(now):
 
 # ── medication ──
 
+@pytest.fixture
+def native_visit(monkeypatch):
+    from app.services import demo_medicine, reachy_tasks
+
+    class NativeConn(Conn):
+        task_id = "00000000-0000-0000-0000-000000000021"
+        task_status = "queued"
+        queued_ids = [2]
+
+        locked_status = None
+
+        async def fetch(self, query, *args):
+            if query.startswith("SELECT intk_id, intake_stats, intake_time_stamp FROM intake"):
+                assert args == (7, [2]) and query.endswith("FOR UPDATE")
+                return [{"intk_id": 2, "intake_stats": self.locked_status or self.intakes[2]["intake_stats"],
+                         "intake_time_stamp": self.intakes[2]["intake_time_stamp"]}]
+            return await super().fetch(query, *args)
+
+        async def fetchrow(self, query, *args):
+            if query.startswith("SELECT intk_ids, status, not_before FROM reachy_task"):
+                assert args == (self.task_id,)
+                return {"intk_ids": self.queued_ids, "status": self.task_status, "not_before": None}
+            return await super().fetchrow(query, *args)
+
+        async def execute(self, query, *args):
+            self.executed.append((query, args))
+
+    conn = NativeConn(intakes(), MEDS)
+    calls = []
+    expiry = at(21)
+
+    async def expires(c, user, slot, start):
+        assert c is conn and user == 7 and slot == at(20) and start == at(20, 15)
+        return expiry
+
+    async def enqueue(c, user, slot, ids, reason, until, **kwargs):
+        assert c is conn and user == 7 and slot == at(20)
+        assert reason == "manual" and until == expiry and kwargs == {"at": at(20, 15)}
+        calls.append(("enqueue", list(ids)))
+        return conn.task_id
+
+    async def begin(c, task_id):
+        assert c is conn and task_id == conn.task_id
+        calls.append(("begin", task_id))
+
+    monkeypatch.setattr(reachy_tasks, "manual_expires_at", expires)
+    monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", enqueue)
+    monkeypatch.setattr(demo_medicine, "begin", begin)
+    return backend(conn, native_medication_visit=True)[0], conn, calls
+
+
+@pytest.mark.parametrize("name", [None, "Allegra"])
+def test_companion_medicine_request_queues_native_visit_without_chat_watch_or_intake_record(now, native_visit, name):
+    b, conn, calls = native_visit
+    answer = asyncio.run(b.start_pill_intake_detection(medication_name=name))
+    assert answer["state"] == "medicine_visit_queued" and answer["intk_ids"] == [2]
+    assert calls == [("enqueue", [2]), ("begin", conn.task_id)]
+    assert b._watch is None and conn.executed == [] and conn.intakes == intakes()
+
+
+@pytest.mark.parametrize("status", ["taken", "pending_confirmation", "skipped"])
+def test_companion_request_never_reopens_closed_or_family_pending_dose(now, native_visit, status):
+    b, conn, calls = native_visit
+    conn.intakes[2]["intake_stats"] = status
+    answer = asyncio.run(b.start_pill_intake_detection(medication_name="Allegra"))
+    assert answer["state"] == "not_started" and answer["status"] == status
+    assert calls == [] and conn.executed == [] and conn.intakes[2]["intake_stats"] == status
+
+
+def test_companion_request_with_unknown_medicine_does_not_start_another_dose(now, native_visit):
+    b, conn, calls = native_visit
+    answer = asyncio.run(b.start_pill_intake_detection(medication_name="Unknown medicine"))
+    assert answer["state"] == "not_started" and answer["status"] == "none" and calls == []
+
+
+@pytest.mark.parametrize("name", [None, "Allegra"])
+def test_refused_native_start_preserves_reason_and_allowed_time(native_visit, monkeypatch, name):
+    b, conn, calls = native_visit
+    conn.task_ids = [2]  # this chat is checking the upcoming slot, not the morning dose already taken
+    b.task_id = conn.task_id
+    monkeypatch.setattr(schedule, "current_time", lambda: at(17))
+    answer = asyncio.run(b.start_pill_intake_detection(medication_name=name))
+    assert answer["state"] == "not_started" and answer["status"] == "refused_not_due"
+    assert answer["reason"] == "dose_not_due_yet"
+    assert answer["scheduled_time"] == at(20).isoformat()
+    assert answer["next_allowed_time"] == answer["due_from"] == at(18).isoformat()
+    due = asyncio.run(b.check_medication_due())
+    assert due["doses"][0]["next_allowed_time"] == due["next_allowed_time"] == at(18).isoformat()
+    assert calls == [] and conn.executed == []
+
+
+def test_named_alias_selects_only_that_medicine_even_with_another_due(now, native_visit):
+    b, conn, calls = native_visit
+    conn.meds = {**MEDS, 11: {**MEDS[10], "med_name": "Metformin 二甲雙胍（Glucophage）"}}
+    conn.intakes[3] = {**conn.intakes[2], "med_id": 11}
+    answer = asyncio.run(b.start_pill_intake_detection(medication_name="Allegra"))
+    assert answer["intk_ids"] == [2] and calls[0] == ("enqueue", [2])
+
+
+def test_named_not_due_never_substitutes_another_due_medicine(now, native_visit):
+    b, conn, calls = native_visit
+    conn.meds = {**MEDS, 11: {**MEDS[10], "med_name": "Amlodipine 氨氯地平（Norvasc）"}}
+    conn.intakes[3] = {**conn.intakes[2], "med_id": 11, "intake_time_stamp": at(23)}
+    answer = asyncio.run(b.start_pill_intake_detection(medication_name="氨氯地平"))
+    assert answer["state"] == "not_started" and answer["status"] == "refused_not_due"
+    assert answer["medication_name"] == conn.meds[11]["med_name"]
+    assert answer["next_allowed_time"] == at(21).isoformat() and calls == []
+
+
+def test_companion_request_rechecks_safety_when_enqueuing(now, native_visit, monkeypatch):
+    from app.services import reachy_tasks
+    b, conn, calls = native_visit
+
+    async def refused(*args, **kwargs):
+        error = schedule.DoseRefused("Changed while the request was running", intk_id=2)
+        error.detail = "dose_too_soon"
+        raise error
+
+    monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", refused)
+    answer = asyncio.run(b.start_pill_intake_detection(medication_name="Allegra"))
+    assert answer["state"] == "not_started" and answer["result"] == "refused_too_soon"
+    assert calls == [] and conn.executed == []
+
+
+@pytest.mark.parametrize("status", ["taken", "pending_confirmation"])
+def test_companion_request_rechecks_locked_dose_state_before_queueing(now, native_visit, status):
+    b, conn, calls = native_visit
+    conn.locked_status = status
+    answer = asyncio.run(b.start_pill_intake_detection())
+    assert answer["state"] == "not_started" and answer["status"] == status and calls == []
+
+
+def test_companion_request_for_its_held_dose_uses_existing_retry_handoff(now, native_visit):
+    b, conn, calls = native_visit
+    b.task_id, conn.task_ids, conn.task_status = conn.task_id, [2], "in_progress"
+    answer = asyncio.run(b.start_pill_intake_detection())
+    assert answer["state"] == "medicine_visit_queued" and calls[0] == ("enqueue", [2])
+    assert len(conn.executed) == 1 and "retry_due" in conn.executed[0][0]
+    assert conn.executed[0][1] == (conn.task_id, [2], at(21).isoformat())
+    assert conn.intakes == intakes() and b._watch is None
+
+
+@pytest.mark.parametrize("mismatch", ["dose", "held_task"])
+def test_companion_request_does_not_claim_handoff_when_another_task_holds_the_slot(now, native_visit, mismatch):
+    b, conn, calls = native_visit
+    if mismatch == "dose":
+        conn.queued_ids = [1]
+    else:
+        conn.task_status = "in_progress"
+    with pytest.raises(ToolError, match="medicine_slot_busy"):
+        asyncio.run(b.start_pill_intake_detection())
+    assert calls == [("enqueue", [2])] and conn.executed == []
+
+
 def test_check_medication_due_names_the_slots_dose_judged_by_overdose_protection(now):
     b, _ = backend()
     answer = asyncio.run(b.check_medication_due())
@@ -412,7 +676,8 @@ def test_get_medication_schedule_tomorrow_and_the_medicine_list(now):
     assert tomorrow["time_scope"] == "tomorrow" and tomorrow["date"] == "2026-10-13"
     assert [(d["medication_id"], d["status"], d["scheduled_time"]) for d in tomorrow["doses"]] == [
         ("dose-3", "scheduled", "2026-10-13T08:00:00+08:00")]
-    assert tomorrow["medicines"] == [{"medication_name": "Allegra", "daily_times": ["08:00", "20:00"], "weekdays": None}]
+    assert tomorrow["medicines"] == [{"medication_name": "Allegra", "daily_times": ["08:00", "20:00"],
+                                       "weekdays": None, "schedule_configured": True}]
     today = asyncio.run(b.get_medication_schedule("today"))
     assert [d["medication_id"] for d in today["doses"]] == ["dose-1", "dose-2"]
     assert today["medicines"] == tomorrow["medicines"]
@@ -476,6 +741,56 @@ def test_intake_detection_watches_the_patients_camera_session_for_a_medicine(now
     not_taken = asyncio.run(b.get_pill_intake_result(session_id))
     assert not_taken["result"] == "not_taken" and not_taken["state"] == "timeout"
     assert not_taken["confidence"] == 0.0 and not_taken["seconds_watched"] == 40.0
+
+
+def test_a_watch_counts_as_unreported_until_its_reading_goes_to_family(now, camera):
+    """The chat's end reports such a watch to family as unresolved, so the Reachy card's End conversation waits for it
+    (live_session.LiveRelay.medicine_busy); a watch whose reading went to family no longer holds it."""
+    async def run():
+        clock = [100.0]
+        b, _ = backend(monotonic=lambda: clock[0])
+        registry = ToolRegistry(Robot(), b)
+        assert not registry.watch_unreported()                            # no watch
+        started = await b.start_pill_intake_detection(30, "Allegra")
+        assert registry.watch_unreported()                                # watching: family told nothing yet
+        clock[0] = 140.0
+        assert (await b.get_pill_intake_result(started["session_id"]))["result"] == "not_taken"   # reported
+        assert registry.watching() and not registry.watch_unreported()    # still open; family have its reading
+
+    asyncio.run(run())
+
+
+def test_a_watch_nobody_polls_again_stops_holding_the_end_once_its_window_is_long_over(now, camera, monkeypatch):
+    """GPT-Live's last get_pill_intake_result said still_monitoring, then the patient went quiet and the companion
+    paused GPT-Live: nothing asks for the watch's result again. It holds the Reachy card's End conversation only until
+    WATCH_STALE_GRACE_SECONDS after its window; the chat's end still reports it to family as unresolved (close)."""
+    reports = []
+
+    def schedule(u_id, *, delay=0.0, **fields):
+        reports.append(fields["kind"])
+        future = asyncio.get_running_loop().create_future()
+        future.set_result({"event": fields.get("dedupe"), "video": False, "contacts": 0})
+        return future
+
+    monkeypatch.setattr(tool_registry.dose_event, "schedule", schedule)
+
+    async def run():
+        clock = [100.0]
+        b, _ = backend(monotonic=lambda: clock[0])
+        registry = ToolRegistry(Robot(), b, monotonic=lambda: clock[0])
+        started = await b.start_pill_intake_detection(30, "Allegra")
+        clock[0] = 102.0
+        assert (await b.get_pill_intake_result(started["session_id"]))["result"] == "still_monitoring"
+        clock[0] = 130.0 + tool_registry.WATCH_STALE_GRACE_SECONDS    # the window ended 15 s ago: still held
+        assert registry.watch_unreported()
+        clock[0] += 0.1
+        assert registry.watching() and not registry.watch_unreported()
+        clock[0] = 3700.0                                                 # an hour on: still not held
+        assert not registry.watch_unreported() and reports == []
+        await registry.close()
+        assert reports == ["unresolved"]                                  # family hear of it at the chat's end
+
+    asyncio.run(run())
 
 
 def test_intake_detection_without_a_known_medicine_or_a_camera_session(now, monkeypatch, camera):
@@ -624,8 +939,10 @@ def test_current_emotion_fuses_the_robots_report_with_the_servers_face(camera):
     assert fused["modalities"] == ["face", "speech", "text"]
     assert fused["ser"] == {"status": "ok", "top": "sad", "confidence": 0.7} and fused["ter"] == {"status": "stale"}
     assert fused["fer"]["server"]["top"] == "sad" and fused["fer"]["robot"] == {"status": "scored"}
-    assert face_only["source"] == "server_face" and face_only["modalities"] == ["face"]
+    assert face_only["source"] == "server_multimodal" and face_only["modalities"] == ["face"]
     assert face_only["fused"]["used"] == {"face": 1.0} and face_only["ser"] == {"status": "robot_unavailable"}
+    assert face_only["fused"]["top"] == "sad" and face_only["fused"]["confidence"] == 0.7
+    assert face_only["voice"] is None and face_only["words"] is None           # no live relay behind this backend
 
 
 def test_current_emotion_without_a_face_or_a_robot_is_unavailable(camera):
@@ -635,8 +952,109 @@ def test_current_emotion_without_a_face_or_a_robot_is_unavailable(camera):
     assert answer["fer"]["server"]["reason"] == "no_uncovered_face_lately"
     camera.emotion_samples = [(40.0, {"happy": 0.8, "sad": 0.2}, False, "server")]
     mean = asyncio.run(b.get_current_emotion({"available": False, "error": "no_emotion_engine"}))
-    assert mean["source"] == "server_face" and mean["fused"]["top"] == "happy"
-    assert mean["fer"]["server"]["basis"] == "mean_last_30s"
+    assert mean["source"] == "server_multimodal" and mean["fused"]["top"] == "happy"
+    assert mean["fer"]["server"]["basis"] == "mean_last_30s" and mean["fer"]["server"]["samples"] == 1
+
+
+WEAK_SAD = {"sad": 0.46, "neutral": 0.40, "happy": 0.04, "fear": 0.03, "angry": 0.03, "surprise": 0.02, "disgust": 0.02}
+SAD_VOICE = {"probs": {"sad": 0.6, "worried": 0.0, "happy": 0.0, "angry": 0.0, "neutral": 0.4, "other": 0.0},
+             "top": "sad", "confidence": 0.6, "seconds": 2.0, "snr_db": 25.0, "at": 47.0, "utterance": 3}
+
+
+def test_without_the_robots_report_the_server_pools_its_face_voice_and_words(camera):
+    """16 Nov 2026: the robot's voice and text models never run in a chat, so the tool's answer was the face alone;
+    now the server's own voice reading and the patient's words join it (affect.fuse), source server_multimodal."""
+    camera.emotion_samples = [(40.0 + i, WEAK_SAD, False, "server") for i in range(10)]   # 10 uncovered faces
+    b, _ = backend(monotonic=lambda: 50.0)
+    context = {"voice": SAD_VOICE, "voice_age": 3.0, "words": None, "words_age": None}
+    b.mood_context = lambda: context
+    pooled = asyncio.run(b.get_current_emotion(None))
+    assert pooled["available"] and pooled["source"] == "server_multimodal"
+    assert pooled["modalities"] == ["face", "voice"] and pooled["fused"]["used"] == {"face": 0.625, "voice": 0.375}
+    assert pooled["fused"]["top"] == "sad" and pooled["fused"]["confidence"] > 0.5      # weak face + voice agree
+    assert pooled["voice"] == {"top": "sad", "confidence": 0.6, "probs": SAD_VOICE["probs"], "seconds": 2.0,
+                               "snr_db": 25.0}
+    assert pooled["ser"] == {"status": "robot_unavailable"}
+
+    context.update(voice_age=40.0)                                  # an old reading: the face alone again
+    alone = asyncio.run(b.get_current_emotion(None))
+    assert alone["modalities"] == ["face"] and alone["fused"]["top"] == "neutral" and alone["voice"] is None
+    assert alone["fused"]["confidence"] is None and alone["fused"]["probabilities"] is None   # nothing clear
+
+    context.update(words="happy", words_age=5.0)                    # what they just said decides
+    said = asyncio.run(b.get_current_emotion(None))
+    assert said["modalities"] == ["words"] and said["fused"]["top"] == "happy" and said["words"] == "happy"
+
+    camera.emotion_samples = []
+    context.update(words=None, voice_age=3.0)
+    voice_only = asyncio.run(b.get_current_emotion(None))        # no face lately: the voice alone
+    assert voice_only["available"] is False and voice_only["fused"] is None   # never a fused reading alone
+    assert voice_only["modalities"] == [] and voice_only["source"] is None
+    assert voice_only["voice"]["top"] == "sad"                       # the reading itself is still given
+
+    b.mood_context = lambda: (_ for _ in ()).throw(RuntimeError("relay gone"))
+    assert asyncio.run(b.get_current_emotion(None))["available"] is False   # a failing relay never fails the tool
+
+
+PLAIN = {"neutral": 0.85, "happy": 0.05, "sad": 0.04, "fear": 0.02, "angry": 0.02, "surprise": 0.01, "disgust": 0.01}
+
+
+def test_the_fused_block_never_contradicts_itself(camera):
+    """Review of 16 Nov 2026: a neutral verdict came with its confidence taken from P(neutral) beside probabilities
+    that showed sad. A plain face of 3 samples beside a voice read sad at 0.93 pools to sad 0.71, which the face
+    contradicts (affect.fuse): the block says neutral with no confidence and no probabilities, never sad."""
+    camera.emotion_samples = [(45.0 + i, PLAIN, False, "server") for i in range(3)]
+    b, _ = backend(monotonic=lambda: 50.0)
+    loud_sad = {**SAD_VOICE, "probs": {**SAD_VOICE["probs"], "sad": 0.93, "neutral": 0.07}, "confidence": 0.93}
+    b.mood_context = lambda: {"voice": loud_sad, "voice_age": 2.0, "words": None, "words_age": None}
+    answer = asyncio.run(b.get_current_emotion(None))
+    assert answer["available"] and answer["modalities"] == ["face", "voice"]
+    fused = answer["fused"]
+    assert (fused["top"], fused["confidence"], fused["probabilities"]) == ("neutral", None, None)
+    assert fused["used"] == {"face": 0.333, "voice": 0.667}          # what was pooled is still said
+    plain = asyncio.run(backend(monotonic=lambda: 50.0)[0].get_current_emotion(None))   # the plain face alone
+    assert plain["fused"]["top"] == "neutral" and plain["fused"]["confidence"] is None
+    camera.emotion_samples = [(45.0 + i, WEAK_SAD, False, "server") for i in range(10)]
+    agreed = asyncio.run(b.get_current_emotion(None))                 # a clear verdict keeps its numbers
+    top = agreed["fused"]["top"]
+    assert top == "sad" and agreed["fused"]["confidence"] == agreed["fused"]["probabilities"][top]
+    assert max(agreed["fused"]["probabilities"], key=agreed["fused"]["probabilities"].get) == top
+
+
+def test_family_mood_lines_from_gpt_live_keep_the_reliable_face_rule(camera):
+    """Review of 16 Nov 2026: GPT-Live's dose events to family (a label check, a watch, a record's request, a refusal,
+    a chat ended mid-watch) carried a bare {top, confidence} of the latest single frame, which dose_report.emotion_note
+    took as it was. They now carry the face as a robot dose's is read (dose_emotion.face_reading over the last
+    EMOTION_RECENT_SECONDS), so its rule applies: at least 4 uncovered faces, a clear top, the mouth mostly
+    uncovered."""
+    from app.services import dose_report
+
+    sad = {"sad": 0.6, "neutral": 0.4}
+    camera.emotion = {"detected": True, "emotion_type": "Sad", "emotion_score": 0.6, "probabilities": sad,
+                      "error": None, "source": "server"}                 # the latest frame: sad
+    camera.emotion_samples = [(48.0, sad, False, "server"), (49.0, sad, False, "server")]   # 2 faces in 30 s
+    b, _ = backend(monotonic=lambda: 50.0)
+    few = b._emotion_now()
+    assert (few["top"], few["basis_samples"], few["uncertain"]) == ("sad", 2, True)
+    assert dose_report.emotion_note(dose_report.family_face({"emotion": few})) is None   # no line on 2 faces
+    camera.emotion_samples += [(44.0 + i, sad, False, "server") for i in range(4)]
+    enough = b._emotion_now()
+    assert (enough["basis_samples"], enough["uncertain"], enough["mostly_occluded"]) == (6, False, False)
+    assert dose_report.emotion_note(enough)[0] == "😟 情緒：鏡頭判斷當時看起來難過（可能性 60%），請多關心"
+    camera.emotion_samples = [(44.0 + i, sad, True, "server") for i in range(6)]   # the hand over the mouth
+    covered = b._emotion_now()
+    assert covered["mostly_occluded"] is True and dose_report.emotion_note(covered) is None
+    camera.emotion_samples = [(10.0 + i, sad, False, "server") for i in range(6)]  # all older than 30 s
+    assert b._emotion_now() is None
+
+
+def test_the_robots_report_still_wins_when_it_has_one(camera):
+    camera.emotion_samples = [(40.0 + i, WEAK_SAD, False, "server") for i in range(10)]
+    b, _ = backend(monotonic=lambda: 50.0)
+    b.mood_context = lambda: {"voice": SAD_VOICE, "voice_age": 3.0, "words": "happy", "words_age": 1.0}
+    answer = asyncio.run(b.get_current_emotion(ROBOT_REPORT))
+    assert answer["source"] == "robot_multimodal" and answer["fused"] == ROBOT_REPORT["fused"]
+    assert answer["voice"] is None and answer["words"] is None
 
 
 # ── memory, family, emergency ──
@@ -702,8 +1120,8 @@ def test_notify_family_goes_through_the_outbox_to_the_databases_contacts(monkeyp
     assert new == {"queued": True, "contacts": 2, "severity": "high", "urgency": "high", "reason": "mood",
                    "recipients": "verified_family_contacts", "failure": None}
     assert old["severity"] == "low" and old["reason"] is None
-    assert queued == [(7, "live_agent_note", 0, [{"type": "text", "text": "🤖 Reachy（mood）：阿嬤今天心情低落"}], None),
-                      (7, "live_agent_note", 1, [{"type": "text", "text": "🤖 Reachy：阿嬤今天心情不錯"}], None)]
+    assert queued == [(7, "live_agent_note", 0, [{"type": "text", "text": "🤖 小慈（mood）：阿嬤今天心情低落"}], None),
+                      (7, "live_agent_note", 1, [{"type": "text", "text": "🤖 小慈：阿嬤今天心情不錯"}], None)]
 
 
 def test_emergency_alert_raises_the_safety_alert_and_the_attention_gesture(monkeypatch):
@@ -854,6 +1272,149 @@ def test_describe_view_and_the_label_readers_refuse_when_cloud_vision_is_off(now
     assert asyncio.run(b.verify_medication(b"jpeg", "Allegra"))["reason"] == "vision_off"
     assert asyncio.run(b.identify_medicine(b"jpeg", None))["reason"] == "vision_off"
     assert ocr.prompts == [] and ocr.images == []
+
+
+class FrameRobot(Robot):
+    """A robot whose frames are real JPEGs, so the vision model's call can decode them."""
+
+    async def capture_jpeg(self):
+        self.frames += 1
+        return _jpeg(), {"width": 64, "height": 48, "captured_at": 1.0}
+
+
+def test_describe_view_is_one_step_it_takes_its_own_frame(now):
+    # 16 Nov 2026 22:54: 「你看我穿什麼衣服」 made the backend call camera (203 ms), then describe_view about 2 s later.
+    # describe_view alone takes the frame itself, through camera() as the camera tool does
+    ocr = VisionOCR({"description": "一位穿紅色外套的人。", "answer": "紅色外套", "people_visible": 1})
+    b, _ = backend(ocr=ocr)
+    robot, clock = FrameRobot(), [100.0]
+
+    async def run():
+        registry = ToolRegistry(robot, b, clock=lambda: clock[0])
+        first = await registry.execute("describe_view", {"question": "你看我穿什麼衣服"})
+        clock[0] += tool_registry.FRAME_FRESHNESS_SECONDS + 0.1
+        second = await registry.execute("describe_view", {"question": "那現在呢"})
+        shot = await registry.execute("camera", {})
+        third = await registry.execute("describe_view", {"question": "你看這個"})
+        return first, second, shot, third
+
+    first, second, shot, third = asyncio.run(run())
+    assert first["ok"] and first["result"]["available"] and first["result"]["answer"] == "紅色外套"
+    assert first["result"]["frame_id"]
+    assert second["result"]["frame_id"] != first["result"]["frame_id"]   # a stale frame is taken again
+    assert third["result"]["frame_id"] == shot["result"]["frame_id"]     # a fresh camera frame is used as it is
+    assert robot.frames == 3 and [prompt[1] for prompt in ocr.prompts] == [(48, 64, 3)] * 3
+
+
+def test_describe_view_refuses_as_the_camera_does(now, monkeypatch):
+    """The look's frame comes the camera tool's way, over the chat's robot link (agent_bridge.RelayRobotLink), whose
+    chat the relay's consent checks hold: what stops the camera stops the look with the same error, before any vision
+    call; and with the cloud vision off the frame never reaches the vision model."""
+    from app.services.agent_bridge import RelayRobotLink
+    ocr = VisionOCR({"description": "x", "answer": "y", "people_visible": 0})
+
+    async def refused():
+        """The robot answers the frame request with its error (no camera)."""
+        async def send(message):
+            link.answer({"type": "frame", "request_id": message["request_id"], "error": "no_camera"})
+        link = RelayRobotLink(send)
+        registry = ToolRegistry(link, backend(ocr=ocr)[0], clock=lambda: 100.0)
+        return (await registry.execute("camera", {}),
+                await registry.execute("describe_view", {"question": "你看我穿什麼衣服"}))
+
+    async def withdrawn():
+        """The chat ends while the frame request waits (robot or check-in consent withdrawn, access_withdrawn): the
+        relay closes the link (live_session: tools.robot.close())."""
+        sent = []
+
+        async def send(message):
+            sent.append(message["type"])
+        link = RelayRobotLink(send)
+        registry = ToolRegistry(link, backend(ocr=ocr)[0], clock=lambda: 100.0)
+        answers = []
+        for name, args in (("camera", {}), ("describe_view", {"question": "你看這個"})):
+            call = asyncio.ensure_future(registry.execute(name, args))
+            while len(sent) < len(answers) + 1:
+                await asyncio.sleep(0)
+            link.close()
+            answers.append(await call)
+        return sent, answers
+
+    camera, look = asyncio.run(refused())
+    assert camera == {"ok": False, "tool": "camera", "error": "camera_failed: no_camera"}
+    assert look == {"ok": False, "tool": "describe_view", "error": "camera_failed: no_camera"}
+    sent, (camera, look) = asyncio.run(withdrawn())
+    assert sent == ["camera", "camera"]   # the look asked the robot for its frame exactly as the camera tool does
+    assert camera == {"ok": False, "tool": "camera", "error": "robot_gone"}
+    assert look == {"ok": False, "tool": "describe_view", "error": "robot_gone"}
+    assert ocr.prompts == []
+
+    monkeypatch.setattr(tool_registry.config, "LIVE_VISION_CLOUD", False)
+
+    async def vision_off():
+        return await ToolRegistry(FrameRobot(), backend(ocr=ocr)[0], clock=lambda: 100.0).execute(
+            "describe_view", {"question": "你看到什麼"})
+    answer = asyncio.run(vision_off())
+    assert answer["ok"] and answer["result"]["available"] is False and answer["result"]["reason"] == "vision_off"
+    assert answer["result"]["description"] is None and answer["result"]["answer"] is None
+    assert ocr.prompts == [] and ocr.images == []
+
+
+def test_the_instructions_send_a_look_straight_to_describe_view():
+    # The backend asked for camera first because its instructions said so ("camera() first", and the camera tool's
+    # "Use it before any visual question"); a look is now one describe_view call
+    text = gpt_live_config.BACKEND_INSTRUCTION
+    words = " ".join(text.split())
+    assert "camera() first, then" not in words and "Use it before any visual question" not in words
+    sees = words[words.index("WHAT REACHY SEES"):words.index("MEDICATION DUE")]
+    for question in ('"what do you see"', '"what am I wearing"', '"look at this"', '"Can you see me?"'):
+        assert question in sees
+    assert "describe_view takes its own fresh camera frame, so call it directly, never camera() first" in sees
+    assert "use it only when the patient asks whether Reachy's camera works" in sees
+    identify = words[words.index("MEDICINE IDENTIFICATION"):words.index("WHAT REACHY SEES")]
+    assert "no camera() call before it" in identify
+    tools = {tool["name"]: tool["description"] for tool in gpt_live_config.TOOLS_SCHEMA}
+    assert "never call this before them" in tools["camera"] and "before any visual question" not in tools["camera"]
+    assert "Take a fresh camera frame itself" in tools["describe_view"]
+    assert "no camera call before it" in tools["describe_view"] and "look at this" in tools["describe_view"]
+    assert "no camera call first" in tools["identify_medicine"]
+    zh, en = gpt_live_config.live_tool_note("zh-TW"), gpt_live_config.live_tool_note("en")
+    assert "你看這個" in zh and "看一次就好" in zh and "不要叫後端先拍照" in zh and "用相機看" not in zh
+    assert "one look, which takes its own photo" in en and '"look at this"' in en and "goes to the camera" not in en
+
+
+def test_a_medicine_in_view_is_identify_medicines_never_named_by_a_look():
+    # Review of 17 Nov 2026: GPT-Live's note named describe_view for "look at this" and "what are they holding", so
+    # its request could send a held medicine box to the look (no match against the patient's medicines, no
+    # prescription caveat). The note names no tool and sends "which medicine is this?" to the backend's medicine identification,
+    # and the backend's instructions keep that with identify_medicine whatever the request says
+    zh, en = gpt_live_config.live_tool_note("zh-TW"), gpt_live_config.live_tool_note("en")
+    assert "describe_view" not in zh and "describe_view" not in en
+    assert "「你看這是什麼藥」" in zh and "交給後端認藥" in zh
+    assert '"what medicine is this?"' in en and "goes to the backend to identify the medicine" in en
+    words = " ".join(gpt_live_config.BACKEND_INSTRUCTION.split())
+    sees = words[words.index("WHAT REACHY SEES"):words.index("MEDICATION DUE")]
+    assert ("Whatever the Live model's request says, a question about which medicine is in view" in sees
+            and "goes to identify_medicine (MEDICINE IDENTIFICATION), never to describe_view" in sees)
+    tools = {tool["name"]: tool["description"] for tool in gpt_live_config.TOOLS_SCHEMA}
+    assert "use identify_medicine or verify_medication" in tools["describe_view"]
+
+
+def test_the_looks_answer_reads_out_no_names_or_labels_either(now):
+    # Review of 17 Nov 2026: the vision prompt kept names and identity guesses out of "description" only, while
+    # "answer" (spoken, and sent on to the backend) could read a held pharmacy bag's 「王小明的藥袋，台大醫院」.
+    # Both keys now follow the label readers' limit (_read_labels keeps medicine names only; the look not even those)
+    ocr = VisionOCR({"description": "一個人拿著一個藥袋。", "answer": "一個藥袋", "people_visible": 1})
+    b, _ = backend(ocr=ocr)
+    answer = asyncio.run(b.describe_view(_jpeg(), "你看這個"))
+    assert answer["available"] and answer["answer"] == "一個藥袋"
+    prompt = ocr.prompts[0][0]
+    rules = prompt[prompt.index("In both"):prompt.index("The question:")]
+    assert 'In both "description" and "answer": no names, no guesses about identity, age or health' in rules
+    for item in ("a person's name", "an ID number", "an address", "a phone number", "a hospital, clinic or pharmacy",
+                 "a diagnosis", "a medicine name printed or written in view", "「一個藥袋」", "「一盒藥」"):
+        assert item in rules
+    assert prompt.endswith("The question: 你看這個")
 
 
 # ── the time, web search and reminders (14 Oct 2026) ──

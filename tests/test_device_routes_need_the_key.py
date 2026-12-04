@@ -43,7 +43,7 @@ def test_every_device_http_route_checks_the_robot_key():
 
 def test_every_device_websocket_checks_the_robot_key_before_anything_else():
     routes = _device_routes(WebSocketRoute)
-    assert [route.path for route in routes] == ["/api/device/conversations/live"]
+    assert [route.path for route in routes] == ["/api/device/conversations/live", "/api/device/call"]   # + family call
     for route in routes:
         source = inspect.getsource(route.endpoint)
         check = source.index("await get_device_ws(websocket)")

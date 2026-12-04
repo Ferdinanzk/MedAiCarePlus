@@ -120,18 +120,25 @@ def test_stale_candidate_expires_on_landmark_request_without_vision(monkeypatch)
     asyncio.run(scenario())
 
 
-def test_owned_observations_reject_bystander_ambiguity_and_hand_saturation():
+def test_owned_observations_handle_a_crowd_a_twin_pose_and_a_second_body_over_the_face():
+    """3 Nov 2026: the rule no longer refuses a frame for being crowded (4 poses, 8 hands), and a pose a hair
+    from the patient's is the patient seen twice. A second body with its nose in the face box as near its
+    centre as the patient's still can't be told apart: the face is kept and no hand is owned."""
     packet = _packet(1)
-    target = packet["faces"][0]["box"]
-    bystander_pose = {
-        "nose": [0.31, 0.31],
-        "shoulders": [[0.2, 0.5], [0.4, 0.5]],
-        "wrists": [],
-    }
-    assert select_owned_observations(
-        packet["faces"], packet["poses"] + [bystander_pose], [], target) is None
-    assert select_owned_observations(
-        packet["faces"], packet["poses"], [_hand() for _ in range(8)], target) is None
+    faces, target = packet["faces"], packet["faces"][0]["box"]          # box [0.1, 0.1, 0.4, 0.4], centre (0.3, 0.3)
+    patient = {"nose": [0.3, 0.3], "shoulders": [[0.2, 0.5], [0.4, 0.5]], "wrists": [[0.3, 0.6, 0.9]]}
+    hand = [[0.3, 0.6]] * 13
+    twin = {"nose": [0.31, 0.31], "shoulders": [[0.22, 0.5], [0.38, 0.5]], "wrists": []}
+    selected = select_owned_observations(faces, [patient, twin], [hand], target)
+    assert selected is not None and selected["hands"] == [hand]
+    crowd = [{"nose": [0.9, 0.9], "shoulders": [[0.8, 0.95], [1.0, 0.95]], "wrists": [[0.9, 0.99, 0.9]]}] * 3
+    many = [[[0.9, 0.99]] * 13] * 7
+    selected = select_owned_observations(faces, [patient] + crowd, [hand] + many, target)
+    assert selected is not None and selected["hands"] == [hand]
+    near = dict(patient, nose=[0.24, 0.3])
+    far = {"nose": [0.36, 0.3], "shoulders": [[0.5, 0.7], [0.7, 0.7]], "wrists": [[0.3, 0.6, 0.9]]}
+    selected, reason = select_owned_observations(faces, [near, far], [hand], target, explain=True)
+    assert selected is not None and selected["hands"] == [] and reason == "two_bodies"
 
 
 def test_candidate_requires_fresh_identity_match_before_commit(monkeypatch):
@@ -254,3 +261,113 @@ def test_manual_status_correction_retires_monitor_event(monkeypatch):
     # Undoing the taken dose puts back exactly what it removed (half a tablet here).
     restore = next(args for query, args in conn.executed if "pills_remaining=pills_remaining+" in query)
     assert restore == (4, Decimal("0.50"))
+
+
+def test_stranger_proof_is_one_usable_face_that_is_not_the_patient(monkeypatch):
+    """30 Nov 2026: an unknown face counts too (the user: on mismatch say the not-the-patient line); still exactly one
+    face, no error, no crowd, at least the size floor."""
+    from app.services import monitor_service as service
+    monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
+    monkeypatch.setattr(service.EmotionService, "get_instance", classmethod(lambda cls: _Emotion()))
+    other = {"label": "someone_else", "distance": .2, "box": [10, 10, 40, 40]}
+    patient = dict(other, label="pearl")
+
+    async def scenario():
+        registry = MonitorRegistry()
+        # Each case uses a fresh session: test the field without changing today's status semantics.
+        cases = [
+            ([other], None, False, True, "mismatch"),
+            ([dict(other, label="Unknown")], None, False, True, "mismatch"),
+            ([dict(other, distance=.31)], None, False, True, "mismatch"),
+            ([dict(other, distance=float("nan"))], None, False, True, "mismatch"),
+            ([dict(other, distance=None)], None, False, True, "mismatch"),
+            ([dict(other, box=[10, 10, 6, 40])], None, False, False, "mismatch"),
+            ([dict(other, box=[10, 10, 40, 6])], None, False, False, "mismatch"),
+            ([other], "recognition failed", False, False, "mismatch"),
+            ([other], None, True, False, "mismatch"),
+            ([], None, True, False, "searching"),
+            ([patient, patient], None, False, False, "mismatch"),
+            ([other, dict(other, label="third_person")], None, False, False, "mismatch"),
+            ([patient], None, False, False, "verifying"),
+            ([patient, other], None, False, False, "verifying"),
+        ]
+        for i, (faces, error, saturated, stranger, status) in enumerate(cases):
+            class Faces:
+                def identify_faces(self, frame):
+                    return {"faces": faces, "error": error, "saturated": saturated}
+            monkeypatch.setattr(service.FaceRecognitionService, "get_instance", classmethod(lambda cls: Faces()))
+            state = registry.start(100 + i, 200 + i, "Pearl", "Pearl")
+            await registry.landmarks(state, _packet(1))
+            result = await registry.vision(state, 1, _jpeg(), lambda *_: None)
+            assert result["identity_status"] == status, i
+            assert result["stranger_frame_seq"] == (1 if stranger else None), i
+    asyncio.run(scenario())
+
+
+def test_stranger_proof_tracks_recognition_not_new_landmarks_and_expires(monkeypatch):
+    from app.services import monitor_service as service
+    monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
+    faces = [{"label": "someone_else", "distance": .2, "box": [10, 10, 40, 40]}]
+    class Faces:
+        def identify_faces(self, frame):
+            return {"faces": faces, "error": None, "saturated": False}
+    monkeypatch.setattr(service.FaceRecognitionService, "get_instance", classmethod(lambda cls: Faces()))
+
+    async def scenario():
+        registry = MonitorRegistry()
+        state = registry.start(7, 11, "Pearl", "Pearl")
+        await registry.landmarks(state, _packet(1))
+        result = await registry.vision(state, 1, _jpeg(), lambda *_: None)
+        assert result["stranger_frame_seq"] == 1
+        await registry.landmarks(state, _packet(2))
+        assert state.public()["frame_seq"] == 2
+        assert state.public()["stranger_frame_seq"] == 1
+        state.stranger_at -= 2
+        assert state.public()["stranger_frame_seq"] is None
+        # Slow recognition cannot refresh an old captured frame's evidence.
+        state.packet_times[2] -= 2
+        assert (await registry.vision(state, 2, _jpeg(), lambda *_: None))["stranger_frame_seq"] is None
+        await registry.landmarks(state, _packet(3))
+        assert (await registry.vision(state, 3, _jpeg(), lambda *_: None))["stranger_frame_seq"] == 3
+        faces[:] = [dict(faces[0], label="Unknown")]   # 30 Nov 2026: an unknown face counts as not the patient
+        await registry.landmarks(state, _packet(4))
+        result = await registry.vision(state, 4, _jpeg(), lambda *_: None)
+        assert result["identity_status"] == "mismatch" and result["stranger_frame_seq"] == 4
+        faces[:] = [dict(faces[0], box=[10, 10, 6, 6])]   # too small to judge: nothing
+        await registry.landmarks(state, _packet(5))
+        result = await registry.vision(state, 5, _jpeg(), lambda *_: None)
+        assert result["identity_status"] == "mismatch" and result["stranger_frame_seq"] is None
+    asyncio.run(scenario())
+
+
+def test_robot_sessions_log_why_a_face_that_is_not_the_patient_counts_or_not(monkeypatch, caplog):
+    """30 Nov 2026 diagnostic: for a robot session, a numbers-only line on the size and the face check's delay; never
+    a name, and never for a browser session."""
+    from app.services import monitor_service as service
+    monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
+    faces = [{"label": "Unknown", "distance": .5, "box": [10, 10, 40, 40]}]
+    class Faces:
+        def identify_faces(self, frame):
+            return {"faces": faces, "error": None, "saturated": False}
+    monkeypatch.setattr(service.FaceRecognitionService, "get_instance", classmethod(lambda cls: Faces()))
+
+    async def scenario():
+        registry = MonitorRegistry()
+        robot = registry.start(7, 11, "Pearl", "Pearl", client_type="reachy")
+        await registry.landmarks(robot, _packet(1))
+        await registry.vision(robot, 1, _jpeg(), lambda *_: None)
+        robot.stranger_logged_at = float("-inf")                       # past the once-a-second limit
+        faces[:] = [dict(faces[0], box=[10, 10, 6, 6])]
+        await registry.landmarks(robot, _packet(2))
+        await registry.vision(robot, 2, _jpeg(), lambda *_: None)
+        browser = registry.start(8, 12, "Pearl", "Pearl")
+        await registry.landmarks(browser, _packet(1))
+        await registry.vision(browser, 1, _jpeg(), lambda *_: None)
+
+    with caplog.at_level("INFO", logger="app.services.monitor_service"):
+        asyncio.run(scenario())
+    lines = [record.getMessage() for record in caplog.records if "not the patient" in record.getMessage()]
+    assert len(lines) == 2
+    assert "40x40 px of 100x100 (floor 7x7)" in lines[0] and lines[0].endswith("counted=yes")
+    assert "6x6 px" in lines[1] and lines[1].endswith("counted=no (too small)")
+    assert "Unknown" not in " ".join(lines) and "Pearl" not in " ".join(lines)

@@ -1,0 +1,40 @@
+[
+  {
+    "name": "【示範】Metformin 二甲雙胍（Glucophage）",
+    "dosage": "500 mg（產品規格範例）",
+    "total_pills": 0,
+    "instructions": "示範說明：隨餐或餐後服用，以減少腸胃不適。此為一般產品資訊，不是您的個人處方。",
+    "pill_description": "此 Glucophage 500 mg 品項範例：白色圓形、凸面膜衣錠，刻有 GL 500。不同廠牌或地區的外觀可能不同，不能只憑顏色或形狀認藥。",
+    "warning": "僅供對話示範，非個人處方；實際服法依醫師處方與藥袋。",
+    "is_active": true,
+    "dose_form": "solid_oral",
+    "schedule_time": {"morning": false, "noon": false, "night": false, "bedtime": false, "before_meals": false, "after_meals": true, "custom_times": []},
+    "prescription_meta": {
+      "demo": "diabetes-bp-20261122",
+      "demo_key": "metformin-glucophage-500",
+      "clinical_uses": "示範用途：治療第2型糖尿病，幫助控制血糖。這不代表使用者已被診斷為糖尿病。",
+      "meal_timing": "with_or_after_food",
+      "sources": ["https://www.medicines.org.uk/emc/product/987/smpc"],
+      "example_questions": ["這個藥是飯前吃還是飯後吃？", "這是哪一種藥？", "為什麼要吃這個藥？"]
+    }
+  },
+  {
+    "name": "【示範】Amlodipine 氨氯地平（Norvasc 外觀範例）",
+    "dosage": "5 mg（產品規格範例）",
+    "total_pills": 0,
+    "instructions": "示範說明：飯前或飯後都可以，食物不影響服用。此為一般產品資訊，不是您的個人處方。",
+    "pill_description": "此 Norvasc 5 mg 外觀範例：白色長八角形錠，一面有 NORVASC 和 5，另一面空白。不同廠牌或地區的外觀可能不同，不能只憑顏色或形狀認藥。",
+    "warning": "僅供對話示範，非個人處方；實際服法依醫師處方與藥袋。",
+    "is_active": true,
+    "dose_form": "solid_oral",
+    "schedule_time": {"morning": false, "noon": false, "night": false, "bedtime": false, "before_meals": false, "after_meals": false, "custom_times": []},
+    "prescription_meta": {
+      "demo": "diabetes-bp-20261122",
+      "demo_key": "amlodipine-norvasc-5",
+      "clinical_uses": "示範用途：治療高血壓，幫助血管放鬆、降低血壓。這不代表使用者已被診斷為高血壓。",
+      "meal_timing": "with_or_without_food",
+      "sources": ["https://labeling.pfizer.com/ShowLabeling.aspx?id=794", "https://medlineplus.gov/druginfo/meds/a692044.html"],
+      "example_questions": ["這個藥是飯前吃還是飯後吃？", "這是哪一種藥？", "為什麼要吃這個藥？"]
+    }
+  }
+]

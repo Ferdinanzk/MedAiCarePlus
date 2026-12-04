@@ -64,6 +64,8 @@ class FakeConn:
     async def fetchval(self, query, *args):
         if "FROM family_contacts" in query:
             return 0   # contacts that can receive family alerts
+        if "FROM conversation c JOIN reachy_task t" in query:
+            return None   # no check-in chat running (api_reachy.RUNNING_CHAT_SQL)
         raise AssertionError(query)
 
     async def execute(self, query, *args):

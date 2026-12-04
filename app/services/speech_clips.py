@@ -131,7 +131,8 @@ def _render_wav(text: str, voice: str, api_key: str) -> bytes:
 async def _render(clip: _Clip, api_key: str) -> bytes | None:
     started = time.monotonic()
     try:
-        data = await asyncio.get_running_loop().run_in_executor(_pool, _render_wav, clip.text, clip.voice, api_key)
+        spoken = conversation.spell_hotlines(clip.text, clip.language)   # 119 read as 一一九, not yāo-yāo-jiǔ
+        data = await asyncio.get_running_loop().run_in_executor(_pool, _render_wav, spoken, clip.voice, api_key)
     except Exception as error:
         log.warning("speech clip (%s, %d characters) could not be rendered (%s)", clip.language, len(clip.text),
                     voice_lines._reason(error))

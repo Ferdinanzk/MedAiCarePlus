@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Pill, Smile, TrendingUp, Calendar, Flame, Loader2, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Pill, Smile, TrendingUp, Calendar, Flame, Loader2, ChevronLeft, ChevronRight, ChevronDown } from 'lucide-react';
 import DoseEmotionChip from '../components/DoseEmotionChip';
+import TakenDoseDetails from '../components/TakenDoseDetails';
 import type { DoseEmotion } from '../lib/dose-emotion';
 
 function getAuthHeaders(): Record<string, string> {
@@ -89,6 +90,7 @@ export default function History() {
   const [summary, setSummary] = useState<Summary | null>(null);
   const [emotions, setEmotions] = useState<EmotionRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [openDose, setOpenDose] = useState<number | null>(null);
 
   const start = range === 'custom' ? customStart : daysAgo(Number(range) - 1);
   const end = range === 'custom' ? customEnd : isoDay(new Date());
@@ -249,7 +251,7 @@ export default function History() {
                     return (
                       <div
                         key={item.id}
-                        className="flex items-center gap-3 p-4 bg-white rounded-xl border border-gray-100 shadow-sm"
+                        className="flex flex-wrap items-center gap-3 p-4 bg-white rounded-xl border border-gray-100 shadow-sm"
                       >
                         <div className={`w-2 h-2 rounded-full shrink-0 ${style.dot}`} />
                         <div className="flex-1 min-w-0">
@@ -267,9 +269,26 @@ export default function History() {
                           </span>
                           {item.emotion?.dominant && (
                             <DoseEmotionChip dominant={item.emotion.dominant} score={item.emotion.score}
-                              occluded={item.emotion.mostly_occluded} uncertain={item.emotion.uncertain} />
+                              occluded={item.emotion.mostly_occluded} uncertain={item.emotion.uncertain}
+                              notTaken={item.emotion.not_taken} />
+                          )}
+                          {item.status === 'taken' && (
+                            <button
+                              onClick={() => setOpenDose(openDose === item.id ? null : item.id)}
+                              aria-expanded={openDose === item.id}
+                              aria-controls={`dose-details-${item.id}`}
+                              className="flex items-center gap-1 px-2 py-1 text-sm font-medium text-[#0057B8] hover:text-[#003D82]"
+                            >
+                              {openDose === item.id ? t('doseDetails.hide') : t('doseDetails.show')}
+                              <ChevronDown className={`w-4 h-4 transition-transform ${openDose === item.id ? 'rotate-180' : ''}`} aria-hidden="true" />
+                            </button>
                           )}
                         </div>
+                        {item.status === 'taken' && openDose === item.id && (
+                          <div id={`dose-details-${item.id}`} className="basis-full border-t border-gray-100 pt-3">
+                            <TakenDoseDetails intakeId={item.id} />
+                          </div>
+                        )}
                       </div>
                     );
                   })}

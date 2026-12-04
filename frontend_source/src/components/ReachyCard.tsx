@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BellRing, Bot, Copy, Loader2, MessageCircle, Mic, MicOff, Pill } from 'lucide-react';
+import { BellRing, Bot, Copy, Loader2, MessageCircle, MessageCircleOff, Mic, MicOff, Pill } from 'lucide-react';
 import LegalDocument from './LegalDocument';
+import DoseResetButton from './DoseResetButton';
 import { fetchConsentStatus, fetchLegal, legalLanguage, postConsent, type LegalResponse } from '../lib/consent-api';
 import { clockTime, doseRefusal, dueDose, hasReplyFor, nextDose, notDueYet, refusalMessage, rememberRefusal } from '../lib/doses';
 import { deleteAllMemory } from '../lib/memory-api';
 import { fetchOverdoseProtection, notifyApi } from '../lib/notify-api';
-import { ApiError, fetchReachyStatus, fetchTodayDoses, pairReachy, queueReachyTask, startCheckin, startDemoDose, unpairReachy, updateReachySettings, type ReachyStatus, type RobotCamera } from '../lib/reachy-api';
+import { ApiError, endCheckin, fetchReachyStatus, fetchTodayDoses, pairReachy, queueReachyTask, startCheckin, startDemoDose, unpairReachy, updateReachySettings, type ReachyStatus, type RobotCamera } from '../lib/reachy-api';
 
 const CHECKIN_SCOPES = ['robot_microphone', 'cloud_voice', 'conversation_analysis', 'safety_alerts'];
 /** Camera states the robot's watchdog reports when it gets no frames (robot app 0.7.0+). */
@@ -20,6 +21,32 @@ const MIC_REREAD_MS = 3000;
 const MIC_REREADS = 20;
 /** How long "Applied on the robot" stays after the robot applied a microphone press at once (quick fix 9). */
 const MIC_APPLIED_MS = 4000;
+/** While the card is open on a visible page and a robot is paired, it reads the status again this long after the last
+ *  status it got, so "End conversation" shows for a chat that starts meanwhile ("Talk to Reachy now" only queues it)
+ *  and goes once the chat has ended, by itself (a goodbye, rest) or after a press. */
+const STATUS_REREAD_MS = 10_000;
+/** What an End conversation press got: the chat it was about, and the answer (the chat ended, live or text; it had
+ *  ended; a refusal: a medicine step or a reminder runs, the patient is speaking, the chat is ending by itself; or any
+ *  other failure). */
+type ChatNotice = { chat: string; kind: 'done' | 'doneText' | 'gone' | 'medicine' | 'speaking' | 'ending' | 'failed' };
+/** The server's 409 details for a press, and the notice each one gives. */
+const CHAT_REFUSALS = new Map<string, ChatNotice['kind']>([
+  ['medicine_in_progress', 'medicine'], ['patient_speaking', 'speaking'], ['chat_ending', 'ending'],
+  ['no_chat_running', 'gone'],
+]);
+const CHAT_NOTICE_TEXT: Record<ChatNotice['kind'], string> = {
+  done: 'reachy.endChatDone', doneText: 'reachy.endChatDoneText', gone: 'reachy.endChatGone',
+  medicine: 'reachy.endChatMedicine', speaking: 'reachy.endChatSpeaking', ending: 'reachy.endChatEnding',
+  failed: 'reachy.endChatFailed',
+};
+/** The answers shown right under the button, which stays to be pressed again. */
+const UNDER_BUTTON: ChatNotice['kind'][] = ['medicine', 'speaking', 'ending', 'failed'];
+
+const onVisibilityChange = (notify: () => void) => {
+  document.addEventListener('visibilitychange', notify);
+  return () => document.removeEventListener('visibilitychange', notify);
+};
+const pageVisible = () => document.visibilityState === 'visible';
 
 /**
  * `key` and its values, or `text` already worded (the server's reply when it refuses the dose).
@@ -55,6 +82,12 @@ export default function ReachyCard() {
   /** The microphone button's request is on its way (quick fix 9), and what its answer said. */
   const [micPending, setMicPending] = useState(false);
   const [micNotice, setMicNotice] = useState<'applied' | 'saved' | null>(null);
+  /** The chat an End conversation press ended (never offered again, also while a status still lists it as it ends),
+   *  and what the last press's answer said (ChatNotice). */
+  const [endedChat, setEndedChat] = useState<string | null>(null);
+  const [chatNotice, setChatNotice] = useState<ChatNotice | null>(null);
+  /** Failed status re-reads: each one starts the wait for the next read again. */
+  const [rereadsFailed, setRereadsFailed] = useState(0);
   /** Counts the statuses the card got from anything but a microphone re-read: a re-read sent before one of them came
    *  is older and is dropped, so it never puts another switch back (review of quick fix 8). */
   const statusAnswers = useRef(0);
@@ -122,6 +155,37 @@ export default function ReachyCard() {
     const timer = window.setTimeout(() => setMicNotice(null), MIC_APPLIED_MS);
     return () => window.clearTimeout(timer);
   }, [micNotice]);
+
+  // While the card is open on a visible page and a robot is paired, the status is read again STATUS_REREAD_MS after the
+  // last one the card got (any status starts the wait again; so does a failed read). A read sent before another answer
+  // came is dropped, as the microphone re-reads are, so an older answer never overwrites a newer one.
+  const visible = useSyncExternalStore(onVisibilityChange, pageVisible);
+  useEffect(() => {
+    if (!status?.paired || !visible) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      const sent = statusAnswers.current;
+      fetchReachyStatus().then(
+        next => { if (active && statusAnswers.current === sent) showStatus(next); },
+        () => { if (active) setRereadsFailed(count => count + 1); });
+    }, STATUS_REREAD_MS);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [status, visible, rereadsFailed, showStatus]);
+  const runningChat = status?.chat_id ?? null;
+  // A notice about one chat goes once another chat runs: "Conversation ended" over a new chat's button would
+  // contradict it, and a refusal was about the chat before.
+  if (chatNotice && runningChat !== null && runningChat !== chatNotice.chat) setChatNotice(null);
+  /** The chat whose End conversation button shows: the one the server says runs, unless a press already ended it. */
+  const shownChat = runningChat !== null && runningChat !== endedChat ? runningChat : null;
+  /** A refusal or a failure of the last press, shown right under the button while that chat still shows. */
+  const chatRefusal = chatNotice && chatNotice.chat === shownChat && UNDER_BUTTON.includes(chatNotice.kind)
+    ? chatNotice : null;
+  // A press's answer appears where the press was, but a phone's fixed bottom bar can cover it (a button just above
+  // the bar puts the words under it): it is scrolled into view, its scroll margins clearing the bar and the header.
+  const chatNoticeRef = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    chatNoticeRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [chatNotice]);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -210,6 +274,10 @@ export default function ReachyCard() {
 
   const toggleMealRetry = (value: boolean) => run(async () => showStatus(await updateReachySettings({ meal_retry: value })));
 
+  const toggleAttention = (value: boolean) => run(async () => showStatus(await updateReachySettings({ attention: value })));
+
+  const toggleWake = (value: boolean) => run(async () => showStatus(await updateReachySettings({ wake: value })));
+
   // Off has the robot app set the daemon's microphone volume to 0. Quick fix 9: the server applies a press on the robot
   // at once when it reaches the robot app (mic_applied: the answer is the new state). Otherwise the robot applies it at
   // its next heartbeat, and the card reads the status again until the robot reports the new volume.
@@ -261,6 +329,24 @@ export default function ReachyCard() {
     await startCheckin();
     setTestNotice({ key: 'conversations.checkinQueued' });
     await refresh();
+  });
+
+  // "End conversation", for when 小慈 missed the goodbye: the running chat ends as after one. The button goes only once
+  // the server answered OK. A chat that had ended meanwhile reloads the card; a refusal (a medicine step or a reminder
+  // runs, the patient is speaking, the chat is already ending) or any other failure says why right under the button
+  // and keeps it, never only in the card's alert at its bottom.
+  const endChat = (id: string) => run(async () => {
+    setChatNotice(null);
+    try {
+      const result = await endCheckin(id);
+      setChatNotice({ chat: id, kind: result.live ? 'done' : 'doneText' });
+    } catch (cause) {
+      const refusal = cause instanceof ApiError && cause.status === 409 ? CHAT_REFUSALS.get(cause.message) : undefined;
+      setChatNotice({ chat: id, kind: refusal ?? 'failed' });
+      if (refusal !== 'gone') return;
+    }
+    setEndedChat(id);
+    await refresh().catch(() => undefined);   // the chat has ended either way; the re-reads catch up
   });
 
   const sendLineReminderNow = () => run(async () => {
@@ -420,6 +506,29 @@ export default function ReachyCard() {
               {t('reachy.cameraNotWorking')}
             </p>
           )}
+          {shownChat && (
+            <div className="rounded-xl bg-blue-50 border border-blue-200 p-4 space-y-3">
+              <p className="text-base font-medium text-blue-900">{t('reachy.endChatRunning')}</p>
+              <button type="button" onClick={() => void endChat(shownChat)} disabled={busy}
+                aria-describedby="reachy-end-chat-help"
+                className="min-h-14 w-full sm:w-auto px-6 py-3 rounded-xl bg-[#0057B8] text-white text-lg font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
+                {busy ? <Loader2 className="w-5 h-5 shrink-0 animate-spin" /> : <MessageCircleOff className="w-5 h-5 shrink-0" />}
+                {t('reachy.endChat')}
+              </button>
+              {chatRefusal && (
+                <p role="alert" ref={chatNoticeRef}
+                  className="scroll-mt-20 scroll-mb-28 rounded-lg bg-amber-50 border border-amber-200 p-3 text-base text-amber-900">
+                  {t(CHAT_NOTICE_TEXT[chatRefusal.kind])}
+                </p>
+              )}
+              <p id="reachy-end-chat-help" className="text-sm text-blue-900">{t('reachy.endChatHelp')}</p>
+            </div>
+          )}
+          {chatNotice && ['done', 'doneText', 'gone'].includes(chatNotice.kind) && (
+            <p role="status" ref={chatNoticeRef} className="scroll-mt-20 scroll-mb-28 rounded-xl bg-blue-50 p-3 text-sm text-blue-800">
+              {t(CHAT_NOTICE_TEXT[chatNotice.kind])}
+            </p>
+          )}
           <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
             <input type="checkbox" className="mt-1 w-5 h-5" checked={!!status.auto_record} disabled={busy}
               onChange={event => void toggleAutoRecord(event.target.checked)} />
@@ -436,6 +545,25 @@ export default function ReachyCard() {
               <span className="block text-xs text-gray-500 mt-1">{t('reachy.mealRetryHelp')}</span>
             </span>
           </label>
+          <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
+            <input type="checkbox" className="mt-1 w-5 h-5" checked={status.attention !== false} disabled={busy}
+              onChange={event => void toggleAttention(event.target.checked)} />
+            <span>
+              <span className="block text-sm font-medium text-gray-900">{t('reachy.attention')}</span>
+              <span className="block text-xs text-gray-500 mt-1">{t('reachy.attentionHelp')}</span>
+            </span>
+          </label>
+          {status.live_voice_test && (
+            // The wake call (test only, like live voice): 小慈 listens for its name while it rests.
+            <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
+              <input type="checkbox" className="mt-1 w-5 h-5" checked={status.wake !== false} disabled={busy}
+                onChange={event => void toggleWake(event.target.checked)} />
+              <span>
+                <span className="block text-sm font-medium text-gray-900">{t('reachy.wake')}</span>
+                <span className="block text-xs text-gray-500 mt-1">{t('reachy.wakeHelp')}</span>
+              </span>
+            </label>
+          )}
           <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
             <input type="checkbox" className="mt-1 w-5 h-5" checked={listening} disabled={busy}
               onChange={event => void toggleListening(event.target.checked)} />
@@ -564,6 +692,8 @@ export default function ReachyCard() {
           {robotReminderNotice && <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">{robotReminderNotice}</p>}
         </div>
       )}
+
+      {status?.demo_mode && <DoseResetButton disabled={busy} />}
 
       {status && consented && (
         <button onClick={withdraw} disabled={busy} className="block text-sm text-red-700 underline py-2 disabled:opacity-50">{t('reachy.withdraw')}</button>

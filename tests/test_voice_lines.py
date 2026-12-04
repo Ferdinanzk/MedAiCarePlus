@@ -57,7 +57,7 @@ def test_every_line_has_its_words_in_both_languages():
         "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
         "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "thanks", "ack", "thinking_1",
         "thinking_2", "thinking_3", "family_no_answer", "retry_limit", "intake_low", "intake_mid", "intake_high",
-        "opening", "reminder_lead", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet")
+        "wake_ack", "medicine_invitation", "medicine_not_found", "opening", "reminder_lead", "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
 
 
 MANIFEST = Path(__file__).resolve().parents[2] / "medcare-reachy-bridge" / "medcare_reachy" / "bridge" / "clips" / \
@@ -65,6 +65,19 @@ MANIFEST = Path(__file__).resolve().parents[2] / "medcare-reachy-bridge" / "medc
 MANIFEST_IDS = ("wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
                 "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "wind_down", "thanks", "ack",
                 "thinking_1", "thinking_2", "thinking_3")
+
+
+def test_search_invitation_and_final_explanation_are_generic_and_ready_without_patient_lookup(voice):
+    for language, sit, medicine, wake in (("zh-TW", "坐在我面前", "吃藥", "再叫小慈"),
+                                          ("en", "sit in front of me", "medicine", "call Xiao Ci")):
+        invitation = voice_lines.line_text("medicine_invitation", language)
+        final = voice_lines.line_text("medicine_not_found", language)
+        assert sit in invitation and medicine in invitation
+        assert sit in final and medicine in final and wake in final
+        for line_id in ("medicine_invitation", "medicine_not_found"):
+            assert line_id in voice_lines.FIXED_LINES and line_id not in voice_lines.PATIENT_LINES
+            found = asyncio.run(voice_lines.locate(None, line_id, language))
+            assert found is not None and found.text == voice_lines.line_text(line_id, language)
 
 
 def test_the_robots_clip_lines_have_the_manifests_words():
@@ -117,8 +130,8 @@ def test_the_dose_lines_carry_the_call_name_or_none():
         "day!")
     assert voice_lines.line_text("family_taken", "en", None) == (
         "Your family confirmed you've taken your medicine. Well done! You're getting healthier every day!")
-    assert set(voice_lines.DOSE_LINES) == {"dose_search", "family_not_taken", "family_taken", "meal_check",
-                                           "meal_not_yet"}
+    assert set(voice_lines.DOSE_LINES) == {"not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check",
+                                           "meal_not_yet", "demo_patient_call"}
     assert set(voice_lines.DOSE_LINES) < set(voice_lines.PATIENT_LINES)
 
 
@@ -526,8 +539,8 @@ def test_no_line_is_a_404_but_a_failing_lookup_is_not(env, monkeypatch):
 # ── rendered ahead: the fixed lines at startup, and again every 30 min ──
 
 def test_the_fixed_lines_are_rendered_ahead_once_and_the_failures_are_named(voice, tmp_path):
-    total = 2 * len(voice_lines.FIXED_LINES)                          # 26 lines x 2 languages
-    assert len(voice_lines.FIXED_LINES) == 26
+    total = 2 * len(voice_lines.FIXED_LINES)                          # 29 lines x 2 languages
+    assert len(voice_lines.FIXED_LINES) == 29
     assert asyncio.run(voice_lines.render_fixed_ahead()) == [] and len(voice.renders) == total
     for language in ("zh-TW", "en"):
         kept = {p.name.rsplit("_", 1)[0] for p in (tmp_path / "lines" / language).iterdir()}
@@ -573,14 +586,14 @@ def test_the_startup_report_marks_the_voice_lines_stage_without_holding_up_the_s
         gate["release"] = asyncio.Event()
         await startup_report.finish(None, live_status="ok")
         # the summary is logged before the renders finish: the stage is still pending, its renders in the background
-        assert logged[-1]["pending"] and not logged[-1]["ok"] and "52 fixed lines" in logged[-1]["detail"]
+        assert logged[-1]["pending"] and not logged[-1]["ok"] and "58 fixed lines" in logged[-1]["detail"]
         assert startup_report._tasks
         gate["release"].set()
         await asyncio.gather(*startup_report._tasks)
         return startup_report.summary()["stages"]["voice_lines"]   # the stage's final mark, after the renders
 
     stage = asyncio.run(scenario())
-    assert stage["ok"] and not stage["pending"] and "52 fixed lines kept" in stage["detail"]
+    assert stage["ok"] and not stage["pending"] and "58 fixed lines kept" in stage["detail"]
     stage = asyncio.run(scenario())
     assert not stage["ok"] and not stage["pending"] and "30 min" in stage["detail"]
     assert "helpline/en, rest/zh-TW" in stage["detail"] and "sk-x" not in stage["detail"]
@@ -612,7 +625,7 @@ def test_the_retry_logs_what_is_still_missing(voice, caplog):
     voice.fail = RuntimeError("speech API answered 503")
     with caplog.at_level(logging.WARNING):
         asyncio.run(voice_lines.retry_missing())
-    assert "52 fixed lines are still missing" in caplog.text and "checkin_greeting/zh-TW" in caplog.text
+    assert "58 fixed lines are still missing" in caplog.text and "checkin_greeting/zh-TW" in caplog.text
 
 
 # ── rendered ahead: the patient's lines ──
@@ -630,8 +643,8 @@ def test_the_patients_lines_are_rendered_ahead_in_the_background(voice):
              for line_id in voice_lines.DOSE_LINES}
     assert sorted(text for text, *_ in voice.renders) == sorted([
         OPENING_ZH, OPENING_EN, "王奶奶，我來提醒您一件事。", "王奶奶, I'm here to remind you of something.",
-        *(text for texts in named.values() for text in texts.values())])          # 7 lines x 2 languages
-    assert len(voice.renders) == 14
+        *(text for texts in named.values() for text in texts.values())])
+    assert len(voice.renders) == len(voice_lines.PATIENT_LINES) * len(voice_lines.LANGUAGES)
     voice.target = None
     assert voice_lines.render_ahead_for_patient(7) is None          # no live target: nothing, and no loop needed
 
@@ -659,3 +672,30 @@ def test_a_render_ahead_that_fails_is_logged_and_never_raises(voice, caplog, mon
         asyncio.run(scenario())
     assert "voice lines for patient 7: the render ahead failed (RuntimeError)" in caplog.text
     assert voice.renders == [] and "database down" not in caplog.text
+
+
+@pytest.mark.parametrize("language,name,expected", [
+    ("zh-TW", "王奶奶", "您不是王奶奶喔。請幫我叫王奶奶到我面前來吃藥。"),
+    ("zh-TW", None, "您不是這次要吃藥的人喔。請幫我叫要吃藥的人到我面前來。"),
+    ("en", "Aisha", "You're not Aisha. Please ask Aisha to come in front of me to take the medicine."),
+    ("en", None, "You're not the person I'm looking for. Please ask them to come in front of me to take their medicine."),
+])
+def test_not_patient_words_and_dose_consent(voice, language, name, expected):
+    voice.name = name
+    voice.consent = {"core": CHECKIN["core"], "robot_camera": CHECKIN["robot_camera"]}
+    assert voice_lines.line_text("not_patient", language, name) == expected
+    assert "not_patient" in voice_lines.DOSE_LINES
+    assert asyncio.run(voice_lines.line(7, "not_patient", language)) is not None
+    assert voice.renders[-1][0] == expected
+    voice.consent = {"core": CHECKIN["core"]}
+    assert asyncio.run(voice_lines.locate(7, "not_patient", language)) is None
+
+
+def test_not_patient_clip_route_uses_patient_line_and_etag(env, voice):
+    response = env.robot.get("/api/device/clips/line/not_patient?language=en")
+    assert response.status_code == 200
+    assert voice.renders[-1][0] == voice_lines.line_text("not_patient", "en", voice.name)
+    renders = len(voice.renders)
+    cached = env.robot.get("/api/device/clips/line/not_patient?language=en",
+                           headers={"If-None-Match": response.headers["etag"]})
+    assert cached.status_code == 304 and len(voice.renders) == renders

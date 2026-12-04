@@ -22,7 +22,7 @@ sys.modules.setdefault("asyncpg", _asyncpg_stub)
 
 from app.services import intake_detection  # noqa: E402
 from app.services import monitor_service as service  # noqa: E402
-from app.services.intake_temporal import Observation  # noqa: E402
+from app.services.intake_temporal import Observation, TemporalIntakePipeline  # noqa: E402
 from app.services.monitor_service import MonitorRegistry  # noqa: E402
 
 FPS = 15
@@ -41,23 +41,43 @@ def _jpeg():
 JPEG = _jpeg()
 
 
-def _packet(frame_seq, timestamp, distance=None):
+def _packet(frame_seq, timestamp, distance=None, owned=True, front=None, held=None, body=True):
     # The hand sits below the mouth (y 0.6), so the face is never "covered" and a candidate can become ready.
+    # owned=False: a second face over the identity box, so select_owned_observations can't tell the patient's
+    # face (the frame belongs to nobody). body=False: no pose at all, so the hand has no wrist to be tied by (the
+    # rule's memory may still carry it). front: the depth model's reading of the hand against the face (a robot
+    # frame's hand_depth). held: what the object detector saw in the hand (hand_objects): a label, or "" for a
+    # checked empty hand.
     hand = None if distance is None else [distance / 4, 0.6]
-    return {"frame_seq": frame_seq, "timestamp": float(timestamp), "width": 100, "height": 100,
-            "faces": [{"box": [0.1, 0.1, 0.4, 0.4], "points": [[0.3, 0.3]] * 9}],
-            "poses": [{"nose": [0.3, 0.3], "shoulders": [[0.2, 0.5], [0.4, 0.5]],
-                       "wrists": [] if hand is None else [[hand[0], hand[1], 0.9]]}],
-            "hands": [] if hand is None else [[hand] * 13]}
+    face = {"box": [0.1, 0.1, 0.4, 0.4], "points": [[0.3, 0.3]] * 9}
+    packet = {"frame_seq": frame_seq, "timestamp": float(timestamp), "width": 100, "height": 100,
+              "faces": [face] if owned else [face, dict(face)],
+              "poses": [{"nose": [0.3, 0.3], "shoulders": [[0.2, 0.5], [0.4, 0.5]],
+                         "wrists": [] if hand is None else [[hand[0], hand[1], 0.9]]}] if body else [],
+              "hands": [] if hand is None else [[hand] * 13]}
+    if front is not None and hand is not None:
+        packet["hand_depth"] = [{"face": 0, "front": front}]
+    if held is not None and hand is not None:
+        packet["hand_objects"] = [{"label": held or None}]
+    return packet
 
 
-def _observations(detector, face_landmarks, hand_landmarks, width, height, **kwargs):
-    """build_temporal_observations with the geometry read from the packet: mouth open, a pinch, distance = 4 x."""
-    geometry = {"mouth_open": True, "mouth_open_ratio": .3, "mouth_open_baseline": .1, "mouth_open_delta": .2,
+def _observations(detector, face_landmarks, hand_landmarks, width, height, hand_depth=None, hand_objects=None,
+                  **kwargs):
+    """build_temporal_observations with the geometry read from the packet: mouth open, a pinch, distance = 4 x,
+    the depth reading's `front` and the object detector's label when the packet carried them. The face's own
+    reading has the mouth open only while a hand is inside the exit distance (1.12), as in an intake: a mouth already
+    open before the approach caps a gripped event at a prompt (intake_temporal, 16 Nov 2026)."""
+    near = any(hand[0]["x"] * 4 <= TemporalIntakePipeline.EXIT_DISTANCE for hand in hand_landmarks)
+    geometry = {"mouth_open": near, "mouth_open_ratio": .3, "mouth_open_baseline": .1, "mouth_open_delta": .2,
                 "mouth_opened_at": None, "mouth_motion_cycles": 0, "tongue_score": None, "tongue_quality": 0.0,
                 "tongue_frame_support": False}
     return geometry, [Observation(center=(hand[0]["x"], hand[0]["y"]), distance=hand[0]["x"] * 4, mouth_open=True,
-                                  pinch=True, flat_palm=False, occlusion=0.0) for hand in hand_landmarks]
+                                  pinch=True, flat_palm=False, occlusion=0.0,
+                                  front=(hand_depth[index] or {}).get("front") if hand_depth else None,
+                                  object_checked=bool(hand_objects) and isinstance(hand_objects[index], dict),
+                                  held_object=(hand_objects[index] or {}).get("label") if hand_objects else None)
+                      for index, hand in enumerate(hand_landmarks)]
 
 
 class _Clock:
@@ -112,7 +132,7 @@ class _Run:
         self.seq = 0
         self.candidates = []   # event ids, in the order they appeared
 
-    async def frame(self, distance=None, vision=True, verified=True):
+    async def frame(self, distance=None, vision=True, verified=True, owned=True, front=None, held=None, body=True):
         self.seq += 1
         self.clock.t += 1 / FPS
         state = self.state
@@ -121,7 +141,8 @@ class _Run:
             state.target_box = [0.1, 0.1, 0.4, 0.4]
         else:
             state.identity_hits, state.target_box = 0, None
-        result = await self.registry.landmarks(state, _packet(self.seq, self.clock.t, distance))
+        result = await self.registry.landmarks(state, _packet(self.seq, self.clock.t, distance, owned, front, held,
+                                                              body))
         if vision and verified:
             result = await self.registry.vision(state, self.seq, JPEG, self.commits)
         candidate = state.candidate
@@ -431,7 +452,8 @@ def test_a_timeout_reset_is_logged_once_with_its_stage(clock, caplog):
 
 
 def test_a_gate_reset_is_logged_once_with_its_stage(clock, caplog):
-    """Identity lost in the middle of a gesture: the monitor ends that detector session (the identity gate)."""
+    """Identity lost in the middle of a gesture for longer than OWNERSHIP_GRACE_SECONDS: the monitor ends that
+    detector session (the identity gate), once, at the stage the gap began."""
     caplog.set_level(logging.INFO, logger="app.services.monitor_service")
 
     async def scenario():
@@ -441,13 +463,75 @@ def test_a_gate_reset_is_logged_once_with_its_stage(clock, caplog):
             await run.frame(distance)
         assert run.state.latest_detector["stage"] in ("AT_MOUTH", "APPROACHING")
         stage = run.state.latest_detector["stage"]
-        for _ in range(5):
+        detector_session = run.state.detector_session_id
+        for _ in range(5):                # 0.33 s: within the grace, the event is kept
             await run.frame(0.5, verified=False)
+        assert run.state.latest_detector["stage"] == "WAITING_FOR_PEARL"
+        assert run.state.detector_session_id == detector_session
+        for _ in range(10):               # 1.0 s: past it
+            await run.frame(0.5, verified=False)
+        assert run.state.detector_session_id != detector_session
         return run, stage
 
     run, stage = asyncio.run(scenario())
     resets = _lines(caplog, ": reset at stage ")
     assert resets == [f"intake detector of session {run.state.session_id}: reset at stage {stage} (identity)"]
+
+
+def test_a_short_gap_in_ownership_keeps_the_event_but_never_auto_logs_it(clock):
+    """The frame can't be tied to the patient for 0.27 s while the hand is at the mouth (a second face over the
+    identity box): the event survives, the detector still rates it confirmed, and the policy caps it at uncertain,
+    so an auto-commit session makes a prompt instead of a record. Without the gap it auto-commits."""
+    async def scenario():
+        gapped = _Run(clock, auto_commit=True)
+        await gapped.rest(1.0)
+        for distance in GESTURE[:15]:
+            await gapped.frame(distance)
+        detector_session = gapped.state.detector_session_id
+        for _ in range(4):
+            await gapped.frame(0.5, owned=False)
+        assert gapped.state.detector_session_id == detector_session     # no reset
+        for distance in GESTURE[15:]:
+            await gapped.frame(distance)
+        summary = await clock.detector.get_session(7, gapped.state.detector_session_id)
+
+        plain = _Run(clock, auto_commit=True)
+        await plain.rest(1.0)
+        await plain.gesture()
+        return gapped, summary, plain
+
+    gapped, summary, plain = asyncio.run(scenario())
+    latest = summary["latest_result"]
+    assert latest["policy"]["detector_band"] == "confirmed"
+    assert (latest["decision"], latest["decision_reason"]) == ("uncertain", "ownership_gap_needs_confirmation")
+    assert gapped.state.candidate is not None and gapped.state.candidate["decision"] == "uncertain"
+    assert gapped.commits.calls == []
+    assert plain.state.candidate is not None and plain.state.candidate["decision"] == "confirmed"
+    assert [method for _, method in plain.commits.calls] == ["auto"]
+
+
+def test_a_gap_in_ownership_past_the_grace_resets_and_the_rest_of_the_gesture_makes_nothing(clock, caplog):
+    """The same gesture with 0.6 s of unclear ownership at the mouth: the detector session is reset (the ownership
+    gate), and the withdrawal alone is not an event."""
+    caplog.set_level(logging.INFO, logger="app.services.monitor_service")
+
+    async def scenario():
+        run = _Run(clock, auto_commit=True)
+        await run.rest(1.0)
+        for distance in GESTURE[:15]:
+            await run.frame(distance)
+        stage = run.state.latest_detector["stage"]
+        for _ in range(9):
+            await run.frame(0.5, owned=False)
+        for distance in GESTURE[15:]:
+            await run.frame(distance)
+        await run.rest(1.0)
+        return run, stage
+
+    run, stage = asyncio.run(scenario())
+    resets = _lines(caplog, ": reset at stage ")
+    assert resets == [f"intake detector of session {run.state.session_id}: reset at stage {stage} (ownership)"]
+    assert run.candidates == [] and run.commits.calls == []
 
 
 def _closed_mouth_observations(detector, face_landmarks, hand_landmarks, width, height, **kwargs):
@@ -477,3 +561,96 @@ def test_a_closed_mouth_rejection_is_logged_once_with_its_stage(clock, caplog, m
     assert resets[0] in (f"{prefix}AT_MOUTH (closed_mouth_sequence_rejected)",
                          f"{prefix}WITHDRAWING (closed_mouth_sequence_rejected)")
     assert run.candidates == [] and run.state.latest_detector["stage"] == "READY"
+
+
+def test_fingers_the_depth_model_saw_in_front_of_the_face_make_a_prompt_not_a_record(clock):
+    """The robot's frames carry the depth model's reading (hand_depth, services/landmarks/depth.py). Fingers in
+    front of the face through the contact (front 0.9, against the 0.8 threshold) keep the detector's confirmed
+    band, and the policy caps the event at uncertain, so an auto-commit session prompts instead of recording. The
+    same gesture read at the lips (front 0.05) records as before."""
+    async def scenario():
+        runs = {}
+        for name, front in (("in_front", 0.9), ("at_lips", 0.05)):
+            run = _Run(clock, auto_commit=True)
+            await run.rest(1.0)
+            for distance in GESTURE:
+                await run.frame(distance, front=front)
+            runs[name] = (run, await clock.detector.get_session(7, run.state.detector_session_id))
+        return runs
+
+    runs = asyncio.run(scenario())
+    run, summary = runs["in_front"]
+    latest = summary["latest_result"]
+    assert latest["policy"]["detector_band"] == "confirmed" and latest["depth_no_contact"] is True
+    assert (latest["decision"], latest["decision_reason"]) == ("uncertain", "depth_no_contact_needs_confirmation")
+    assert run.state.candidate["decision"] == "uncertain" and run.commits.calls == []
+    assert run.state.candidate["evidence"]["depth"]["depth_no_contact"] is True
+    run, summary = runs["at_lips"]
+    assert summary["latest_result"]["depth_no_contact"] is False
+    assert run.state.candidate["decision"] == "confirmed" and [method for _, method in run.commits.calls] == ["auto"]
+
+
+def test_a_phone_in_the_hand_makes_a_prompt_or_nothing_and_a_cup_changes_nothing(clock, monkeypatch):
+    """The robot's frames carry what the object detector saw in the hand (hand_objects,
+    services/landmarks/objects.py). A phone held through the contact keeps the detector's confirmed band, and the
+    policy caps the event at uncertain (INTAKE_OBJECT_VETO=prompt, the default) so an auto-commit session prompts
+    instead of recording; with INTAKE_OBJECT_VETO=drop the gesture makes no candidate at all. A cup is not a veto
+    object: the gesture records as before."""
+    from app.intake_v1 import config as policy_config
+
+    async def scenario(held):
+        run = _Run(clock, auto_commit=True)
+        await run.rest(1.0)
+        for distance in GESTURE:
+            await run.frame(distance, held=held)
+        return run, await clock.detector.get_session(7, run.state.detector_session_id)
+
+    run, summary = asyncio.run(scenario("cell phone"))
+    latest = summary["latest_result"]
+    assert latest["policy"]["detector_band"] == "confirmed" and latest["object_in_hand"] == "cell phone"
+    assert (latest["decision"], latest["decision_reason"]) == ("uncertain", "object_in_hand_needs_confirmation")
+    assert run.state.candidate["decision"] == "uncertain" and run.commits.calls == []
+    assert run.state.candidate["evidence"]["objects"]["object_in_hand"] == "cell phone"
+
+    run, summary = asyncio.run(scenario("cup"))
+    assert summary["latest_result"]["object_in_hand"] == "cup"
+    assert run.state.candidate["decision"] == "confirmed" and [method for _, method in run.commits.calls] == ["auto"]
+
+    monkeypatch.setattr(policy_config, "OBJECT_VETO", policy_config.OBJECT_VETO_DROP)
+    run, summary = asyncio.run(scenario("cell phone"))
+    # The gesture completed (the detector is in its cooldown) and the policy dropped it: no candidate, so the
+    # session kept detecting and the latest result is a later idle frame.
+    assert run.state.latest_detector["stage"] == "COOLDOWN"
+    assert run.candidates == [] and run.state.candidate is None and run.commits.calls == []
+
+
+def test_a_hand_the_body_rule_loses_mid_gesture_is_carried_and_the_event_can_only_prompt(clock):
+    """The patient's pose drops out for 0.6 s while the hand is at the mouth (on the C:\\pilldetector clips the
+    pose model loses the body when the hand covers the face, for up to 2.5 s): with no wrist to tie it by, the
+    hand-to-body rule carries the hand it confirmed on the frames before, so the event goes on, and the frames
+    that rest on memory cap it at a prompt (the ownership-gap cap). The same gesture with the body present
+    auto-commits."""
+    async def scenario():
+        carried = _Run(clock, auto_commit=True)
+        await carried.rest(1.0)
+        for distance in GESTURE[:14]:
+            await carried.frame(distance)
+        detector_session = carried.state.detector_session_id
+        for distance in GESTURE[14:23]:
+            await carried.frame(distance, body=False)
+        assert carried.state.detector_session_id == detector_session     # no reset: the hand was carried
+        for distance in GESTURE[23:]:
+            await carried.frame(distance)
+        summary = await clock.detector.get_session(7, carried.state.detector_session_id)
+        plain = _Run(clock, auto_commit=True)
+        await plain.rest(1.0)
+        await plain.gesture()
+        return carried, summary, plain
+
+    carried, summary, plain = asyncio.run(scenario())
+    latest = summary["latest_result"]
+    assert latest["policy"]["detector_band"] == "confirmed"
+    assert (latest["decision"], latest["decision_reason"]) == ("uncertain", "ownership_gap_needs_confirmation")
+    assert carried.state.candidate is not None and carried.state.candidate["decision"] == "uncertain"
+    assert carried.commits.calls == []
+    assert plain.state.candidate["decision"] == "confirmed" and [method for _, method in plain.commits.calls] == ["auto"]

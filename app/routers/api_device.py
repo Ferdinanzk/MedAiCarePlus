@@ -5,12 +5,13 @@ WebSocket: device_auth.get_device_ws) and acts only for that device's own patien
 """
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile,
@@ -19,8 +20,10 @@ from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validat
 
 from app.database import get_pool
 from app.routers.api_monitor import EndPayload, LandmarkPayload, get_session
-from app.services import (after_chat, ai_settings, consent_service, conversation, dose_safety, dose_status, dose_video,
-                          live_session, memory, outbox, reachy_tasks, reminders, robot_control, schedule)
+from app.services import (affect, after_chat, ai_settings, consent_service, conversation, dose_emotion, dose_report,
+                          dose_safety, dose_status, dose_video, family_call, live_session, memory, outbox, reachy_tasks,
+                          reminders, robot_control, robot_log, robot_timings, schedule, side_talk, voice_emotion,
+                          voice_lines, wake)
 from app.services.device_auth import get_device, get_device_for_heartbeat, get_device_ws
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services.intake_detection import SessionEnded
@@ -78,6 +81,21 @@ class DoseEventPayload(BaseModel):
     evidence: dict | None = None
 
 
+class RobotLogLine(BaseModel):
+    """One line of the robot's journal (medcare-robot-log service, 2 Dec 2026). Text is cut, never refused, so one odd
+    line can't hold the robot's queue (services/robot_log.py)."""
+    t: float = Field(ge=1_500_000_000, le=4_000_000_000)   # the robot's clock, seconds since 1970
+    src: str = Field(max_length=200)
+    lvl: int = Field(ge=0, le=7)                          # syslog priority: 3 error, 4 warning, 6 info
+    msg: str = Field(max_length=20_000)
+    id: str = Field(min_length=8, max_length=40, pattern=r"^[0-9a-f]+$")
+    boot: str | None = Field(default=None, max_length=40)
+
+
+class RobotLogPayload(BaseModel):
+    lines: list[RobotLogLine] = Field(max_length=1000)
+
+
 class ExtraEventPayload(BaseModel):
     event_id: str
     decision: Literal["confirmed", "uncertain"]
@@ -93,6 +111,7 @@ class CameraReport(BaseModel):
 
 
 class HeartbeatPayload(BaseModel):
+    timings_applied_version: str | None = Field(default=None, max_length=80)
     robot_reachable: bool | None = None
     landmark_fps: float | None = Field(default=None, ge=0, le=240)
     vision_fps: float | None = Field(default=None, ge=0, le=240)
@@ -106,6 +125,10 @@ class HeartbeatPayload(BaseModel):
     # Robot app 0.17.2 (quick fix 9): {"url", "key"} of its own web API, for the microphone button's direct call.
     # Any value: robot_control.check keeps a good one and drops the rest, so it never refuses the heartbeat.
     control: Any = None
+    # Robot app 0.15.2: what it can do beyond its version line ("family_call": the robot runs a family call task,
+    # services/family_call.py). Kept in status_detail; a call is queued only for a robot that announces it. "wake_call"
+    # (services/wake.py): it listens for its name while idle; the answer then says whether it may (wake_call).
+    features: list[str] | None = Field(default=None, max_length=20)
 
 
 class MonitorStartPayload(BaseModel):
@@ -188,6 +211,64 @@ async def family_answer(task_id: str, request_id: uuid.UUID | None = Query(None,
             "resolved_at": row["resolved_at"].isoformat() if row["resolved_at"] is not None else None}
 
 
+# What the server adds to the evidence a robot files: a robot's own keys of these names are dropped.
+SERVER_EVIDENCE = ("emotion_face", "mood")
+
+
+def _robot_evidence(evidence: dict | None) -> dict:
+    return {key: value for key, value in (evidence or {}).items() if key not in SERVER_EVIDENCE}
+
+
+def _dose_session(u_id: int, intk_id: int | None = None):
+    """The patient's robot camera session for a dose (for `intk_id` when given), or None."""
+    session = registry.sessions.get(registry.by_user.get(u_id) or "")
+    if (session is None or session.client_type != CLIENT_TYPE or session.intk_id is None
+            or (intk_id is not None and session.intk_id != intk_id)):
+        return None
+    return session
+
+
+# The robot's own summaries of what its microphone heard around a dose (robot app 0.18.4, evidence.emotion's voice and
+# words): like the server's own voice and words readings, kept only while the robot_microphone consent is current
+HEARD_EVIDENCE = ("voice", "words")
+
+
+async def _hears(u_id: int) -> bool:
+    """Whether the patient's robot_microphone consent is current now: a dose's voice and words are kept only then
+    (dose_emotion.finalize keeps its row's by the same rule). A failed read counts as not current: the face only."""
+    try:
+        return consent_service.is_current(await consent_service.get_state(u_id), "robot_microphone")
+    except Exception as exc:
+        log.warning("the microphone consent for a dose's mood could not be read (%s): the face only",
+                    type(exc).__name__)
+        return False
+
+
+def _unheard(evidence: dict) -> dict:
+    """The robot's evidence without what its microphone heard (evidence.emotion's HEARD_EVIDENCE)."""
+    emotion = evidence.get("emotion")
+    if isinstance(emotion, dict) and any(key in emotion for key in HEARD_EVIDENCE):
+        return {**evidence, "emotion": {key: value for key, value in emotion.items() if key not in HEARD_EVIDENCE}}
+    return evidence
+
+
+def _dose_mood(session, robot_emotion, hear: bool) -> dict:
+    """For a request or an event the robot files for its live dose session's dose (16 Nov 2026): `emotion_face`, the
+    server's face reading of the session now (dose_emotion.snapshot: the family's mood line, face only), and `mood`,
+    the dose's mood fused from the face, the voice and the words (dose_emotion.fuse_modalities: the app only); `hear`
+    False (the microphone consent is not current, _hears) leaves the voice and the words out of it. The robot's own
+    summary is kept on the session for the dose's result. Never raises: the request goes on without it."""
+    try:
+        if isinstance(robot_emotion, dict):
+            session.robot_mood = robot_emotion
+        face = dose_emotion.snapshot(session)
+        mood = (dose_emotion.modalities(session, face, hear=hear) or {}).get("fused")
+        return {key: value for key, value in (("emotion_face", face), ("mood", mood)) if value is not None}
+    except Exception:
+        log.exception("dose mood of session %s could not be read", getattr(session, "session_id", "?"))
+        return {}
+
+
 @router.post("/tasks/{task_id}/confirmation")
 async def confirmation(task_id: str, payload: ConfirmationPayload, device: dict = Depends(get_device)):
     """NEEDS_CONFIRM: the dose goes to caregiver confirmation (no stock change). A dose overdose protection refuses
@@ -214,7 +295,15 @@ async def confirmation(task_id: str, payload: ConfirmationPayload, device: dict 
     started = session.event_started_at if session is not None and session.client_type == CLIENT_TYPE else None
     video, frames = await dose_video.clip_outlook(
         device["u_id"], event_started_at=started if payload.source == "uncertain_detection" else None)
-    evidence = {**(payload.evidence or {}), "video": video}
+    evidence = {**_robot_evidence(payload.evidence), "video": video}
+    # The dose's own camera session: the server's face reading for family's mood line, the fused mood for the app.
+    # What the microphone heard (the robot's summary, the server's readings) is kept only under its consent.
+    dose_session = _dose_session(device["u_id"], payload.intk_id)
+    if dose_session is not None or isinstance(evidence.get("emotion"), dict):
+        hear = await _hears(device["u_id"])
+        evidence = evidence if hear else _unheard(evidence)
+        if dose_session is not None:
+            evidence.update(_dose_mood(dose_session, evidence.get("emotion"), hear))
     try:
         async with get_pool().acquire() as conn, conn.transaction():
             task = await _leased_task(conn, device, task_id)
@@ -283,6 +372,13 @@ async def dose_event_report(task_id: str, payload: DoseEventPayload, device: dic
             "AND i.u_id = $2", payload.intk_id, device["u_id"])
     evidence = payload.evidence if isinstance(payload.evidence, dict) else {}
     emotion = evidence.get("emotion") if isinstance(evidence.get("emotion"), dict) else None
+    # Family's mood line is the face alone: the server's reading of the dose's live session, else the robot's. What
+    # the microphone heard is kept only under its consent, as for a request.
+    dose_session = _dose_session(device["u_id"], payload.intk_id)
+    hear = await _hears(device["u_id"]) if dose_session is not None or emotion is not None else False
+    emotion = emotion if hear or emotion is None else _unheard({"emotion": emotion})["emotion"]
+    face = _dose_mood(dose_session, emotion, hear).get("emotion_face") if dose_session is not None else None
+    emotion = dose_report.family_face({"emotion_face": face, "emotion": emotion})
     notes = []
     if evidence.get("said_done"):
         notes.append(("本人有說「吃完了」", "The patient said they had finished"))
@@ -400,10 +496,211 @@ async def speech_to_text(request: Request, language: Literal["zh-TW", "en"] = Qu
         raise HTTPException(422, "audio_too_short")
     if len(audio) % 2:   # PCM16 is 2 bytes a sample; an odd data chunk would make a malformed WAV (no pad byte)
         raise HTTPException(422, "audio_not_pcm16")
+    # The listener runs during a dose's watch: the segment's voice and words join that dose's mood (app only).
+    heard_at, dose = time.monotonic(), _hearing_dose(device["u_id"])
+    if dose is not None:
+        _in_background(_dose_voice(dose, audio, heard_at))
     try:
-        return await stt.transcribe(audio, language, api_key)
+        answer = await stt.transcribe(audio, language, api_key)
     except stt.SttFailed:
         raise HTTPException(502, "stt_failed") from None
+    # A segment that transcribed to nothing (a cough, noise) said no words: it is no neutral words reading
+    if dose is not None and _hearing_dose(device["u_id"]) is dose and str(answer.get("text") or "").strip():
+        dose_emotion.add_words(dose, heard_at, affect.detect(answer["text"]))
+    return answer
+
+
+# ── The wake call (services/wake.py, 16 Nov 2026, test only) ─────────────────
+
+# What the robot is doing now (a task it leased, searching or in progress, not expired), or a queued conversation it
+# leases next. 30 Nov 2026: a queued medicine visit no longer makes a name call busy (_answer_wake, _wake_medicine).
+RUNNING_TASK_SQL = ("SELECT EXISTS (SELECT 1 FROM reachy_task WHERE u_id = $1 AND expires_at > NOW() "
+                    "AND (status IN ('leased','searching','in_progress') OR (status = 'queued' AND reason = 'checkin')))")
+# A queued medicine visit whose doses may all be started now (the lease's dose rule), whatever its not_before (an
+# absent patient's demo retry, a meal retry): a confirmed name call starts it at once (_wake_medicine).
+WAKE_MEDICINE_SQL = (
+    "SELECT t.task_id FROM reachy_task t WHERE t.u_id = $1 AND t.status = 'queued' AND t.expires_at > NOW() "
+    "AND EXISTS (SELECT 1 FROM intake o WHERE o.intk_id = ANY(t.intk_ids) AND o.intake_stats IN ('pending','missed')) "
+    "AND NOT EXISTS (SELECT 1 FROM intake i WHERE i.intk_id = ANY(t.intk_ids) "
+    f"AND i.intake_stats IN ('pending','missed') AND NOT ({dose_safety.startable_sql('i', 'NOW()')})) "
+    "ORDER BY t.slot_time, t.created_at LIMIT 1 FOR UPDATE OF t")
+WAKE_MEDICINE_START_SQL = ("UPDATE reachy_task SET not_before = NULL, "
+                           "detail = COALESCE(detail, '{}'::jsonb) || $2::jsonb WHERE task_id = $1::uuid")
+# The wake task a request id made (a retried request after a lost answer)
+WAKE_REQUEST_SQL = ("SELECT task_id FROM reachy_task WHERE u_id = $1 AND "
+                    "((detail->>'demo_resume' = 'true' AND detail->>'demo_wake_request_id' = $2) OR (reason = 'checkin' "
+                    "AND detail->>'wake_request_id' = $2)) ORDER BY created_at DESC LIMIT 1")
+WAKE_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('reachy_wake'), $1)"   # one wake per patient at a time
+# The requests still being answered, per (patient, request id): a retry that comes while the first is still being
+# transcribed waits for it and gets its answer, instead of running SenseVoice and counting a second try
+_wake_requests: dict[tuple[int, str], asyncio.Event] = {}
+
+
+class _WakeRefused(Exception):
+    def __init__(self, status: int, outcome: str, headers: dict | None = None):
+        super().__init__(outcome)
+        self.status, self.outcome, self.headers = status, outcome, headers
+
+
+async def _robot_running(conn, u_id: int) -> bool:
+    """What a name call never interrupts: a task the robot holds (leased, searching or in progress), a queued
+    conversation it leases next, a live chat or a family call running here. 30 Nov 2026, the user: the patient calls
+    小慈 when ready to take the medicine, "so even if it has a task it still needs to wake up": a queued medicine visit
+    (an absent patient's retry waiting its minutes) starts at once (_wake_medicine), and any other queued task (a dose
+    not due yet) leaves the wake to open a chat, which medicine first ends when the dose falls due."""
+    return u_id in _live_chats or u_id in family_call.calls or bool(await conn.fetchval(RUNNING_TASK_SQL, u_id))
+
+
+async def _wake_medicine(conn, u_id: int, rid: str | None) -> str | None:
+    """The queued medicine visit a confirmed name call starts now (WAKE_MEDICINE_SQL), or None. Its wait (not_before)
+    ends and it becomes a medicine wake (demo_resume: the robot searches at once, without the greeting, and still
+    verifies the face before any dose); its request id answers a retried request (WAKE_REQUEST_SQL)."""
+    task_id = await conn.fetchval(WAKE_MEDICINE_SQL, u_id)
+    if task_id is None:
+        return None
+    await conn.execute(WAKE_MEDICINE_START_SQL, str(task_id),
+                       json.dumps({"demo_resume": True, "demo_wake_request_id": rid}))
+    log.info("wake call for patient %s: the name starts the waiting medicine visit %s now", u_id, task_id)
+    return str(task_id)
+
+
+@router.post("/wake")
+async def wake_call(request: Request, language: Literal["zh-TW", "en"] = Query("zh-TW"),
+                    word: str | None = Query(None, max_length=40), request_id: uuid.UUID | None = Query(None),
+                    device: dict = Depends(get_device)):
+    """The robot heard its name while idle (services/wake.py, case idle): the utterance (raw PCM16 mono 16 kHz,
+    application/octet-stream, wake.MIN_SECONDS to wake.MAX_SECONDS, an even number of bytes), the spotter's `word`, the
+    robot's `language` and a `request_id` (a retried request gets the same answer). In order:
+    404 wake_unavailable without LIVE_VOICE_TEST or a live voice target; 403 checkin_consent_required (the robot's own
+    consent is get_device's 403); 413 audio_too_long, 422 audio_too_short or audio_not_pcm16; a request id already
+    answered: that answer (one still being answered is waited for first, _wake_requests); 409 wake_off when the
+    patient's switch ("user".reachy_wake) is off or SenseVoice is not there; 409 mic_muted (the Reachy card's
+    microphone switch); 409 busy (_robot_running: a visit, chat or call running; a queued medicine visit is no
+    refusal: the name starts it, _wake_medicine); 429 wake_rate_limited with Retry-After (wake.limiter,
+    which counts the try at once, before SenseVoice runs); 503 wake_check_failed when SenseVoice failed; 422
+    not_confirmed when SenseVoice's transcript on this server holds no name form. Then a conversation-only check-in
+    task (reason checkin, no doses, detail wake.detail with the keyword screen's risk of the words, expiring after
+    wake.TASK_SECONDS), which the robot's long poll leases at once; the utterance and its transcript are kept for its
+    chat when they held a request or a risk (wake.keep). 200 {task_id}. One INFO line per request (wake.note); the
+    audio and the words are never stored, logged or sent to any cloud model by this route."""
+    u_id = device["u_id"]
+    rid = str(request_id) if request_id is not None else None
+    key = (u_id, rid) if rid is not None else None
+    while key is not None and key in _wake_requests:
+        await _wake_requests[key].wait()   # the same request still being answered: its answer is remembered then
+    if key is not None:
+        _wake_requests[key] = asyncio.Event()
+    try:
+        return await _answer_wake(request, word, rid, device)
+    finally:
+        if key is not None:
+            _wake_requests.pop(key).set()
+
+
+async def _answer_wake(request: Request, word: str | None, rid: str | None, device: dict) -> dict:
+    """wake_call's checks and its task (wake_call's docstring)."""
+    u_id = device["u_id"]
+    seconds = None
+    try:
+        if not wake.available():
+            raise _WakeRefused(404, "wake_unavailable")
+        if not reachy_tasks.checkin_allowed(await consent_service.get_state(u_id)):
+            raise _WakeRefused(403, "checkin_consent_required")
+        audio = await _audio_at_most(request, wake.MAX_BYTES)
+        if audio is None:
+            raise _WakeRefused(413, "audio_too_long")
+        seconds = len(audio) / 2 / wake.RATE
+        if len(audio) < wake.MIN_BYTES:
+            raise _WakeRefused(422, "audio_too_short")
+        if len(audio) % 2:
+            raise _WakeRefused(422, "audio_not_pcm16")
+        answered = wake.recall(u_id, rid)
+        if answered is None and rid is not None:
+            async with get_pool().acquire() as conn:
+                task_id = await conn.fetchval(WAKE_REQUEST_SQL, u_id, rid)
+            answered = {"task_id": str(task_id)} if task_id is not None else None
+        if answered is not None:
+            if "task_id" not in answered:
+                raise _WakeRefused(422, answered["refused"])
+            wake.note(u_id, "idle", "answered again", word=word, seconds=seconds)
+            return answered
+        async with get_pool().acquire() as conn:
+            switch = (await conn.fetchval(wake.SWITCH_SQL, u_id)) is True
+            muted = bool(await conn.fetchval(MIC_MUTED_SQL, u_id))
+        models = await asyncio.to_thread(side_talk.Models.get) if switch else None
+        if not switch or not models.words:
+            raise _WakeRefused(409, "wake_off")
+        if muted:
+            raise _WakeRefused(409, "mic_muted")
+        async with get_pool().acquire() as conn:
+            busy = await _robot_running(conn, u_id)
+        if busy:
+            raise _WakeRefused(409, "busy")
+        wait = wake.limiter.retry_after(u_id)
+        if wait is not None:
+            raise _WakeRefused(429, "wake_rate_limited", {"Retry-After": str(max(1, int(wait + 0.999)))})
+        wake.limiter.record(u_id, False)   # counted now, with no await since the check: requests at once count each
+        try:
+            heard = await wake.confirm(audio, models, word)
+        except Exception as exc:   # the recognizer failed: logged (its type only), counted, and no wake
+            log.warning("wake call for patient %s: the name check failed (%s)", u_id, type(exc).__name__)
+            raise _WakeRefused(503, "wake_check_failed") from None
+        if not heard["confirmed"]:
+            wake.remember(u_id, rid, {"refused": "not_confirmed"})
+            wake.note(u_id, "idle", "not_confirmed", word=word, seconds=seconds, ms=heard["ms"])
+            raise HTTPException(422, "not_confirmed")
+        wake.limiter.mark_woke(u_id)   # a wake: the gap starts
+        now = datetime.now(timezone.utc)
+        async with get_pool().acquire() as conn, conn.transaction():
+            await conn.execute(WAKE_LOCK_SQL, u_id)
+            task_id = await conn.fetchval(WAKE_REQUEST_SQL, u_id, rid) if rid is not None else None
+            if task_id is None:
+                if await _robot_running(conn, u_id):   # another request or a visit started while the name was checked
+                    raise _WakeRefused(409, "busy")
+                from app.services import demo_medicine
+                # A risk utterance keeps the existing help path. Otherwise the waiting medicine takes priority over a
+                # conversation when 小慈 is called: a queued visit starts now, else the skipped doses come back.
+                task_id = None
+                if not heard["risk"]:
+                    task_id = (await _wake_medicine(conn, u_id, rid)
+                               or await demo_medicine.resume(conn, u_id, rid, now))
+                if task_id is None:
+                    task_id = await reachy_tasks.enqueue_reachy_task(
+                        conn, u_id, now, [], "checkin", now + timedelta(seconds=wake.TASK_SECONDS),
+                        detail=wake.detail(rid, heard["risk"]))
+                if task_id is None:
+                    raise _WakeRefused(403, "robot_consent_required")
+        if heard["request"] or heard["risk"]:
+            # the words said with the name: the live chat's first stretch hears them, the text chat stores and judges
+            # them, and both answer a risk with the help line
+            wake.keep(str(task_id), u_id, audio, heard["text"])
+        answer = {"task_id": str(task_id)}
+        wake.remember(u_id, rid, answer)
+        wake.note(u_id, "idle", "woke", word=word, seconds=seconds, ms=heard["ms"], request=heard["request"],
+                  risk=heard["risk"])
+        return answer
+    except _WakeRefused as refused:
+        wake.note(u_id, "idle", refused.outcome, word=word, seconds=seconds)
+        raise HTTPException(refused.status, refused.outcome, headers=refused.headers) from None
+
+
+def _hearing_dose(u_id: int):
+    """The patient's live robot dose session while its dose has no result yet, else None: a segment of the 「我吃完了」
+    listener the robot sends now was heard around that dose."""
+    session = _dose_session(u_id)
+    return session if session is not None and session.live() and not session.dose_emotion_done else None
+
+
+async def _dose_voice(session, audio: bytes, heard_at: float) -> None:
+    """The voice model's reading of one listener segment (voice_emotion.read, off the event loop; None without the
+    model) as a voice sample of the dose session, if that session still waits for its result. Never raises; nothing
+    is logged: the reading is mood data, and the audio is never kept."""
+    try:
+        reading = await voice_emotion.read(audio)
+        if reading is not None and not session.ended and not session.dose_emotion_done:
+            dose_emotion.add_voice(session, heard_at, reading)
+    except Exception as exc:
+        log.warning("dose voice reading failed (%s)", type(exc).__name__)
 
 
 # ── Check-in conversations ───────────────────────────────────────────────────
@@ -532,16 +829,19 @@ async def _own_conversation(conn, device: dict, conversation_id: str):
     except ValueError as exc:
         raise HTTPException(404, "Conversation not found") from exc
     row = await conn.fetchrow(
-        "SELECT conversation_id, language, ended_at, risk_flag, followup_memory_id, live, companion FROM conversation "
-        "WHERE conversation_id = $1::uuid AND u_id = $2 FOR UPDATE", conversation_id, device["u_id"])
+        "SELECT conversation_id, language, ended_at, end_reason, risk_flag, followup_memory_id, live, companion "
+        "FROM conversation WHERE conversation_id = $1::uuid AND u_id = $2 FOR UPDATE", conversation_id, device["u_id"])
     if not row:
         raise HTTPException(404, "Conversation not found")
     return row
 
 
 async def _history(conn, conversation_id) -> list[dict]:
+    # A live chat's reply the robot never played (metrics.live.suppressed) is left out, as the live chat's own history
+    # and the after-chat summary leave it out: after a fallback, the text chat goes on from what 小慈 said
     rows = await conn.fetch(
-        "SELECT role, text FROM conversation_turn WHERE conversation_id = $1::uuid ORDER BY turn_id",
+        "SELECT role, text FROM conversation_turn WHERE conversation_id = $1::uuid "
+        f"AND {after_chat.NOT_SUPPRESSED_SQL} ORDER BY turn_id",
         str(conversation_id))
     return [dict(row) for row in rows]
 
@@ -579,11 +879,18 @@ def _spoken(reply: str, language: str, end: bool, reply_turn_id: int, u_id: int,
 @router.post("/conversations")
 async def conversation_start(payload: ConversationStartPayload, device: dict = Depends(get_device)):
     """Open a check-in conversation for a task leased by this robot; returns the opening line. A companion session
-    (robot app 0.9.0 sends companion: true) is stored as such: its chat has no turn limit (companion spec 3.3)."""
+    (robot app 0.9.0 sends companion: true) is stored as such: its chat has no turn limit (companion spec 3.3). A wake
+    call's task (reachy_tasks.is_wake) opens with the wake_ack line, 小慈's answer to being called; when words came
+    with the name (wake.take: the server kept them), they are the chat's first patient turn: a risk (the keyword
+    screen now, or wake.confirm's kept in the task, reachy_tasks.wake_risk) is answered with the help line (end and
+    risk true) and family alerted, as a keyword turn is; other words are judged by the risk model in the background
+    (_late_risk_check) and 小慈 asks for them again (live_session.REPEAT_LINES), since this chat's reply model never
+    heard them."""
     await _checkin_consent(device)
     language = conversation.language_of(payload.language)
     conversation_id = str(uuid.uuid4())
     memory_on = memory.consent_current(await consent_service.get_state(device["u_id"]))
+    words = wake_risk = words_turn = None
     async with get_pool().acquire() as conn, conn.transaction():
         task = await _leased_task(conn, device, payload.task_id)
         # The name: the memory 'name' entry (memory on), else the Reachy card's call name, else the registered name.
@@ -594,6 +901,12 @@ async def conversation_start(payload: ConversationStartPayload, device: dict = D
         if reminder_row is not None:   # a reminder's check-in without the live voice: the robot's own voice says it
             opening = reminder_row["text"]
             await reminders.said_by_robot(str(reminder["reminder_id"]), "robot_text")
+        elif reachy_tasks.is_wake(task):   # the robot woke for its name (services/wake.py): it answers the call
+            kept = wake.take(str(task["task_id"]), device["u_id"])   # left by a live chat that never opened
+            words = ((kept or {}).get("text") or "").strip() or None
+            wake_risk = (conversation.screen(words) if words else None) or reachy_tasks.wake_risk(task)
+            opening = (conversation.HELPLINE[language] if wake_risk else
+                       live_session.REPEAT_LINES[language] if words else voice_lines.line_text("wake_ack", language))
         elif task["reason"] == "checkin":
             opening = {
                 "zh-TW": "我來提醒您查看用藥時間表，並依照處方在排定時間服藥。若現在還沒到時間，請不要提前服用。需要我陪您確認嗎？",
@@ -606,7 +919,25 @@ async def conversation_start(payload: ConversationStartPayload, device: dict = D
             "companion) VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6::uuid, $7)",
             conversation_id, device["u_id"], str(task["task_id"]), language,
             ai_settings.main_model_id("reply"), str(followup["memory_id"]) if followup else None, payload.companion)
-        turn_id = await _add_turn(conn, conversation_id, device["u_id"], "reachy", opening)
+        if words:   # the wake call's words, said before 小慈 answered
+            words_turn = await _add_turn(conn, conversation_id, device["u_id"], "patient", words, bool(wake_risk),
+                                         metrics={"wake": True})
+        if wake_risk:   # the words never go to a model: the help line, family alerted (once per conversation)
+            await conversation.alert_family(
+                conn, device["u_id"], conversation_id,
+                conversation.safety_alert_text(device["name"], live_session.WAKE_QUOTE[language].format(
+                    text=words or ""), wake_risk), str(words_turn) if words_turn is not None else "wake")
+        turn_id = await _add_turn(conn, conversation_id, device["u_id"], "reachy", opening,
+                                  metrics={"server": {"risk": True, "risk_source": "keyword"}} if wake_risk else None)
+    if wake_risk:
+        log.warning("conversation %s: the words said with the wake call screen as a risk: the help line",
+                    conversation_id)
+        return _spoken(opening, language, end=True, reply_turn_id=turn_id, u_id=device["u_id"], risk=True,
+                       conversation_id=conversation_id)
+    if words_turn is not None:   # layer 2 on the words said with the name; post-chat work waits for it
+        after_chat.track_risk_check(conversation_id, _in_background(_late_risk_check(
+            device["u_id"], device["name"], conversation_id, words_turn, words_turn, words,
+            [{"role": "patient", "text": words}], language)))
     # The forced get_today_dose_status call runs while the robot says the opening.
     _dose_openings[conversation_id] = _in_background(
         _open_dose_status(device["u_id"], conversation_id, turn_id, language, opening))
@@ -633,7 +964,80 @@ async def conversation_turn(conversation_id: str, payload: ConversationTurnPaylo
     stage took goes on Reachy's turn ({"server": ...}): risk_source says which layer found a risk (keyword,
     model, earlier, late_model) or none. server_ms (from the handler's start, after device auth, to the reply
     being stored) lets the robot tell the server's share of its wait from the network's.
+
+    A conversation the web page ended (the Reachy card's End conversation, live_session.WEB_END_REASON) still has the
+    patient's words screened: a risk gets the help line, anything else 409 (_turn_after_web_end). Post-chat work
+    waits (bounded) for a turn still being answered (after_chat.turn_running), so a press during one never has the
+    chat summarised before its reply and the late risk check it may start are in.
     """
+    try:
+        running = after_chat.turn_running(str(uuid.UUID(conversation_id)))
+    except ValueError:
+        running = contextlib.nullcontext()   # not a conversation id: _answer_turn answers 404
+    with running:
+        try:
+            return await _answer_turn(conversation_id, payload, device)
+        except _EndedOnWeb as ended:
+            return await _turn_after_web_end(device, ended, payload.text.strip())
+
+
+class _EndedOnWeb(Exception):
+    """A turn of a conversation the web page ended: _answer_turn raises it from its transaction, which has written
+    nothing, and conversation_turn screens the words outside it (_turn_after_web_end). `joined`: the capped turn(s)
+    whose words the keyword was found across (_capped_before), or None."""
+
+    def __init__(self, row, keyword: str | None, metrics: dict, received: float, joined: dict | None = None):
+        super().__init__(str(row["conversation_id"]))
+        self.row, self.keyword, self.metrics, self.received = row, keyword, metrics, received
+        self.joined = joined
+
+
+# Robot app 0.18.4 hands a turn over once MAX_TURN_WAIT_SECONDS (15 s) have passed while its words are still being
+# decoded ("capped": true in the turn's robot metrics) and sends the rest as the next turn, so 「我不想」 and 「活了」
+# can arrive as two turns that the keyword screen reads one by one (review of 16 Nov 2026). The capped turn is kept
+# here until the conversation's next patient turn, and that turn's words, when they screen as nothing by themselves,
+# are screened again joined to it (_answer_turn). In memory only, for at most CAPPED_JOIN_SECONDS: the rest comes
+# within the robot's decode time (13-42 s a segment on the Pi) and Reachy's answer to the capped part. After a restart
+# in between, the risk check (conversation.classify_risk, which reads the history) is what judges the two together.
+CAPPED_JOIN_SECONDS = 120.0
+FLAG_TURN_SQL = "UPDATE conversation_turn SET flagged = TRUE WHERE turn_id = $1"
+_capped_turns: dict[tuple, dict] = {}   # (u_id, conversation_id) -> {"text", "turn_ids", "at"}
+
+
+def _capped_key(u_id: int, conversation_id: str) -> tuple:
+    try:
+        return u_id, str(uuid.UUID(conversation_id))
+    except ValueError:
+        return u_id, conversation_id
+
+
+def _capped_before(u_id: int, conversation_id: str) -> dict | None:
+    """The patient's previous turn of this conversation when the robot capped it ({"text", "turn_ids"}: with the capped
+    turns before it, joined), taken out: only the next patient turn reads it. None when there is none or it is older
+    than CAPPED_JOIN_SECONDS."""
+    capped = _capped_turns.pop(_capped_key(u_id, conversation_id), None)
+    return capped if capped is not None and time.monotonic() - capped["at"] <= CAPPED_JOIN_SECONDS else None
+
+
+def _keep_capped(u_id: int, conversation_id: str, text: str, turn_id: int, before: dict | None) -> None:
+    """Keep a turn the robot capped for the conversation's next patient turn, after the capped turn(s) it follows
+    (`before`, when its own join found nothing: 「我」, 「不想」, 「活了」). Old entries are dropped here."""
+    now = time.monotonic()
+    for key in [key for key, kept in _capped_turns.items() if now - kept["at"] > CAPPED_JOIN_SECONDS]:
+        del _capped_turns[key]
+    joined = f"{before['text']} {text}" if before else text
+    _capped_turns[_capped_key(u_id, conversation_id)] = {
+        "text": joined[-conversation.MAX_TEXT:], "turn_ids": [*(before["turn_ids"] if before else ()), turn_id],
+        "at": now}
+
+
+def _risk_quote(text: str, joined: dict | None) -> str:
+    """The words a keyword risk is quoted with to family: across the capped turn(s) when it was found there."""
+    return f"{joined['text']} {text}" if joined else text
+
+
+async def _answer_turn(conversation_id: str, payload: ConversationTurnPayload, device: dict) -> dict:
+    """conversation_turn's work, the turn of a conversation still open."""
     received = time.monotonic()
     await _checkin_consent(device)
     consent_ms = _ms_since(received)
@@ -642,7 +1046,24 @@ async def conversation_turn(conversation_id: str, payload: ConversationTurnPaylo
         raise HTTPException(422, "Empty turn")
     started = time.monotonic()
     keyword = conversation.screen(text)
+    # The previous turn the robot capped (robot app 0.18.4) and these words may be one utterance cut in two
+    # (「我不想」, 「活了」): words that screen as nothing alone are screened joined to it, with a space as the robot
+    # joins its own segments. A match takes the keyword path below with both turns flagged.
+    capped, joined = _capped_before(device["u_id"], conversation_id), None
+    if keyword is None and capped is not None:
+        keyword = conversation.screen(_risk_quote(text, capped))
+        joined = capped if keyword else None
     screen_ms = _ms_since(started)
+    # The patient's mood for this turn (affect.fuse, 8 Nov 2026): their words and the camera's reading of their face
+    # (the robot turns their speech into text itself, so the text chat has no voice to read: missing no_audio). Kept
+    # with the turn in the live chat's shape (live_session.turn_emotion); a clear mood goes to the reply model alone,
+    # as the live chat's mood note (live_session.mood_note)
+    words = affect.detect(text)
+    face = live_session.patient_face(device["u_id"])
+    emotion = live_session.turn_emotion(
+        words, None, face, voice_reason="no_audio",
+        face_reason=None if face is not None else live_session.face_missing(device["u_id"]))
+    turn_metrics = {"emotion": emotion} if payload.metrics is None else {"robot": payload.metrics, "emotion": emotion}
     opening = _dose_openings.get(conversation_id)
     if opening is not None:   # the opening's tool call is still running: the first reply should have its answer
         try:
@@ -653,10 +1074,11 @@ async def conversation_turn(conversation_id: str, payload: ConversationTurnPaylo
     async with get_pool().acquire() as conn, conn.transaction():
         row = await _own_conversation(conn, device, conversation_id)
         if row["ended_at"] is not None:
+            if row["end_reason"] == live_session.WEB_END_REASON:
+                raise _EndedOnWeb(row, keyword, turn_metrics, received, joined)   # its words are still screened
             raise HTTPException(409, "Conversation has ended")
         cid, language = str(row["conversation_id"]), row["language"]
-        turn_id = await _add_turn(conn, cid, device["u_id"], "patient", text, bool(keyword),
-                                  metrics=None if payload.metrics is None else {"robot": payload.metrics})
+        turn_id = await _add_turn(conn, cid, device["u_id"], "patient", text, bool(keyword), metrics=turn_metrics)
         history = await _history(conn, cid)
         patient_turns = sum(1 for turn in history if turn["role"] == "patient") - _live_patient_turns(row)
         # A companion chat (robot app 0.9.0, companion spec 3.3) has no turn limit: a goodbye or a risk ends it, or
@@ -688,9 +1110,18 @@ async def conversation_turn(conversation_id: str, payload: ConversationTurnPaylo
             dose = conversation.DoseTool(exchange=conversation.dose_exchange(record),
                                          lookup=_dose_lookup(device["u_id"], cid))
         if keyword:   # the words never go to the model
+            if joined is not None:   # found across a capped turn: its words are part of the risk too
+                log.info("conversation %s: the words of a turn the robot capped and the next one screen as a risk "
+                         "together", cid)
+                for earlier in joined["turn_ids"]:
+                    await conn.execute(FLAG_TURN_SQL, earlier)
             await conversation.alert_family(conn, device["u_id"], cid,
-                                            conversation.safety_alert_text(device["name"], text, keyword),
+                                            conversation.safety_alert_text(device["name"], _risk_quote(text, joined),
+                                                                           keyword),
                                             str(turn_id))
+    if (payload.metrics or {}).get("capped") is True and not (keyword or row["risk_flag"]):
+        # the rest of these words comes as the next turn: it is screened joined to them
+        _keep_capped(device["u_id"], cid, text, turn_id, capped)
     db_ms = _ms_since(started)
     llm = {"llm_ms": 0, "fallback_used": False, "attempts": []}   # fixed lines never call the model
     check = {"risk_ms": 0, "risk_result": None, "risk_attempts": []}
@@ -701,8 +1132,10 @@ async def conversation_turn(conversation_id: str, payload: ConversationTurnPaylo
         # No connection is held while the (possibly slow, free-tier) model answers. The risk check never gets
         # the memory block.
         classifying = asyncio.create_task(conversation.classify_risk(history, language))
-        replying = (None if closing
-                    else asyncio.create_task(conversation.reply_with_metrics(history, language, block, dose=dose)))
+        mood = (live_session.mood_note(language, emotion["label"], emotion["source"], emotion["confidence"])
+                if emotion["label"] in affect.AFFECTS else "")
+        replying = (None if closing else asyncio.create_task(
+            conversation.reply_with_metrics(history, language, block, dose=dose, mood=mood)))
         kind, check = await classifying
         risk, end, source = kind is not None, True, "model" if kind else "none"
         if kind:
@@ -734,12 +1167,66 @@ async def conversation_turn(conversation_id: str, payload: ConversationTurnPaylo
             "server_ms": _ms_since(received)}
 
 
+async def _turn_after_web_end(device: dict, ended: _EndedOnWeb, text: str) -> dict:
+    """A turn of a text chat the web page ended (api_reachy.end_checkin) while the robot kept listening: the robot
+    learns of the end only now. The patient's words are still screened, by the keyword layer (conversation.screen;
+    joined to the previous turn when the robot capped it, as in an open chat: _answer_turn) and the model
+    (conversation.classify_risk, within its deadline, no connection held meanwhile); a conversation a late risk check
+    flagged after the press (risk_flag) counts as a risk too. A risk is answered as a risk turn: the words
+    stored (flagged when these words were the risk, as in an open chat), family alerted (conversation.alert_family,
+    once per conversation), and the help line with end and risk true, which the robot says in its own path before it
+    ends its chat as risk. A model check with no answer (unknown) is retried as in an open chat: the words are stored
+    unflagged, with the check on their own turn (there is no reply), and _late_risk_check judges them in the
+    background (a risk flags them and alerts family); the turn still gets 409. Anything else: 409, as for any ended
+    conversation, and nothing is stored. Only this ending: after any other, the robot itself (or a risk) ended the
+    chat, so no words of the patient's are still on their way."""
+    row, keyword = ended.row, ended.keyword
+    cid, language = str(row["conversation_id"]), row["language"]
+    kind, check, judged = keyword, {"risk_ms": 0, "risk_result": None, "risk_attempts": []}, []
+    if not (keyword or row["risk_flag"]):
+        async with get_pool().acquire() as conn:
+            judged = await _history(conn, cid) + [{"role": "patient", "text": text}]
+        kind, check = await conversation.classify_risk(judged, language)
+    server = {"after_end": live_session.WEB_END_REASON, **check}
+    async with get_pool().acquire() as conn, conn.transaction():
+        row = await _own_conversation(conn, device, cid)   # again, under its lock: a late check may have flagged it
+        risk = bool(kind or row["risk_flag"])
+        if not risk and check["risk_result"] != "unknown":
+            raise HTTPException(409, "Conversation has ended")
+        turn_id = await _add_turn(conn, cid, device["u_id"], "patient", text, bool(kind),
+                                  metrics=ended.metrics if risk else {**ended.metrics, "server": server})
+        joined = ended.joined if keyword else None   # the keyword was found across a capped turn (_answer_turn)
+        for earlier in (joined or {}).get("turn_ids", ()):
+            await conn.execute(FLAG_TURN_SQL, earlier)
+        if kind:
+            await conversation.alert_family(conn, device["u_id"], cid,
+                                            conversation.safety_alert_text(device["name"], _risk_quote(text, joined),
+                                                                           kind), str(turn_id))
+        if risk:
+            source = "keyword" if keyword else "model" if kind else "earlier"
+            reply = conversation.HELPLINE[language]
+            server = {"received_to_reply_ms": _ms_since(ended.received), "risk": True, "risk_source": source, **server}
+            reply_turn_id = await _add_turn(conn, cid, device["u_id"], "reachy", reply, metrics={"server": server})
+    if not risk:
+        rate_limited = any(attempt.get("status") == 429 for attempt in check["risk_attempts"])
+        after_chat.track_risk_check(cid, _in_background(_late_risk_check(
+            device["u_id"], device["name"], cid, turn_id, turn_id, text, judged, language, rate_limited)))
+        log.warning("conversation %s: the patient spoke after the chat was ended on the web page and the risk check "
+                    "had no answer: kept for the late risk check", cid)
+        raise HTTPException(409, "Conversation has ended")
+    log.warning("conversation %s: the patient spoke after the chat was ended on the web page, a risk (%s): the help "
+                "line", cid, source)
+    return {**_spoken(reply, language, end=True, reply_turn_id=reply_turn_id, u_id=device["u_id"], risk=True),
+            "server_ms": _ms_since(ended.received)}
+
+
 async def _late_risk_check(u_id: int, name: str, conversation_id: str, turn_id: int, reply_turn_id: int,
                            text: str, history: list[dict], language: str, rate_limited: bool = False) -> None:
     """The turn's risk judgement failed or ran out of time, and Reachy answered without it: ask again with longer
     while nobody waits (after a pause when OpenRouter rate-limited the first one). A risk flags the turn and alerts
     family (still once per conversation), and any next turn of the conversation gets the help line. The result
-    goes on Reachy's turn as late_risk_* server metrics.
+    goes on Reachy's turn as late_risk_* server metrics (reply_turn_id: the patient's own turn after a web end, which
+    has no reply, _turn_after_web_end).
 
     It keeps running even when consent is withdrawn meanwhile: it judges words spoken under consent, and alerts
     continue after withdrawal (robot notice §6). Post-chat work for the conversation waits for it (bounded), so a
@@ -822,6 +1309,7 @@ async def conversation_end(conversation_id: str, payload: ConversationEndPayload
 
 LIVE_CHAT_OPEN = 4409   # WebSocket close code: this patient already has a live chat running
 _live_chats: dict[int, live_session.LiveRelay] = {}   # u_id -> the patient's running live chat (this process)
+reachy_tasks.find_live_chat = _live_chats.get
 reminders.find_relay = _live_chats.get   # a reminder that fires during a live chat is said through its relay
 
 
@@ -857,11 +1345,26 @@ async def conversation_live(websocket: WebSocket):
         free()
 
 
+@router.websocket("/call")
+async def call(websocket: WebSocket):
+    """The robot's side of a family call (services/family_call.py, robot app 0.15.2): it names its leased family_call
+    task first. Device port only; get_device_ws closes the socket itself on a bad key (4401) or without robot consent
+    (4403)."""
+    device = await get_device_ws(websocket)
+    if device is None:
+        return
+    await websocket.accept()
+    await family_call.run_robot(live_session.WebSocketRobot(websocket), device)
+
+
 @router.post("/heartbeat")
 async def heartbeat(payload: HeartbeatPayload, device: dict = Depends(get_device_for_heartbeat)):
     server_time = datetime.now(timezone.utc).isoformat()
     if device["revoked"] or not device["consent_current"]:
-        return {"stop_all": True, "microphone": False, "server_time": server_time}
+        stop = {"stop_all": True, "microphone": False, "server_time": server_time}
+        if "wake_call" in (payload.features or []):
+            stop["wake_call"] = False   # said outright: a missing key means an older server, which changes nothing
+        return stop
     detail = {"vision_fps": payload.vision_fps, "bridge_version": payload.bridge_version,
               "missing_clips": payload.missing_clips}
     if payload.camera is not None:
@@ -870,10 +1373,22 @@ async def heartbeat(payload: HeartbeatPayload, device: dict = Depends(get_device
         detail["companion"] = True   # a companion session runs; companion_task (below) names the task it belongs to
     if payload.microphone_volume is not None:
         detail["microphone_volume"] = payload.microphone_volume   # the Reachy card shows it (/api/reachy/status)
+    if payload.features:
+        detail["features"] = [str(name)[:40] for name in payload.features]   # family_call.robot_can_call reads it
     control = robot_control.from_heartbeat(str(device["device_id"]), device["u_id"], payload.control)
     if control is not None:
         detail["control"] = control   # PATCH /api/reachy/settings calls it; /api/reachy/status never shows it
     async with get_pool().acquire() as conn, conn.transaction():
+        timings = await robot_timings.read(conn, device["u_id"], ensure=True)
+        if payload.timings_applied_version:
+            # 30 Nov 2026: keep the last applied version, even if a newer save is waiting for the next beat.
+            # The dashboard only confirms a version matching the patient's current settings.
+            detail["timings_applied_version"] = payload.timings_applied_version
+            await conn.execute(
+                "UPDATE reachy_device SET applied_timing_version = $2, "
+                "applied_timing_at = CASE WHEN applied_timing_version IS DISTINCT FROM $2 "
+                "THEN NOW() ELSE COALESCE(applied_timing_at, NOW()) END WHERE device_id = $1::uuid",
+                device["device_id"], payload.timings_applied_version)
         if payload.companion:
             # The task the session belongs to (a plain read, no lock): the missed-dose job releases a meal retry's
             # hold only in that task's own chat (reachy_tasks.meal_retry_waiting_sql), as the flag lags a heartbeat.
@@ -895,8 +1410,21 @@ async def heartbeat(payload: HeartbeatPayload, device: dict = Depends(get_device
     except Exception:
         log.warning("heartbeat: the medicine-task check failed; answering task_due false", exc_info=True)
         task_due = False
-    microphone = consent_service.is_current(await consent_service.get_state(device["u_id"]), "robot_microphone")
-    answer = {"stop_all": False, "microphone": microphone, "server_time": server_time, "task_due": task_due}
+    # The optional one-flow flag never changes the deployed task_due answer, even if its extra read fails.
+    task_due_handoff = False
+    relay = reachy_tasks.companion_chat(device["u_id"])
+    if task_due and relay is not None:
+        try:
+            async with get_pool().acquire() as conn:
+                tasks = await reachy_tasks.due_medicine_tasks(conn, device["u_id"])
+            if reachy_tasks.companion_chat(device["u_id"]) is relay:
+                task_due_handoff = any(reachy_tasks.chat_handoff(t, relay.conversation_id) for t in tasks)
+        except Exception:
+            log.warning("heartbeat: the chat-handoff check failed; keeping the deployed task_due answer", exc_info=True)
+    state = await consent_service.get_state(device["u_id"])
+    microphone = consent_service.is_current(state, "robot_microphone")
+    answer = {"stop_all": False, "microphone": microphone, "server_time": server_time, "task_due": task_due,
+              "task_due_handoff": task_due_handoff, "timing_settings": timings}
     # Quick fix 8: the Reachy card's microphone switch. While it is true, the robot app (0.17.1) sets the daemon's
     # microphone volume to 0. A failing read leaves it out, which the robot takes as an older server's answer: nothing
     # changes, so a failed read never mutes or unmutes it.
@@ -905,7 +1433,20 @@ async def heartbeat(payload: HeartbeatPayload, device: dict = Depends(get_device
             answer["mic_muted"] = bool(await conn.fetchval(MIC_MUTED_SQL, device["u_id"]))
     except Exception:
         log.warning("heartbeat: the microphone switch read failed; answering without mic_muted", exc_info=True)
+    if "wake_call" in (payload.features or []):
+        answer["wake_call"] = await _wake_call(device["u_id"], state, answer.get("mic_muted"))
     return answer
+
+
+async def _wake_call(u_id: int, state: dict, mic_muted: bool | None) -> bool:
+    """The heartbeat's wake_call for a robot that announced the feature: whether it may listen for its name while idle
+    (services/wake.py). True only with LIVE_VOICE_TEST and a live voice target (wake.available), check-in consent
+    current (the robot's own consent is the heartbeat's stop_all), the patient's switch on ("user".reachy_wake), the
+    microphone not muted (a failed read of it is no answer: false) and SenseVoice loaded (wake.models_ready, never
+    loaded here). So withdrawing any of them stops the robot's idle listening within one heartbeat (10 s)."""
+    if not (wake.available() and reachy_tasks.checkin_allowed(state) and mic_muted is False and wake.models_ready()):
+        return False
+    return await wake.switch_on(u_id)
 
 
 # ── Monitor (same payloads as /api/intake/monitor/*) ─────────────────────────
@@ -1086,4 +1627,15 @@ async def monitor_frame(session_id: str = Form(...), generation: str = Form(...)
 async def monitor_end(payload: EndPayload, device: dict = Depends(get_device)):
     state = get_session(device, payload.session_id, payload.generation, CLIENT_TYPE)
     await registry.end(state)
+    await dose_emotion.flush(state)
     return {"success": True}
+
+
+@router.post("/logs")
+async def robot_logs(payload: RobotLogPayload, device: dict = Depends(get_device)):
+    """The robot's journal lines (medcare-robot-log service on the robot, 2 Dec 2026): the same tunnel as every device
+    call, so they arrive from any Wi-Fi. A line already stored (same id) is skipped; `stored` counts the new ones."""
+    async with get_pool().acquire() as conn:
+        stored = await robot_log.store(conn, device["device_id"], device["u_id"],
+                                       [line.model_dump() for line in payload.lines])
+    return {"stored": stored}

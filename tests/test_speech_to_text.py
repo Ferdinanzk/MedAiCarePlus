@@ -3,13 +3,16 @@ quick fixes 2 of 19 Oct 2026): the gate (a live voice target with a key, the rob
 limits, the call to OpenAI's transcription endpoint (faked here at the HTTP layer), the answer, the failures, and logs
 that never carry the words, the audio or the key."""
 
+import asyncio
 import io
 import logging
 import sys
 import time
 import types
 import wave
+from concurrent.futures import Future
 
+import numpy as np
 import pytest
 import requests
 
@@ -18,7 +21,7 @@ _asyncpg_stub.Pool = object
 sys.modules.setdefault("asyncpg", _asyncpg_stub)
 
 from app import config   # noqa: E402
-from app.services import ai_settings, consent_service, speech_to_text   # noqa: E402
+from app.services import ai_settings, consent_service, side_talk, speech_to_text   # noqa: E402
 from app.services.device_auth import get_device   # noqa: E402
 from tests import test_device_api   # noqa: E402
 
@@ -63,6 +66,7 @@ def stt(env, monkeypatch):
         return w.consent
 
     monkeypatch.setattr(speech_to_text.requests, "post", post)
+    monkeypatch.setattr(side_talk.Models, "loaded", lambda: None)
     monkeypatch.setattr(ai_settings, "live_target", lambda snapshot=None: w.target)
     monkeypatch.setattr(consent_service, "get_state", get_state)
     w.robot = env.robot
@@ -84,6 +88,8 @@ def _stt(w, audio=ONE_SECOND, language="zh-TW"):
 # ── the call ──
 
 def test_the_settings_are_the_contracts():
+    assert speech_to_text.LOCAL_STT_SECONDS == 2.0
+    assert speech_to_text.TOTAL_STT_SECONDS == 6.0
     assert speech_to_text.STT_MODEL == "gpt-4o-mini-transcribe"   # OpenAI's docs, checked 19 Oct 2026
     assert speech_to_text.STT_TIMEOUT_SECONDS == 8
     assert speech_to_text.TRANSCRIBE_URL == "https://api.openai.com/v1/audio/transcriptions"
@@ -202,9 +208,8 @@ def test_any_failure_is_a_502_with_one_warning_and_no_words(stt, caplog, answer,
 
 
 def test_a_call_that_takes_too_long_is_given_up(stt, monkeypatch, caplog):
-    """requests' timeout limits each connect and each read, not the whole call: the route waits STT_TIMEOUT_SECONDS
-    in all, and the robot then uses its own Whisper."""
-    monkeypatch.setattr(speech_to_text, "STT_TIMEOUT_SECONDS", 0.2)
+    """requests' timeout limits each connect and each read; TOTAL_STT_SECONDS bounds the whole call."""
+    monkeypatch.setattr(speech_to_text, "TOTAL_STT_SECONDS", 0.2)
     stt.delay = 1.0
     started = time.monotonic()
     with caplog.at_level(logging.WARNING, logger="app.services.speech_to_text"):
@@ -222,3 +227,152 @@ def test_a_transcript_is_never_logged_nor_the_audio_nor_the_key(stt, caplog):
     assert WORDS not in caplog.text and "sk-x" not in caplog.text
     lines = [r.getMessage() for r in caplog.records if r.name == "app.services.speech_to_text"]
     assert len(lines) == 1 and "1.0 s" in lines[0] and "ms" in lines[0]   # the length and the time only
+
+
+# ── SenseVoice already loaded on the laptop (23 Nov 2026) ──
+
+@pytest.fixture
+def local(stt, monkeypatch):
+    """The already loaded SenseVoice, patched at its shared worker entry point; never load models on demand."""
+    w = types.SimpleNamespace(models=types.SimpleNamespace(words=True), text=WORDS, error=None, delay=0.0, calls=[])
+
+    async def transcribe(models, samples):
+        assert models is w.models
+        w.calls.append(samples)
+        if w.delay:
+            await asyncio.sleep(w.delay)
+        if w.error is not None:
+            raise w.error
+        return {"text": w.text, "ms": 1}
+
+    def never_load():
+        pytest.fail("STT must never load models on demand")
+
+    monkeypatch.setattr(side_talk.Models, "loaded", lambda: w.models)
+    monkeypatch.setattr(side_talk.Models, "get", never_load)
+    monkeypatch.setattr(side_talk, "transcribe_one", transcribe)
+    return w
+
+
+@pytest.fixture
+def pending_cloud(monkeypatch):
+    """An executor request already running: cancellation cannot stop its thread, and no network is used."""
+    w = types.SimpleNamespace(future=Future(), calls=[])
+
+    def submit(fn, *args):
+        w.calls.append((fn, args))
+        assert w.future.set_running_or_notify_cancel()
+        return w.future
+
+    monkeypatch.setattr(speech_to_text, "_pool", types.SimpleNamespace(submit=submit))
+    yield w
+    if not w.future.done():
+        w.future.set_exception(requests.Timeout(WORDS))   # a late failure must also be ignored
+
+
+@pytest.mark.parametrize("words", ["吃完", "吃好", "吃了", "吃过", "吃過", "吞了", "吞下", "服用了", "好了", "完成",
+                                  "FINISHED", "DONE", "TOOK IT", "TAKEN", "我還沒吃完", "飯吃完了"])
+def test_a_local_done_word_returns_without_waiting_for_openai_and_leaves_claim_rules_to_the_robot(
+        stt, local, pending_cloud, caplog, words):
+    local.text = words
+    pcm = b"\x00\x80\xff\x7f\x00\x00\x00\x40" * 4000
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="app.services.speech_to_text"):
+        response = _stt(stt, audio=pcm)
+    assert time.monotonic() - started < 1.0
+    assert response.status_code == 200
+    body = response.json()
+    assert body["text"] == words and body["model"] == "sensevoice" and body["ms"] >= 0
+    assert len(local.calls) == 1 and local.calls[0].dtype == np.float32
+    np.testing.assert_array_equal(local.calls[0][:4], [-1.0, 32767 / 32768, 0.0, 0.5])
+    assert len(pending_cloud.calls) == 1 and pending_cloud.future.running()
+    lines = [r.getMessage() for r in caplog.records if r.name == "app.services.speech_to_text"]
+    assert len(lines) == 1 and "sensevoice" in lines[0] and "1.0 s" in lines[0] and "ms" in lines[0]
+    assert words not in caplog.text and "sk-x" not in caplog.text
+
+
+def test_local_words_without_a_done_phrase_still_use_openai(stt, local):
+    local.text = "請再說一次"
+    response = _stt(stt)
+    assert response.status_code == 200 and response.json()["text"] == WORDS
+    assert response.json()["model"] == speech_to_text.STT_MODEL and len(stt.posts) == 1
+
+
+@pytest.mark.parametrize("words", ["請再說一次", ""])
+def test_local_words_are_the_fallback_when_openai_fails(stt, local, words):
+    local.text = words
+    local.delay = 0.02   # cloud fails first: still wait for the bounded local fallback
+    stt.answer = requests.Timeout("read timed out")
+    response = _stt(stt)
+    assert len(stt.posts) == 1
+    if words:
+        assert response.status_code == 200 and response.json()["text"] == words
+        assert response.json()["model"] == "sensevoice"
+    else:
+        assert response.status_code == 502 and response.json() == {"detail": "stt_failed"}
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_models_missing_or_without_words_leave_the_openai_path_unchanged(stt, local, loaded):
+    local.models = types.SimpleNamespace(words=False) if loaded else None
+    response = _stt(stt)
+    assert response.status_code == 200 and response.json()["model"] == speech_to_text.STT_MODEL
+    assert local.calls == [] and len(stt.posts) == 1
+
+
+@pytest.mark.parametrize("failure", ["error", "timeout"])
+def test_a_local_error_or_timeout_logs_only_its_type_and_uses_openai(stt, local, monkeypatch, caplog, failure):
+    monkeypatch.setattr(speech_to_text, "LOCAL_STT_SECONDS", 0.02)
+    stt.delay = 0.05   # let the local failure happen before the cloud answer
+    if failure == "error":
+        local.error = ValueError(WORDS)
+    else:
+        local.delay = 1.0
+    with caplog.at_level(logging.INFO, logger="app.services.speech_to_text"):
+        response = _stt(stt)
+    assert response.status_code == 200 and response.json()["model"] == speech_to_text.STT_MODEL
+    assert len(stt.posts) == 1
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == ["local speech-to-text failed (%s)" % ("ValueError" if failure == "error" else "TimeoutError")]
+    assert WORDS not in caplog.text and "sk-x" not in caplog.text
+
+
+def test_cloud_answer_does_not_wait_for_a_busy_local_worker(stt, local, monkeypatch):
+    local.delay = 2.0
+    monkeypatch.setattr(speech_to_text, "TOTAL_STT_SECONDS", 0.2)
+    started = time.monotonic()
+    response = _stt(stt)
+    assert response.status_code == 200 and response.json()["model"] == speech_to_text.STT_MODEL
+    assert time.monotonic() - started < 1.0
+
+
+def test_both_decoders_failing_raises_stt_failed(stt, local, caplog):
+    local.error = ValueError(WORDS)
+    stt.answer = requests.Timeout(WORDS)
+    with caplog.at_level(logging.WARNING), pytest.raises(speech_to_text.SttFailed):
+        asyncio.run(speech_to_text.transcribe(ONE_SECOND, "zh-TW", "sk-x"))
+    assert "local speech-to-text failed (ValueError)" in caplog.text
+    assert "speech-to-text failed (Timeout)" in caplog.text
+    assert WORDS not in caplog.text and "sk-x" not in caplog.text
+
+
+@pytest.mark.parametrize("local_result", ["words", "empty", "busy"])
+def test_total_deadline_returns_local_words_or_raises_without_waiting_for_cloud(
+        stt, local, pending_cloud, monkeypatch, caplog, local_result):
+    """The deadline includes local work, even if its worker is still busy; the cloud is already in flight."""
+    monkeypatch.setattr(speech_to_text, "TOTAL_STT_SECONDS", 0.1)
+    local.text = "請再說一次" if local_result == "words" else ""
+    local.delay = 2.0 if local_result == "busy" else 0.02
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="app.services.speech_to_text"):
+        if local_result == "words":
+            body = asyncio.run(speech_to_text.transcribe(ONE_SECOND, "zh-TW", "sk-x"))
+            assert body["text"] == local.text and body["model"] == "sensevoice"
+            assert "ms (sensevoice)" in caplog.text
+        else:
+            with pytest.raises(speech_to_text.SttFailed):
+                asyncio.run(speech_to_text.transcribe(ONE_SECOND, "zh-TW", "sk-x"))
+    assert 0.09 <= time.monotonic() - started < 0.5
+    assert len(pending_cloud.calls) == 1 and pending_cloud.future.running()
+    assert "speech-to-text failed (TimeoutError)" in caplog.text
+    assert "請再說一次" not in caplog.text and "sk-x" not in caplog.text

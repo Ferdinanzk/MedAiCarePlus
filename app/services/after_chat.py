@@ -16,8 +16,10 @@ chats the task missed (background tasks die with every container rebuild) and fa
   chat still unfinished RETRY_DAYS after it ended (end_stale)."""
 
 import asyncio
+import contextlib
 import logging
 
+from app import config
 from app.database import get_pool
 from app.services import consent_service, conversation, memory, outbox
 
@@ -33,8 +35,16 @@ ANALYSIS_SCOPES = ("core", "cloud_voice", "conversation_analysis")   # needed fo
 RATE_LIMIT_REFUND_MINUTES = 10
 INCOMPLETE_TEXT = ("Reachy could not finish the end-of-chat safety check of a check-in conversation: the AI "
                    "service did not answer. Please read the conversation in the app.")
+# A turn the robot never played: GPT-Live's reply to side talk or to a name that was a sound-alike, stored with
+# metrics.live.suppressed (live_session._close_reachy). The summary's input leaves it out, and so do the live chat's
+# history reads (live_session._history): 小慈 never said it
+NOT_SUPPRESSED_SQL = "NOT COALESCE((metrics->'live'->>'suppressed')::boolean, FALSE)"
 _running: set[str] = set()   # one process serves both ports and the scheduler (app.serve)
 _risk_checks: dict[str, set] = {}   # conversation id -> its late risk checks still running (api_device)
+_turns: dict[str, set] = {}   # conversation id -> its robot turns still being answered (api_device.conversation_turn)
+# The longest post-chat work waits for those turns: the reply's deadline and the risk check's (they run side by side,
+# after the wait for the opening's dose status), plus a margin
+TURN_WAIT_SECONDS = config.LLM_DEADLINE_SECONDS + conversation.RISK_DEADLINE_SECONDS + 10
 
 
 def track_risk_check(conversation_id: str, task: asyncio.Task) -> None:
@@ -48,6 +58,34 @@ def track_risk_check(conversation_id: str, task: asyncio.Task) -> None:
             del _risk_checks[conversation_id]
 
     task.add_done_callback(finished)
+
+
+@contextlib.contextmanager
+def turn_running(conversation_id: str):
+    """A robot turn of this conversation is being answered (api_device.conversation_turn, from its start to its
+    answer): post-chat work waits for it before claiming the chat, so the turn's words, Reachy's reply and the late
+    risk check it may start (track_risk_check) all count. A chat the Reachy card's End conversation ended
+    (api_reachy.end_checkin) can have one running: the press does not wait for the robot."""
+    turns = _turns.setdefault(conversation_id, set())
+    done = asyncio.get_running_loop().create_future()
+    turns.add(done)
+    try:
+        yield
+    finally:
+        done.set_result(None)
+        turns.discard(done)
+        if not turns and _turns.get(conversation_id) is turns:
+            del _turns[conversation_id]
+
+
+async def _wait_for_turns(conversation_id: str) -> None:
+    loop = asyncio.get_running_loop()
+    turns = [done for done in _turns.get(conversation_id, ()) if not done.done() and done.get_loop() is loop]
+    if not turns:
+        return
+    _, pending = await asyncio.wait(turns, timeout=TURN_WAIT_SECONDS)
+    if pending:
+        log.warning("conversation %s: a robot turn is still being answered; post-chat work goes ahead", conversation_id)
 
 
 def risk_check_wait() -> float:
@@ -74,6 +112,7 @@ async def process(conversation_id: str, u_id: int) -> str | None:
         return None
     _running.add(conversation_id)   # before the wait, so the sweep can't start it twice meanwhile
     try:
+        await _wait_for_turns(conversation_id)   # first: a turn registers its late risk check before it answers
         await _wait_for_risk_checks(conversation_id)
         return await _process(conversation_id, u_id)
     finally:
@@ -193,8 +232,8 @@ async def _process(conversation_id: str, u_id: int) -> str | None:
         if chat is None:
             return await _close_unfinished(conn, conversation_id, u_id)
         history = [dict(row) for row in await conn.fetch(
-            "SELECT role, text FROM conversation_turn WHERE conversation_id = $1::uuid ORDER BY turn_id",
-            conversation_id)]
+            f"SELECT role, text FROM conversation_turn WHERE conversation_id = $1::uuid AND {NOT_SUPPRESSED_SQL} "
+            "ORDER BY turn_id", conversation_id)]
     language = conversation.language_of(chat["language"])
     if chat["risk_flag"]:
         # Family were alerted by an earlier layer; the words never reach a model (summary NULL, mood unknown).

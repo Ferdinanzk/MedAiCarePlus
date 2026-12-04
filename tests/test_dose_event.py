@@ -209,6 +209,42 @@ def test_the_words_for_each_outcome_and_a_calm_mood_adds_nothing():
     assert dose_event._when("10/14 08:00") == "10/14 08:00"
 
 
+def test_the_family_mood_line_is_the_servers_face_alone_when_reliable():
+    """16 Nov 2026 (the user): family's line is the server's face reading of the dose session, face only; the voice
+    and the words are the app's. Wording unchanged."""
+    face = {"top": "sad", "confidence": 0.66, "basis": "event", "basis_samples": 9, "samples": 30,
+            "mostly_occluded": False, "uncertain": False, "source": "server_face"}
+    robot = {"top": "neutral", "confidence": 0.5, "samples": 1, "fused_samples": 0}
+    mood = {"label": "sad", "confidence": 0.95, "sources": ["face", "voice", "words"]}
+    assert dose_report.family_face({"emotion_face": face, "emotion": robot, "mood": mood}) is face
+    assert dose_report.family_face({"emotion": robot}) is robot                        # no server reading: legacy
+    assert dose_report.family_face(None) is None
+    assert dose_report.emotion_note(face) == ("😟 情緒：鏡頭判斷當時看起來難過（可能性 66%），請多關心",
+                                              "😟 Mood: the camera read the patient as sad at the time (66%); "
+                                              "a kind word may help")
+    # Only a reliable face: never one flagged unsure or mostly covered.
+    assert dose_report.emotion_note({**face, "uncertain": True}) is None
+    assert dose_report.emotion_note({**face, "mostly_occluded": True}) is None
+    # The robot's own summary: from the face alone (no sample fused with voice or words) and enough faces.
+    assert dose_report.emotion_note({"top": "sad", "confidence": 0.7, "samples": 1, "fused_samples": 0}) is None
+    assert dose_report.emotion_note({"top": "sad", "confidence": 0.7, "samples": 6, "fused_samples": 2}) is None
+    assert dose_report.emotion_note({"top": "sad", "confidence": 0.7, "samples": 6, "fused_samples": 0})
+    assert dose_report.emotion_note({"top": "sad", "confidence": 0.7})                 # a plain reading, as before
+    # The fused mood never reaches family, even when it is sad and the face is calm.
+    calm = {**face, "top": "neutral", "confidence": 0.7}
+    details = {"patient": "阿嬤", "meds": "Allegra", "slot": "10/14 08:00", "notes_zh": [], "notes_en": []}
+    text, _ = dose_confirmation._request_messages(details, "patient_claim", "conf-1", 34,
+                                                  evidence={"emotion_face": calm, "mood": mood, "emotion": robot})
+    assert "情緒" not in text["text"] and "Mood" not in text["text"]
+    text, _ = dose_confirmation._request_messages(details, "patient_claim", "conf-1", 34,
+                                                  evidence={"emotion_face": face, "emotion": robot})
+    assert "😟 情緒：鏡頭判斷當時看起來難過（可能性 66%）" in text["text"]
+    event = dose_event.message_text(patient="A", kind="watch", medication_name="X", verification=None,
+                                    intake="not_seen", confidence=None, event_time="10/14 08:00", needs_review=True,
+                                    emotion={**face, "uncertain": True}, video="none")
+    assert "情緒" not in event
+
+
 def test_a_confirmation_request_names_the_label_check_the_mood_and_an_earlier_video():
     details = {"patient": "阿嬤", "meds": "Allegra", "slot": "10/14 08:00", "notes_zh": [], "notes_en": []}
     evidence = {"confidence": 0.56, "verification": {"result": "uncertain"}, "emotion": {"top": "fear", "confidence": 0.7},

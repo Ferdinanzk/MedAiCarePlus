@@ -37,7 +37,8 @@ PATH_ROOTS = ("", "app", "reachy_app", "reachy_app/medcare_reachy", "frontend_so
 NOT_NAMES = {"GET", "POST", "PUT", "PATCH", "DELETE", "JSON", "HTTP", "PCM16"}
 SERVER_SENDS = ("ready", "flush", "say", "fallback", "end")
 ROBOT_SENDS = ("start", "end", "playing", "idle")
-CARD_WORDS = ("What should Reachy call you?", "Reachy 要怎麼稱呼您？", "Live voice (test)", "即時語音（測試）")
+# The card's words for the call name: the robot is 小慈 in the zh-TW app text since 15 Nov 2026
+CARD_WORDS = ("What should Reachy call you?", "小慈要怎麼稱呼您？", "Live voice (test)", "即時語音（測試）")
 
 SPAN = re.compile(r"`([^`\n]+)`")
 CONSTANT = re.compile(r"(?:([a-z_][a-z0-9_]*)\.)?([A-Z][A-Z0-9_]+) = (\S+)")

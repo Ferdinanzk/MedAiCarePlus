@@ -14,7 +14,8 @@ from app.dependencies import get_consented_user
 from app.services.line_service import LineService, verification_success_text
 from app.services import dose_confirmation, dose_safety, dose_video, line_pause, line_photo, outbox
 from app.database import get_pool
-from pydantic import BaseModel
+from app.services import robot_timings
+from pydantic import BaseModel, Field, StrictInt
 from typing import Optional
 
 
@@ -28,6 +29,10 @@ class NotificationSettingsPayload(BaseModel):
     # Overdose protection (services/dose_safety.py), on by default. Left out (an older client): the stored value is
     # kept, so a save never turns it back on or off by accident; a new settings row starts on.
     overdose_protection: Optional[bool] = None
+    # Older dashboards omit these: retain the patient's saved timings.
+    medicine_search_seconds: StrictInt | None = Field(default=None, ge=10, le=300)
+    medicine_retry_seconds: StrictInt | None = Field(default=None, ge=5, le=600)
+    chat_rest_seconds: StrictInt | None = Field(default=None, ge=30, le=3600)
 
 
 log = logging.getLogger(__name__)
@@ -320,7 +325,7 @@ async def get_notification_settings(user: dict = Depends(get_consented_user)):
             """
             SELECT remind_before_minutes, remind_after_minutes, remind_after_retries,
                    notify_family_on_missed, notify_family_on_bad_mood, notify_family_on_taken,
-                   overdose_protection
+                   overdose_protection, medicine_search_seconds, medicine_retry_seconds, chat_rest_seconds, updated_at
             FROM notification_settings
             WHERE u_id = $1
             """,
@@ -332,7 +337,7 @@ async def get_notification_settings(user: dict = Depends(get_consented_user)):
                 "INSERT INTO notification_settings (u_id) VALUES ($1) ON CONFLICT (u_id) DO NOTHING",
                 user["u_id"]
             )
-            return {
+            row = {
                 "remind_before_minutes": 5,
                 "remind_after_minutes": 10,
                 "remind_after_retries": 3,
@@ -341,7 +346,8 @@ async def get_notification_settings(user: dict = Depends(get_consented_user)):
                 "notify_family_on_taken": True,
                 "overdose_protection": True,
             }
-        return dict(row)
+        timings = await robot_timings.read(conn, user["u_id"], ensure=True)
+        return {**dict(row), **timings, "timing_status": await robot_timings.status(conn, user["u_id"], timings)}
 
 
 @router.post("/settings")
@@ -360,8 +366,9 @@ async def update_notification_settings(payload: NotificationSettingsPayload, use
             INSERT INTO notification_settings (u_id, remind_before_minutes, remind_after_minutes,
                                                 remind_after_retries, notify_family_on_missed,
                                                 notify_family_on_bad_mood, notify_family_on_taken,
-                                                overdose_protection)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                                                overdose_protection, medicine_search_seconds,
+                                                medicine_retry_seconds, chat_rest_seconds)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, 30), COALESCE($10, 10), COALESCE($11, 600))
             ON CONFLICT (u_id) DO UPDATE SET
                 remind_before_minutes = EXCLUDED.remind_before_minutes,
                 remind_after_minutes = EXCLUDED.remind_after_minutes,
@@ -369,11 +376,20 @@ async def update_notification_settings(payload: NotificationSettingsPayload, use
                 notify_family_on_missed = EXCLUDED.notify_family_on_missed,
                 notify_family_on_bad_mood = EXCLUDED.notify_family_on_bad_mood,
                 notify_family_on_taken = EXCLUDED.notify_family_on_taken,
-                overdose_protection = EXCLUDED.overdose_protection
+                overdose_protection = EXCLUDED.overdose_protection,
+                medicine_search_seconds = COALESCE($9, notification_settings.medicine_search_seconds),
+                medicine_retry_seconds = COALESCE($10, notification_settings.medicine_retry_seconds),
+                chat_rest_seconds = COALESCE($11, notification_settings.chat_rest_seconds),
+                updated_at = CASE WHEN
+                    ($9 IS NOT NULL AND $9 IS DISTINCT FROM notification_settings.medicine_search_seconds) OR
+                    ($10 IS NOT NULL AND $10 IS DISTINCT FROM notification_settings.medicine_retry_seconds) OR
+                    ($11 IS NOT NULL AND $11 IS DISTINCT FROM notification_settings.chat_rest_seconds)
+                    THEN clock_timestamp() ELSE notification_settings.updated_at END
             """,
             user["u_id"], payload.remind_before_minutes, payload.remind_after_minutes,
             payload.remind_after_retries, payload.notify_family_on_missed, payload.notify_family_on_bad_mood,
-            payload.notify_family_on_taken, protection
+            payload.notify_family_on_taken, protection, payload.medicine_search_seconds,
+            payload.medicine_retry_seconds, payload.chat_rest_seconds
         )
         notified = await dose_safety.notify_protection_off(conn, user["u_id"]) if was_on and not protection else 0
     if notified:

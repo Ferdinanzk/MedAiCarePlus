@@ -14,9 +14,11 @@ from app import config
 from app.database import get_pool
 from app.dependencies import get_consented_user
 from app.jobs.missed_dose_job import _slot_key
-from app.services import (consent_service, dose_confirmation, dose_safety, memory, reachy_tasks, robot_control,
-                          schedule, voice_lines)
+from app.routers import api_device
+from app.services import (after_chat, consent_service, dose_confirmation, dose_safety, live_session, memory,
+                          reachy_tasks, robot_control, schedule, voice_lines)
 from app.services.device_auth import hash_token, issue_token
+from app.services.live_session import _in_background
 
 router = APIRouter(prefix="/api/reachy", tags=["reachy"])
 log = logging.getLogger(__name__)
@@ -38,6 +40,16 @@ DEADLOCK = "40P01"             # PostgreSQL's deadlock_detected (asyncpg's Deadl
 CONTROL_SQL = "SELECT status_detail FROM reachy_device WHERE device_id = $1::uuid"
 MIC_VOLUME_SQL = ("UPDATE reachy_device SET status_detail = COALESCE(status_detail, '{}'::jsonb) || "
                   "jsonb_build_object('microphone_volume', $2::int) WHERE device_id = $1::uuid AND revoked_at IS NULL")
+# The check-in chat 小慈 holds now (the card's End conversation, end_checkin): the patient's newest conversation still
+# open whose robot visit runs, its task in progress and not expired (heartbeats keep a companion session's expiry
+# ahead, reachy_tasks.extend_for_companion). A chat the robot left behind (switched off mid-chat) has neither.
+RUNNING_CHAT_SQL = (
+    "SELECT c.conversation_id FROM conversation c JOIN reachy_task t ON t.task_id = c.task_id "
+    "WHERE c.u_id = $1 AND c.ended_at IS NULL AND t.status = 'in_progress' AND t.expires_at > NOW() "
+    "ORDER BY c.started_at DESC LIMIT 1")
+# As /api/device/conversations/{id}/end ends a conversation; None when another writer ended it first
+END_CHAT_SQL = ("UPDATE conversation SET ended_at = NOW(), end_reason = $2, after_chat_state = 'pending' "
+                "WHERE conversation_id = $1::uuid AND ended_at IS NULL RETURNING conversation_id")
 
 
 class SettingsPayload(BaseModel):
@@ -50,10 +62,20 @@ class SettingsPayload(BaseModel):
     meal_retry: StrictBool | None = None
     # Quick fix 8: the robot's microphone, off while true (the robot app sets the daemon's microphone volume to 0).
     mic_muted: StrictBool | None = None
+    # The attention gate (services/attention.py): GPT-Live hears only speech meant for 小慈, and 小慈 reacts a little
+    # to side talk the home server hears in memory. On by default; a running live chat follows it within 10 s.
+    attention: StrictBool | None = None
+    # The wake call (services/wake.py, test only): the robot listens for its name while idle and a voice that says it
+    # starts a chat, even with nobody in view. On by default; the robot follows it within one heartbeat (wake_call).
+    wake: StrictBool | None = None
 
 
 class TaskPayload(BaseModel):
     intk_id: int = Field(gt=0)
+
+
+class EndChatPayload(BaseModel):
+    conversation_id: uuid.UUID   # the chat the card showed (status chat_id): a press never ends a newer one
 
 
 def _iso(value):
@@ -87,12 +109,13 @@ async def _status(conn, u_id: int) -> dict:
         "SELECT device_id, label, auto_record, live_voice, last_seen_at, robot_reachable, landmark_fps, status_detail "
         "FROM reachy_device WHERE u_id = $1 AND revoked_at IS NULL", u_id)
     if not device:
-        return {"paired": False}
+        return {"paired": False, "demo_mode": config.REACHY_DEMO_MODE}
     task = await conn.fetchrow(
         "SELECT task_id, status, slot_time, finished_at FROM reachy_task WHERE u_id = $1 "
         "ORDER BY created_at DESC LIMIT 1", u_id)
     names = await conn.fetchrow(
-        'SELECT reachy_call_name, name, reachy_meal_retry, reachy_mic_muted FROM "user" WHERE u_id = $1', u_id)
+        'SELECT reachy_call_name, name, reachy_meal_retry, reachy_mic_muted, reachy_attention, reachy_wake FROM "user" '
+        'WHERE u_id = $1', u_id)
     stored = names["reachy_call_name"] if names else None
     last_seen = device["last_seen_at"]
     online = last_seen is not None and datetime.now(timezone.utc) - last_seen <= timedelta(seconds=ONLINE_SECONDS)
@@ -100,8 +123,10 @@ async def _status(conn, u_id: int) -> dict:
     alert_contacts = await conn.fetchval(
         "SELECT COUNT(*) FROM family_contacts WHERE u_id = $1 AND verified = TRUE AND line_id IS NOT NULL "
         "AND relationship IS DISTINCT FROM 'user'", u_id)
+    chat = await conn.fetchval(RUNNING_CHAT_SQL, u_id)
     return {
         "alert_contacts": int(alert_contacts or 0),
+        "demo_mode": config.REACHY_DEMO_MODE,
         "paired": True, "device_id": str(device["device_id"]), "label": device["label"],
         "auto_record": bool(device["auto_record"]), "last_seen_at": _iso(last_seen), "online": online,
         # What Reachy calls the patient without a memory 'name' entry; custom: saved on this card.
@@ -113,9 +138,15 @@ async def _status(conn, u_id: int) -> dict:
         # The robot's microphone switch (quick fix 8; on by default) and the volume the robot last reported.
         "mic_muted": bool(names and names["reachy_mic_muted"]),
         "mic_volume": _mic_volume(device["status_detail"]),
+        # The attention gate (on by default): answer only when called or looked at, little reactions to side talk.
+        "attention": names is None or names.get("reachy_attention") is not False,
+        # The wake call (on by default; the card shows it only with live_voice_test): wake 小慈 by name.
+        "wake": names is None or names.get("reachy_wake") is not False,
         "robot_reachable": device["robot_reachable"],
         "landmark_fps": float(device["landmark_fps"]) if device["landmark_fps"] is not None else None,
         "camera": _camera(device["status_detail"]),
+        # The check-in chat 小慈 holds now (RUNNING_CHAT_SQL), or None: the card's End conversation shows only then.
+        "chat_id": str(chat) if chat is not None else None,
         "last_task": {"task_id": str(task["task_id"]), "status": task["status"],
                       "slot_time": _iso(task["slot_time"]), "finished_at": _iso(task["finished_at"])}
         if task else None,
@@ -181,6 +212,11 @@ async def settings(payload: SettingsPayload, user: dict = Depends(get_consented_
         if payload.mic_muted is not None:
             await conn.execute('UPDATE "user" SET reachy_mic_muted = $2 WHERE u_id = $1', user["u_id"],
                                payload.mic_muted)
+        if payload.attention is not None:
+            await conn.execute('UPDATE "user" SET reachy_attention = $2 WHERE u_id = $1', user["u_id"],
+                               payload.attention)
+        if payload.wake is not None:
+            await conn.execute('UPDATE "user" SET reachy_wake = $2 WHERE u_id = $1', user["u_id"], payload.wake)
         status = await _status(conn, user["u_id"])
         if payload.mic_muted is not None:
             control, _ = robot_control.check(_detail(await conn.fetchval(CONTROL_SQL, updated)).get("control"))
@@ -239,6 +275,50 @@ async def checkin_task(user: dict = Depends(get_consented_user)):
     return {"task_id": task_id, "status": "queued", "slot_time": _iso(now)}
 
 
+@router.post("/checkin/end")
+async def end_checkin(payload: EndChatPayload, user: dict = Depends(get_consented_user)):
+    """The Reachy card's 「結束對話」 / "End conversation" (16 Nov 2026), for when 小慈 missed the patient's goodbye:
+    the running check-in chat ends as after a goodbye, with end reason live_session.WEB_END_REASON. It records, skips
+    or aborts no dose and alerts nobody by itself; the post-chat work (summary, its risk backstop, memory) runs as after
+    any ending.
+    - The live chat (the patient's relay in api_device._live_chats): LiveRelay.end_on_web, at once; the robot says its
+      usual closing and rests. 409 chat_ending when the relay already decided how the chat ends or falls back (its
+      wrap-up still stores the last turns; a chat that falls back is then today's text chat, which a press a moment
+      later ends), 409 medicine_in_progress while a medicine step or a reminder runs in it (LiveRelay.medicine_busy),
+      409 patient_speaking while the patient may be in the middle of words the chat has not handled yet
+      (LiveRelay.patient_speaking): an ending would drop them unscreened.
+    - Today's text chat, or a live chat that fell back to it: the conversation ends here, as
+      /api/device/conversations/{id}/end ends it. The robot learns it at its next turn: the patient's words are still
+      screened, a risk gets the help line (api_device._turn_after_web_end), anything else 409, and the robot ends its
+      chat as stopped, says its closing and rests. Until the patient speaks again (or its rest rule), it keeps
+      listening: no server message reaches a text chat sooner. A turn still being answered is waited for by the
+      post-chat work (after_chat.turn_running).
+    409 no_chat_running when that conversation is not the patient's running chat (status chat_id): it ended meanwhile,
+    or a newer one began. The answer: {ended: true, live: whether it was the live chat}."""
+    u_id, conversation_id = user["u_id"], str(payload.conversation_id)
+    relay = api_device._live_chats.get(u_id)
+    if relay is not None and relay.conversation_id == conversation_id:
+        if relay.outcome is not None:
+            raise HTTPException(409, "chat_ending")
+        if relay.medicine_busy():
+            raise HTTPException(409, "medicine_in_progress")
+        if relay.patient_speaking():
+            raise HTTPException(409, "patient_speaking")
+        relay.end_on_web()   # decides the ending: nothing was awaited since the outcome was read
+        log.info("check-in chat %s of patient %s: ended on the web page (live chat)", conversation_id, u_id)
+        return {"ended": True, "live": True}
+    async with get_pool().acquire() as conn, conn.transaction():
+        running = await conn.fetchval(RUNNING_CHAT_SQL, u_id)
+        if running is None or str(running) != conversation_id:
+            raise HTTPException(409, "no_chat_running")
+        ended = await conn.fetchval(END_CHAT_SQL, conversation_id, live_session.WEB_END_REASON)
+    if ended is not None:   # after the commit, as /end starts it
+        _in_background(after_chat.process(conversation_id, u_id))
+    log.info("check-in chat %s of patient %s: ended on the web page (text chat: the robot stops at its next turn)",
+             conversation_id, u_id)
+    return {"ended": True, "live": False}
+
+
 @router.post("/tasks")
 async def manual_task(payload: TaskPayload, user: dict = Depends(get_consented_user)):
     """'Use Reachy' (and the Reachy card's test alert): a manual task for that dose's 5-minute slot (its
@@ -276,6 +356,8 @@ async def manual_task(payload: TaskPayload, user: dict = Depends(get_consented_u
             raise HTTPException(403, "robot_consent_required")
         task = await conn.fetchrow(
             "SELECT task_id, status, slot_time, intk_ids FROM reachy_task WHERE task_id = $1::uuid", task_id)
+        from app.services import demo_medicine
+        await demo_medicine.begin(conn, task_id)
     return {"task_id": str(task["task_id"]), "status": task["status"], "slot_time": _iso(task["slot_time"]),
             "intk_ids": list(task["intk_ids"])}
 
@@ -310,6 +392,12 @@ async def _clear_demo_doses(conn, u_id: int, intk_ids: list[int]) -> None:
             "AND intk_ids && $2::int[] ORDER BY created_at", u_id, intk_ids):
         await dose_confirmation._expire(conn, str(row["confirmation_id"]), now)
     await conn.execute("DELETE FROM intake WHERE u_id = $1 AND intk_id = ANY($2::int[])", u_id, intk_ids)
+
+
+@router.post("/demo/reset-today")
+async def reset_today_doses(user: dict = Depends(get_consented_user)):
+    from app.services import dose_reset
+    return await dose_reset.reset_today(user["u_id"])
 
 
 @router.post("/demo-dose")
@@ -393,5 +481,7 @@ async def _demo_dose(u_id: int) -> dict:
             "SELECT task_id, status, slot_time, intk_ids FROM reachy_task WHERE task_id = $1::uuid", task_id)
         if intk_id not in list(task["intk_ids"]):
             raise HTTPException(409, "slot_busy")
+        from app.services import demo_medicine
+        await demo_medicine.begin(conn, task_id)
     return {"task_id": str(task["task_id"]), "status": task["status"], "intk_id": intk_id, "med_id": med_id,
             "med_name": DEMO_NAME}

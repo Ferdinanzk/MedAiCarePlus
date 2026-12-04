@@ -17,6 +17,15 @@ Analysis results only (core notice section 4, "Mood: facial-expression analysis 
 image is kept, and a result never covers more than the session's last KEEP_SECONDS of scoring. Not an alert source:
 emotion_alert_job reads only the `emotion` table (the one 'during_ingestion' row a camera commit writes, as before),
 never these rows.
+
+Face, voice and words (16 Nov 2026). The face alone said little about a patient's claim 「我吃完了」, so a robot dose
+also reads what the patient said around it: each segment of the robot's 「我吃完了」 listener that reaches
+/api/device/stt while the session runs is scored by the server's voice model (services/voice_emotion.py) and its
+transcript by the words lexicon (affect.detect), and the robot's own summary (robot app 0.18.4) may add its voice and
+words branches. `snapshot` is the face reading of the live session when the robot files a request or an event (the
+row comes later); `fuse_modalities` joins face, voice and words into one mood; the row's `modalities` keeps each
+branch and the fused mood. The family's LINE mood line uses the face alone (dose_report.family_face): the voice and
+the words are shown in the app only. Labels and numbers only: never the words or the audio.
 """
 
 import asyncio
@@ -26,7 +35,7 @@ import logging
 import time
 
 from app.database import get_pool
-from app.services import consent_service, schedule
+from app.services import consent_service, dose_report, schedule
 from app.services.emotion_service import LABELS
 
 log = logging.getLogger(__name__)
@@ -46,10 +55,28 @@ FINALIZE_SLACK = 0.5          # the delayed write runs this long after the after
 # delayed write reads the dose's outcome at least this long after, once that transaction has committed.
 RESOLVE_FLOOR_SECONDS = 2.0
 
-OUTCOMES = ("recorded", "taken_other", "sent_to_family", "patient_claim", "skipped", "unresolved")
+# Voice and words around the dose (16 Nov 2026): one reading per listener segment, the last KEEP_SECONDS of them.
+BRANCH_CAP = 60
+# The voice is trusted for sadness only (voice_emotion.VOICE_MIN: its fear and happiness told nothing reliable on
+# Mandarin), at the server model's measured threshold, and by its signal-to-noise ratio: none at VOICE_SNR_LOW dB or
+# below (the 8 Nov A/B: faint microphone noise read as sad at 0.8-0.98), fully from VOICE_SNR_HIGH. A reading without
+# a ratio (the robot's own voice model, an older server model) counts VOICE_UNKNOWN_WEIGHT.
+VOICE_SAD_MIN = 0.35
+VOICE_SNR_LOW, VOICE_SNR_HIGH = 10.0, 20.0
+VOICE_UNKNOWN_WEIGHT = 0.5
+# The voice model's kinds (voice_emotion.KINDS) as the 7 labels; 'other' (disgust, surprise) is split between them.
+VOICE_LABELS = {"sad": "sad", "worried": "fear", "happy": "happy", "angry": "angry", "neutral": "neutral"}
+# A segment's words (affect.detect: sad, worried, happy or nothing) as probabilities: its feeling, or neutral when it
+# names none, gets WORDS_P and the other labels share the rest.
+WORDS_LABELS = {"sad": "sad", "worried": "fear", "happy": "happy"}
+WORDS_P = 0.8
+SOURCES = ("face", "voice", "words")
+
+OUTCOMES =("recorded", "taken_other", "sent_to_family", "patient_claim", "skipped", "unresolved")
 BASES = ("event", "event_during", "session", "occluded_only", "none")
 
 _tasks: set = set()
+_pending_results: dict[tuple[int, int], object] = {}
 
 
 # ── samples (called by monitor_service under the session lock) ──
@@ -83,6 +110,50 @@ def unoccluded_mean(samples, since: float) -> dict | None:
                if sample[0] >= since and not (len(sample) > 2 and sample[2])]
     mean = _mean(vectors)
     return {name: float(value) for name, value in zip(LABELS, mean)} if mean else None
+
+
+def _number(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _keep(samples: list, sample: tuple) -> None:
+    samples.append(sample)
+    cutoff = sample[0] - KEEP_SECONDS
+    samples[:] = [s for s in samples if s[0] >= cutoff][-BRANCH_CAP:]
+
+
+def voice_labels(probs) -> dict | None:
+    """A voice reading's probabilities (voice_emotion.KINDS, or already the 7 labels) as the 7 labels, or None."""
+    if not isinstance(probs, dict):
+        return None
+    out = dict.fromkeys(LABELS, 0.0)
+    for kind, value in probs.items():
+        p = _number(value)
+        if p is None or p < 0:
+            continue
+        if kind == "other":
+            out["disgust"] += p / 2
+            out["surprise"] += p / 2
+        elif kind in VOICE_LABELS or kind in out:
+            out[VOICE_LABELS.get(kind, kind)] += p
+    total = sum(out.values())
+    return {name: round(value / total, 4) for name, value in out.items()} if total > 0 else None
+
+
+def add_voice(state, t: float, reading: dict | None) -> bool:
+    """The voice model's reading (voice_emotion.read) of one listener segment heard during the session's dose: its
+    probabilities as the 7 labels, its length and signal-to-noise ratio (snr_db, when the reading has one). True when
+    it was kept. Labels and numbers only, never the audio."""
+    probabilities = voice_labels((reading or {}).get("probs")) if isinstance(reading, dict) else None
+    if probabilities is None:
+        return False
+    _keep(state.voice_samples, (t, probabilities, _number(reading.get("seconds")), _number(reading.get("snr_db"))))
+    return True
+
+
+def add_words(state, t: float, kind: str | None) -> None:
+    """What one listener segment's transcript says (affect.detect's kind; None: no feeling word), never the words."""
+    _keep(state.words_samples, (t, WORDS_LABELS.get(kind or "", "neutral")))
 
 
 # ── the per-dose result (pure) ──
@@ -238,6 +309,187 @@ def phase_flags(phases) -> dict | None:
     return phases
 
 
+# ── face, voice and words (pure) ──
+
+def face_reading(summary: dict) -> dict | None:
+    """A summarize() result as the face branch: its top class with the flags that say how far to trust it."""
+    if summary.get("basis") in (None, "none") or summary.get("dominant") is None:
+        return None
+    covered = mostly_occluded(summary["basis"], summary.get("occluded_share"))
+    return {"top": summary["dominant"], "confidence": summary["dominant_score"], "basis": summary["basis"],
+            "basis_samples": summary["basis_samples"], "samples": summary["samples"], "mostly_occluded": covered,
+            "uncertain": uncertain(summary["basis_samples"], summary["dominant_score"], covered),
+            "source": "server_face"}
+
+
+def snapshot(state, now: float | None = None) -> dict | None:
+    """The live dose session's face reading now, as the dose's result will be made from its samples (summarize), or
+    None when no face was scored. For a request or an event the robot files: the dose's row comes seconds later."""
+    summary = summarize(list(state.emotion_samples), dict(state.emotion_totals), state.last_event,
+                        time.monotonic() if now is None else now)
+    return face_reading(summary)
+
+
+def voice_weight(snr_db) -> float:
+    """How far a voice reading is trusted, 0..1, by its signal-to-noise ratio (VOICE_SNR_LOW..VOICE_SNR_HIGH dB)."""
+    snr = _number(snr_db)
+    if snr is None:
+        return VOICE_UNKNOWN_WEIGHT
+    return max(0.0, min(1.0, (snr - VOICE_SNR_LOW) / (VOICE_SNR_HIGH - VOICE_SNR_LOW)))
+
+
+def _words_probabilities(label: str) -> dict:
+    rest = round((1.0 - WORDS_P) / (len(LABELS) - 1), 4)
+    return {name: (WORDS_P if name == label else rest) for name in LABELS}
+
+
+def robot_branch(value) -> dict | None:
+    """The robot's summary of one branch (evidence.emotion.voice or .words, robot app 0.18.4: {n, top, confidence,
+    probabilities} over the 7 labels) as {n, probabilities}, or None when it is not that shape."""
+    if not isinstance(value, dict):
+        return None
+    probabilities = voice_labels(value.get("probabilities"))
+    if probabilities is None and value.get("top") in LABELS and _number(value.get("confidence")) is not None:
+        p = min(1.0, max(0.0, _number(value["confidence"])))
+        rest = (1.0 - p) / (len(LABELS) - 1)
+        probabilities = {name: (p if name == value["top"] else rest) for name in LABELS}
+    if probabilities is None:
+        return None
+    n = _number(value.get("n"))
+    return {"n": int(min(max(n, 1), BRANCH_CAP)) if n is not None else 1, "probabilities": probabilities}
+
+
+def _pool(parts: list, sources: list) -> dict | None:
+    """One branch from (probabilities, count, weight) parts: the weighted mean of their probabilities, its top, and
+    its weight (the mean weight per reading; 0 means no reading could be trusted)."""
+    n = sum(count for _, count, _ in parts)
+    if not n:
+        return None
+    total = sum(count * weight for _, count, weight in parts)
+    if total > 0:
+        mean = [sum(count * weight * p[name] for p, count, weight in parts) / total for name in LABELS]
+    else:
+        mean = [sum(count * p[name] for p, count, _ in parts) / n for name in LABELS]
+    top, confidence = _dominant(mean)
+    return {"n": n, "top": top, "confidence": round(confidence, 3), "probabilities": _named(mean),
+            "weight": round(total / n, 3), "from": sources}
+
+
+def voice_branch(state, robot: dict | None, since: float) -> dict | None:
+    """The voice around the dose: the server's readings since `since`, each weighted by its signal-to-noise ratio,
+    and the robot's voice summary."""
+    readings = [s for s in getattr(state, "voice_samples", ()) if s[0] >= since]
+    parts = [(p, 1, voice_weight(snr)) for _, p, _, snr in readings]
+    sources = ["server"] if readings else []
+    from_robot = robot_branch((robot or {}).get("voice"))
+    if from_robot is not None:
+        parts.append((from_robot["probabilities"], from_robot["n"], VOICE_UNKNOWN_WEIGHT))
+        sources.append("robot")
+    branch = _pool(parts, sources)
+    if branch is not None:
+        known = [snr for *_, snr in readings if snr is not None]
+        branch["snr_db"] = round(sum(known) / len(known), 1) if known else None
+    return branch
+
+
+def words_branch(state, robot: dict | None, since: float) -> dict | None:
+    """The words around the dose: the server's reading of each transcript since `since`, and the robot's words
+    summary."""
+    readings = [s for s in getattr(state, "words_samples", ()) if s[0] >= since]
+    parts = [(_words_probabilities(label), 1, 1.0) for _, label in readings]
+    sources = ["server"] if readings else []
+    from_robot = robot_branch((robot or {}).get("words"))
+    if from_robot is not None:
+        parts.append((from_robot["probabilities"], from_robot["n"], 1.0))
+        sources.append("robot")
+    return _pool(parts, sources)
+
+
+def robot_face(robot) -> dict | None:
+    """The robot's own face summary (evidence.emotion: its top over the face frames it scored), kept beside the
+    server's for comparison."""
+    if not isinstance(robot, dict) or robot.get("top") not in LABELS or _number(robot.get("confidence")) is None:
+        return None
+    return {"n": int(_number(robot.get("samples")) or 0), "top": robot["top"],
+            "confidence": round(_number(robot["confidence"]), 3),
+            "fused_samples": int(_number(robot.get("fused_samples")) or 0)}
+
+
+def _reliable_face(face) -> dict | None:
+    if (not isinstance(face, dict) or face.get("top") not in LABELS or _number(face.get("confidence")) is None
+            or face.get("uncertain") or face.get("mostly_occluded")):
+        return None
+    return face
+
+
+def _branch_p(branch, label: str) -> float:
+    probabilities = branch.get("probabilities") if isinstance(branch, dict) else None
+    if isinstance(probabilities, dict):
+        return _number(probabilities.get(label)) or 0.0
+    return (_number(branch.get("confidence")) or 0.0) if isinstance(branch, dict) and branch.get("top") == label \
+        else 0.0
+
+
+def fuse_modalities(face: dict | None, voice: dict | None, words: dict | None) -> dict | None:
+    """One mood for the dose from the face (a snapshot or face_reading), the voice and the words (voice_branch,
+    words_branch): {"label": one of the 7 labels, "confidence": float | None, "sources": the branches behind it, in
+    the order face, voice, words}, or None when no branch has anything to say.
+
+    - The face counts only when reliable (not uncertain, not mostly covered).
+    - The label: the words' top when it is a feeling (not neutral) at dose_report.EMOTION_MIN or more; else the
+      reliable face's top when it is a feeling at EMOTION_MIN or more; else neutral.
+    - The voice never decides, and never alone: it is trusted for sadness only (P(sad) at VOICE_SAD_MIN or more, with
+      a signal-to-noise weight above 0), so it can only strengthen a sad that the face or the words found.
+    - Agreeing branches strengthen it: confidence = 1 - prod(1 - w * p) over the branches whose reading is the label
+      (the face its top's score, the words when they are clear, the voice its P(sad) times its weight).
+    - Neutral has no confidence; its sources are the branches that were read and showed no clear feeling."""
+    face = _reliable_face(face)
+    words = words if isinstance(words, dict) and words.get("top") in LABELS else None
+    voice = voice if isinstance(voice, dict) and isinstance(voice.get("probabilities"), dict) else None
+    face_p = _number(face["confidence"]) if face else 0.0
+    words_p = _branch_p(words, words["top"]) if words else 0.0
+    clear_words = words is not None and words["top"] != "neutral" and words_p >= dose_report.EMOTION_MIN
+    clear_face = face is not None and face["top"] != "neutral" and face_p >= dose_report.EMOTION_MIN
+    voice_w = (voice_weight(voice.get("snr_db")) if _number(voice.get("weight")) is None
+               else _number(voice["weight"])) if voice else 0.0
+    voice_sad = _branch_p(voice, "sad") if voice else 0.0
+    voice_clear = voice is not None and voice_w > 0 and voice_sad >= VOICE_SAD_MIN
+    label = words["top"] if clear_words else face["top"] if clear_face else "neutral"
+    if label != "neutral":
+        agreeing = {}
+        if face is not None and face["top"] == label:
+            agreeing["face"] = face_p
+        if label == "sad" and voice_clear:
+            agreeing["voice"] = voice_w * voice_sad
+        if clear_words and words["top"] == label:
+            agreeing["words"] = words_p
+        doubt = 1.0
+        for p in agreeing.values():
+            doubt *= 1.0 - min(max(p, 0.0), 1.0)
+        return {"label": label, "confidence": round(1.0 - doubt, 3), "sources": list(agreeing)}
+    sources = [name for name, read in (("face", face is not None), ("voice", voice is not None and voice_w > 0
+                                                                          and not voice_clear),
+                                       ("words", words is not None)) if read]
+    return {"label": "neutral", "confidence": None, "sources": sources} if sources else None
+
+
+def modalities(state, face: dict | None, now: float | None = None, hear: bool = True) -> dict | None:
+    """Every branch of the dose's mood and the fused one: {face, voice, words, robot_face, fused}, or None when there
+    is nothing. `face`: the server's face reading (snapshot, face_reading); `hear`: False leaves out the voice and the
+    words (the microphone consent is no longer current). The robot's summary is the one filed with the dose
+    (MonitorSession.robot_mood)."""
+    since = (time.monotonic() if now is None else now) - KEEP_SECONDS
+    robot = getattr(state, "robot_mood", None)
+    robot = robot if isinstance(robot, dict) else None
+    voice = voice_branch(state, robot, since) if hear else None
+    words = words_branch(state, robot, since) if hear else None
+    by_robot = robot_face(robot)
+    if face is None and voice is None and words is None and by_robot is None:
+        return None
+    return {"face": face, "voice": voice, "words": words, "robot_face": by_robot,
+            "fused": fuse_modalities(face, voice, words)}
+
+
 def chip(value) -> dict | None:
     """The per-dose summary the /today and history rows carry (a JSONB object; asyncpg returns it as text)."""
     if value is None:
@@ -257,16 +509,20 @@ def parse_json(value):
 # skipped; those results are listed on the Emotion page with their outcome.
 CHIP_OUTCOMES = ("recorded", "taken_other", "sent_to_family", "patient_claim")
 
-# Selects the summary of a dose's best result for /today and /history: only while the dose is taken or waiting for
-# family (an undo, or family answering 'not taken', removes the chip), one with data over none, then the newest.
-# The arguments are SQL expressions for the dose's intk_id, its owner's u_id and its current intake_stats.
+# Selects the summary of a dose's best result for /today and /history, one with data over none, then the newest.
+# Since 16 Nov 2026 (the user: the dashboard showed no emotion for a dose family answered 'not taken') it stays when
+# the dose is no longer taken or waiting for family (family answering 'not taken', an undo), with not_taken true, so
+# the page marks it. The arguments are SQL expressions for the dose's intk_id, its owner's u_id and its intake_stats.
+# `mood` is the mood fused from the face, the voice and the words (fuse_modalities; null before Nov 2026).
 CHIP_SQL = """LEFT JOIN LATERAL (
     SELECT jsonb_build_object('dominant', de.dominant, 'score', de.dominant_score,
                               'occluded_share', de.occluded_share, 'basis', de.basis,
                               'basis_samples', de.basis_samples, 'samples', de.samples,
-                              'unoccluded_samples', de.unoccluded_samples, 'outcome', de.outcome) AS dose_emotion
+                              'unoccluded_samples', de.unoccluded_samples, 'outcome', de.outcome,
+                              'not_taken', {status} NOT IN ('taken', 'pending_confirmation'),
+                              'mood', de.modalities->'fused') AS dose_emotion
     FROM dose_emotion de
-    WHERE de.intk_id = {intk_id} AND de.u_id = {u_id} AND {status} IN ('taken', 'pending_confirmation')
+    WHERE de.intk_id = {intk_id} AND de.u_id = {u_id}
       AND de.outcome IN ({outcomes})
     ORDER BY (de.basis = 'none'), de.created_at DESC
     LIMIT 1) dose_emotion_best ON TRUE"""
@@ -290,9 +546,9 @@ FACTS_SQL = (
 INSERT_SQL = (
     "INSERT INTO dose_emotion (u_id, intk_id, session_id, client_type, scored_by, outcome, intake_status, "
     "detection_method, confirmation_source, session_started_at, resolved_at, samples, unoccluded_samples, "
-    "occluded_share, basis, basis_samples, probabilities, dominant, dominant_score, phases, timeline) "
+    "occluded_share, basis, basis_samples, probabilities, dominant, dominant_score, phases, timeline, modalities) "
     "VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19, "
-    "$20::jsonb, $21::jsonb) ON CONFLICT (session_id, intk_id) DO NOTHING RETURNING dose_emotion_id")
+    "$20::jsonb, $21::jsonb, $22::jsonb) ON CONFLICT (session_id, intk_id) DO NOTHING RETURNING dose_emotion_id")
 
 
 def _spawn(coro) -> asyncio.Task:
@@ -342,7 +598,22 @@ def note_resolution_for(u_id: int, intk_ids) -> None:
 
 async def _finalize_later(state, delay: float) -> None:
     await asyncio.sleep(delay)
-    await finalize(state, "resolved")
+    await _finalize_pending(state, "resolved")
+
+
+async def _finalize_pending(state, reason: str) -> bool:
+    key = (state.u_id, state.intk_id)
+    _pending_results[key] = state
+    try:
+        return await finalize(state, reason)
+    finally:
+        if _pending_results.get(key) is state:
+            _pending_results.pop(key, None)
+
+
+def pending_results(u_id: int) -> list:
+    """Dose sessions whose result is still being written, for the immediate companion chat."""
+    return [state for (owner, _), state in _pending_results.items() if owner == u_id]
 
 
 def finalize_soon(state, reason: str = "session_end") -> None:
@@ -357,10 +628,26 @@ def finalize_soon(state, reason: str = "session_end") -> None:
         timer = state.dose_emotion_timer
         if timer is not None and not timer.done():
             timer.cancel()
-        state.dose_emotion_timer = None
-        _spawn(finalize(state, reason))
+        state.dose_emotion_timer = _spawn(_finalize_pending(state, reason))
     except Exception:
         log.exception("dose emotion: could not finalize session %s", getattr(state, "session_id", "?"))
+
+
+async def flush(state, timeout: float = 1.0) -> None:
+    """Give the result a bounded chance to reach storage before the robot starts its companion chat.
+
+    A slow write continues in the background; pending_results exposes its existing samples to that chat.
+    """
+    task = getattr(state, "dose_emotion_timer", None)
+    if task is None:
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if asyncio.current_task().cancelling():
+            raise
+    except Exception:
+        log.exception("dose emotion: could not flush session %s", getattr(state, "session_id", "?"))
 
 
 def _consent_scopes(state) -> tuple[str, ...]:
@@ -399,6 +686,9 @@ async def finalize(state, reason: str) -> bool:
                 return False
             outcome = outcome_for(facts["intake_stats"], facts["confirmation_source"], bool(facts["recorded_here"]))
             ended_at = schedule.current_time() - datetime.timedelta(seconds=clock - anchor)
+            # The voice and the words come from the robot's microphone: kept only while its consent is current too.
+            mood = modalities(state, face_reading(summary), anchor,
+                              hear=consent_service.is_current(consents, "robot_microphone"))
             written = await conn.fetchval(
                 INSERT_SQL, state.u_id, state.intk_id, state.session_id, state.client_type, summary["scored_by"],
                 outcome, facts["intake_stats"], facts["detection_method"], facts["confirmation_source"],
@@ -406,12 +696,15 @@ async def finalize(state, reason: str) -> bool:
                 summary["unoccluded_samples"], summary["occluded_share"], summary["basis"], summary["basis_samples"],
                 json.dumps(summary["probabilities"]) if summary["probabilities"] else None,
                 summary["dominant"], summary["dominant_score"],
-                json.dumps(summary["phases"]) if summary["phases"] else None, json.dumps(summary["timeline"]))
+                json.dumps(summary["phases"]) if summary["phases"] else None, json.dumps(summary["timeline"]),
+                json.dumps(mood) if mood else None)
         if written is not None:
             # No expression class in the log: it is mood data, kept only in the table (export, deletion).
-            log.info("dose emotion for dose %s (session %s, %s): outcome %s, basis %s, %d/%d uncovered samples",
-                     state.intk_id, state.session_id, reason, outcome, summary["basis"],
-                     summary["unoccluded_samples"], summary["samples"])
+            heard = mood or {}
+            log.info("dose emotion for dose %s (session %s, %s): outcome %s, basis %s, %d/%d uncovered samples, "
+                     "%d voice and %d words readings", state.intk_id, state.session_id, reason, outcome,
+                     summary["basis"], summary["unoccluded_samples"], summary["samples"],
+                     (heard.get("voice") or {}).get("n", 0), (heard.get("words") or {}).get("n", 0))
         return written is not None
     except Exception:
         log.exception("dose emotion for dose %s of session %s was not written", getattr(state, "intk_id", None),

@@ -100,6 +100,10 @@ models/face_recognition/face_gallery/*.jpeg
 !models/liveness/*.onnx
 !frontend_source/public/models/*.task
 !reachy_app/medcare_reachy/vision_models/*.onnx
+# The attention gate's models (models/attention/SOURCE.md): downloaded, never committed; only SOURCE.md is
+models/attention/kws/
+models/attention/sensevoice/
+models/attention/vad/
 
 # Patient data written by the backup service and the deletion ledger — never commit or bake into images
 backups/
@@ -110,3 +114,5 @@ ledger/
 .playwright-mcp/
 output/
 reachy_bridge/models/
+.env
+scripts/line-webhook/remote-device/device.conf

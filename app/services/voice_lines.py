@@ -38,14 +38,16 @@ log = logging.getLogger(__name__)
 # English words the live voice says), then the server-owned ones, which are read from their own constants. Since the
 # quick fixes of 19 Oct 2026 every clip of the robot's manifest (bridge/clips/manifest.json, its words copied here
 # verbatim) is a fixed line too, plus the two lines of the wait for family's answer, so every line is in one voice;
-# then the three lines after the camera's intake event (quick fixes 2: at most 40 %, 41-69 %, at least 70 %).
+# then the three lines after the camera's intake event (quick fixes 2: at most 40 %, 41-69 %, at least 70 %), and the
+# wake call's answer (wake_ack, 16 Nov 2026).
 FIXED_LINES = ("checkin_greeting", "repeat", "helpline", "rest", "medicine", "wind_down",
                "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
                "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "thanks", "ack", "thinking_1",
-               "thinking_2", "thinking_3", "family_no_answer", "retry_limit", "intake_low", "intake_mid", "intake_high")
+               "thinking_2", "thinking_3", "family_no_answer", "retry_limit", "intake_low", "intake_mid", "intake_high",
+               "wake_ack", "medicine_invitation", "medicine_not_found")
 # They carry the call name: rendered per patient. The chat's lines need check-in consent; the dose flow's lines
 # (DOSE_LINES) only the robot's consent, as every line of a dose task.
-DOSE_LINES = ("dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet")
+DOSE_LINES = ("not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
 PATIENT_LINES = ("opening", "reminder_lead") + DOSE_LINES
 LINE_IDS = FIXED_LINES + PATIENT_LINES
 LANGUAGES = ("zh-TW", "en")
@@ -85,9 +87,32 @@ LINE_TEXTS = {
     "intake_mid": {"zh-TW": "好，有看到了，我通知家人一下。", "en": "Okay, I saw that. I'll let your family know."},
     "intake_high": {"zh-TW": "太棒了！您把藥吃了，身體會越來越好的！",
                     "en": "Wonderful! You took your medicine. You'll keep getting better!"},
+    # The wake call (services/wake.py): 小慈's answer when someone called its name, the opening of a wake chat
+    "wake_ack": {"zh-TW": "我在，有什麼事嗎？", "en": "I'm here. What can I do for you?"},
+    # Generic medicine-search speech is rendered at startup and safe to keep on
+    # the robot without validating a patient name at the reminder deadline.
+    "medicine_invitation": {
+        "zh-TW": "請過來坐在我面前，讓鏡頭看見您的臉，我陪您吃藥。",
+        "en": "Please come and sit in front of me so the camera can see your face. "
+              "I'll help you take your medicine."},
+    "medicine_not_found": {
+        "zh-TW": "我現在還找不到您。請過來坐在我面前，讓鏡頭看見您的臉，我陪您吃藥。"
+                 "我先休息一下，準備好了再叫小慈，我會起來繼續陪您吃藥。",
+        "en": "I still can't find you. Please come and sit in front of me so the camera can see your face, "
+              "and I'll help you take your medicine. I'll rest for now. When you're ready, call Xiao Ci "
+              "and I'll wake up to continue helping you with your medicine."},
 }
 # The dose flow's per-patient lines: with the call name, and the form without one.
 DOSE_TEXTS = {
+    "not_patient": {
+        "zh-TW": ("您不是{name}喔。請幫我叫{name}到我面前來吃藥。",
+                  "您不是這次要吃藥的人喔。請幫我叫要吃藥的人到我面前來。"),
+        "en": ("You're not {name}. Please ask {name} to come in front of me to take the medicine.",
+               "You're not the person I'm looking for. Please ask them to come in front of me to take their medicine.")},
+    "demo_patient_call": {
+        "zh-TW": ("{name}，請過來坐在鏡頭前面，我陪您吃藥。", "請過來坐在鏡頭前面，我陪您吃藥。"),
+        "en": ("{name}, please come and sit in front of the camera.",
+               "Please come and sit in front of the camera.")},
     "dose_search": {
         "zh-TW": ("吃藥的時間到了，我來找{name}吃藥。", "吃藥的時間到了，我來找您吃藥。"),
         "en": ("It's time for your medicine. I've come to find {name}.",

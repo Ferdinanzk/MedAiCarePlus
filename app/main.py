@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 import os
 from fastapi import FastAPI
@@ -23,12 +24,12 @@ from app.services.liveness_service import LivenessService
 from app.routers import auth, emotion, ocr, medicines, notifications, display
 from app.routers import api_face, api_ocr as api_ocr_router, api_emotion as api_emotion_router, api_notify, api_auth, api_family, api_medications, api_history, api_intake, api_monitor
 from app.routers import api_legal, api_consent, api_account, api_reachy, api_device, api_conversations, api_memory
-from app.routers import api_ai, api_dose_video, api_line_admin, api_line_drafts
+from app.routers import api_ai, api_dose_video, api_line_admin, api_line_drafts, api_live_admin, family_call as family_call_router
 from app.routers.api_notify import line_router
 from app.jobs.scheduler import start_scheduler, stop_scheduler
 from app.database import get_pool
 from app.services.legal_service import register_documents
-from app.services import ai_settings, ai_store, face_vectors, line_pause, line_photo, reminders
+from app.services import ai_settings, ai_store, face_vectors, line_pause, line_photo, reminders, live_reply_hold
 from app.startup_checks import run_startup_checks, check_ai_settings, check_restore_state
 from app.config import DEVICE_PORT
 from app.services.outbox_dispatcher import start_dispatcher, stop_dispatcher
@@ -61,6 +62,7 @@ async def lifespan(app: FastAPI):
         await ai_store.fill_openrouter_keys_from_env(config.OPENROUTER_API_KEY)   # every start: keyless ones only
         ai_settings.set_current(await ai_store.load(conn))
         await line_pause.load(conn)
+        await live_reply_hold.load(conn)
         try:   # LINE photo reads a restart or a shutdown cut off: marked failed and answered (never stops the start)
             await line_photo.sweep_stale(conn)
         except Exception as error:
@@ -101,8 +103,24 @@ async def lifespan(app: FastAPI):
     models = {name: bool(getattr(service, "_available", False)) for name, service in (
         ("face_recognition", FaceRecognitionService), ("emotion", EmotionService), ("ocr", OCRService),
         ("intake_detection", IntakeDetectionService), ("landmarks", LandmarkService))}
+    # The speech-emotion model (services/voice_emotion.py) is optional: loaded now so the first utterance does not
+    # wait for it, reported on the same line, and never what makes this stage fail
+    from app.services.voice_emotion import VoiceEmotionModel
+    voice = await asyncio.get_running_loop().run_in_executor(None, VoiceEmotionModel.get)
+    # The attention gate's listener (services/side_talk.py: name spotter, SenseVoice) is optional too, and only for
+    # live chats, family calls (which hear the patient's answer with it) and the wake call's name check (services/
+    # wake.py, with LIVE_VOICE_TEST whatever LIVE_ATTENTION says): loaded now so none waits for it, and the heartbeat's
+    # wake_call (wake.models_ready) is true from the start
+    attention_models = "off"
+    if config.LIVE_VOICE_TEST or config.FAMILY_CALL:
+        from app.services.side_talk import Models as AttentionModels
+        loaded = await asyncio.get_running_loop().run_in_executor(None, AttentionModels.get)
+        attention_models = "ok" if loaded.names and loaded.words else ("partial" if loaded.names or loaded.words
+                                                                       else "missing")
     startup_report.mark("models", all(models.values()),
-                        ", ".join(f"{name} {'ok' if ok else 'MISSING'}" for name, ok in models.items()), warn=True)
+                        ", ".join(f"{name} {'ok' if ok else 'MISSING'}" for name, ok in models.items())
+                        + f", voice_emotion {'ok' if voice.available else 'off'}"
+                        + f", attention {attention_models}", warn=True)
     liveness = LivenessService.get_instance()
     liveness.warm_up()
     startup_report.mark("liveness", *startup_report.liveness(liveness), warn=True)
@@ -122,7 +140,10 @@ async def lifespan(app: FastAPI):
                          f"{reminders.LATE_FIRE_SECONDS // 60} min late), {counts['undelivered']} given up"
                          if counts else "the start-up sweep failed (see the traceback above)"))
     startup_report.finish_in_background(ai_settings.current(), live_status=live_status)
+    from app.services import demo_medicine
+    demo_medicine.start()
     yield
+    await demo_medicine.stop()
     await stop_dispatcher()
     stop_scheduler()
     await close_pool()
@@ -248,7 +269,9 @@ app.include_router(api_dose_video.router,    tags=["dose-video"])
 app.include_router(api_dose_video.media_router, tags=["dose-video"])
 app.include_router(api_ai.router,            tags=["ai-connections"])
 app.include_router(api_line_admin.router,    tags=["line-admin"])
+app.include_router(api_live_admin.router,     tags=["live-admin"])
 app.include_router(api_line_drafts.router,   tags=["line-drafts"])
+app.include_router(family_call_router.router, tags=["family-call"])   # public: the token is the key; off unless FAMILY_CALL
 
 
 # ── Health check (must be before catch-all) ──────────────────────────────────

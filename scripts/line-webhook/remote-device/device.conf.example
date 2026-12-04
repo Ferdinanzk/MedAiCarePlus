@@ -1,0 +1,23 @@
+# Explicit opt-in for paired robots on another network. Keep the origin device
+# port private; the tunnel reaches only this path on the proxy.
+location ^~ /api/device/ {
+    # Reject absent/unrelated credentials before accepting large uploads.
+    # The backend validates signature, stored key hash, revocation and consent.
+    if ($http_authorization !~* "^Bearer rdv1\.") { return 401; }
+
+    client_max_body_size 12m;
+    set $device_upstream http://app:8001;
+    proxy_pass $device_upstream;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $reachy_connection_upgrade;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+    proxy_hide_header Cache-Control;
+    add_header Cache-Control "private, no-store" always;
+}

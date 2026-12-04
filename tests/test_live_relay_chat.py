@@ -194,8 +194,10 @@ class LiveDB:
     async def fetch(self, query, *args):
         if "SELECT turn_id, role, text FROM conversation_turn" in query:
             until = args[1] if "turn_id <= $2" in query else None
+            played = after_chat.NOT_SUPPRESSED_SQL in query   # a reply the robot never played is left out
             return [{"turn_id": t["turn_id"], "role": t["role"], "text": t["text"]} for t in self.turns
-                    if t["conversation_id"] == args[0] and (until is None or t["turn_id"] <= until)]
+                    if t["conversation_id"] == args[0] and (until is None or t["turn_id"] <= until)
+                    and not (played and ((t["metrics"] or {}).get("live") or {}).get("suppressed") is True)]
         raise AssertionError(query)
 
     def chat(self) -> dict:
@@ -389,9 +391,14 @@ def test_transcripts_become_turns_with_their_live_timings(world):
         assert len(world.db.turns) == 1                # 1.4 s is no pause yet
         await _step(world, relay, 0.2)                 # 1.6 s: the patient's turn is closed
         assert world.db.rows()[1:] == [("patient", "我很好")]
+        emotion = world.db.turns[1]["metrics"].pop("emotion")
         assert world.db.turns[1]["metrics"] == {"live": {"transcript_ms": 300, "fragments": 2, "risk_ms": 1,
                                                          "risk_result": "none", "risk_attempts": [],
                                                          "risk_source": "none"}}
+        missing = emotion.pop("missing")
+        assert emotion == {"label": "neutral", "confidence": None, "source": None, "weights": {}, "probs": None,
+                           "words": None, "voice": None, "face": None, "v": 2}
+        assert missing["face"] == "no_session" and missing["voice"] in ("model_off", "no_utterance")
         await _live(world, _reachy("太好了。"))
         await _step(world, relay, 0.1)
         await _live(world, _sound())                   # 1.7 s after the patient's last words
@@ -520,9 +527,9 @@ def test_a_goodbye_split_by_gpt_lives_early_answer_is_one_turn_and_ends_the_chat
         await _step(world, relay, 0.1)                   # 1.6 s after 拜: the goodbye turn is closed
         assert world.db.rows("patient") == [("patient", "好，我先去睡了，拜拜")]
         await _step(world, relay, 0.7)                   # GPT-Live's sound stopped
-        await _step(world, relay, 2.9)
+        await _step(world, relay, 0.9)
         assert world.robot.json("end") == []
-        await _step(world, relay, 0.2)                   # 3 s after the end of its sound was seen
+        await _step(world, relay, 0.2)                   # 1 s after the end of its sound was seen
         await _over(world, running)
         _ended(world, "goodbye")
         assert world.db.rows() == [("reachy", OPENING), ("patient", "好，我先去睡了，拜拜"), ("reachy", "好")]
@@ -619,19 +626,19 @@ def _ended(world, reason):
     assert world.clients[0].closes == 1
 
 
-def test_a_goodbye_ends_the_chat_3_s_after_gpt_lives_answer(world):
+def test_a_goodbye_ends_the_chat_1_s_after_gpt_lives_answer(world):
     async def scenario():
         relay, running = await _begin(world)
         await _live(world, _said("好，拜拜"))
         await _step(world, relay, 1.6)                 # the goodbye turn is closed
-        await _step(world, relay, 1.0)
+        await _step(world, relay, 0.5)
         await _live(world, _sound())                   # GPT-Live answers
         await _step(world, relay, 0.5)
         await _live(world, _sound())
         await _step(world, relay, 0.7)                 # its sound stopped 0.6 s ago
-        await _step(world, relay, 2.9)
+        await _step(world, relay, 0.9)
         assert world.robot.json("end") == []
-        await _step(world, relay, 0.4)                 # 3 s after the end of its sound was seen
+        await _step(world, relay, 0.4)                 # 1 s after the end of its sound was seen
         await _over(world, running)
         _ended(world, "goodbye")
         assert world.db.rows("patient") == [("patient", "好，拜拜")]
@@ -639,12 +646,12 @@ def test_a_goodbye_ends_the_chat_3_s_after_gpt_lives_answer(world):
     asyncio.run(scenario())
 
 
-def test_a_goodbye_gpt_live_does_not_answer_ends_the_chat_3_s_later(world):
+def test_a_goodbye_gpt_live_does_not_answer_ends_the_chat_1_s_later(world):
     async def scenario():
         relay, running = await _begin(world)
         await _live(world, _said("我不聊了"))
         await _step(world, relay, 1.6)                 # the goodbye turn is closed
-        await _step(world, relay, 2.9)
+        await _step(world, relay, 0.9)
         assert world.robot.json("end") == []
         await _step(world, relay, 0.2)
         await _over(world, running)

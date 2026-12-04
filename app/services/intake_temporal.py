@@ -7,6 +7,7 @@ observations and request timing never count as positive evidence.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from math import hypot
@@ -42,6 +43,40 @@ class TemporalConfig:
     reacquire_match_distance: float = 0.75
     lost_event_close_seconds: float = 0.85
     min_withdraw_delta: float = 0.22
+    # Hand depth (services/landmarks/depth.py), read while the hand is in the contact zone: a `front` at or
+    # above depth_front_threshold means the fingers were in front of the face, not at the lips. With at least
+    # depth_min_samples readings, of which depth_front_ratio or more say so, the event is `depth_no_contact`.
+    # 0.8 = the fingers at most 56 % of the face's distance from the camera. On the C:\pilldetector clips
+    # (3 Nov 2026) real intakes read 0.1-0.3 at the lips and up to 0.6 on the first contact frames, and the
+    # false alarms read the same or lower, so no threshold separates them; this one can't veto a real contact.
+    depth_front_threshold: float = 0.8
+    depth_min_samples: int = 2
+    depth_front_ratio: float = 0.6
+    # What the hand holds (services/landmarks/objects.py), read over the contact zone: with at least
+    # object_min_samples checked observations, the label seen in object_ratio or more of them is `object_in_hand`.
+    object_min_samples: int = 2
+    object_ratio: float = 0.5
+    # The mouth before the approach (8 Nov 2026). A pill-taker's mouth stays closed until the hand arrives; a cough,
+    # a yawn, a wipe or talking with a hand near the face has it open already. Over the pre_approach_seconds before
+    # an approach starts, with at least pre_approach_min_samples face readings, an open fraction at or above
+    # pre_approach_open_max on an event that never showed a holding grip is no event at all
+    # (mouth_open_before_approach_rejected). On the C:\pilldetector clips (M_ownership traces) the real intakes read
+    # 0.00-0.14 (one, 1_a2, 0.32) and 7 of the 9 false prompts 0.38-0.94; a grip keeps the event whatever the mouth
+    # did, so a patient who opens wide before a pinched pill still prompts. Since 16 Nov 2026 such an event (a grip,
+    # the mouth open before the approach) only prompts: it never reaches the 0.82 band. On the robot's 480x360 frames
+    # the phone call (f_w1: the phone held like a grip, the mouth open from talking, 0.41) was auto-logged; on the 99
+    # clips at both frame shapes the cap removes that and both 0.82 ratings of the phone call, and changes no intake's
+    # outcome (the one intake it touches, bright t_canva8 at 0.48, was already held at a prompt).
+    pre_approach_seconds: float = 1.5
+    pre_approach_open_max: float = 0.35
+    pre_approach_min_samples: int = 8
+    # A mouth the hand covers completely is no evidence of a closed mouth (8 Nov 2026): the face model cannot see the
+    # lips and reads them as shut. With a peak mouth occlusion at or above covered_mouth_occlusion, a gesture whose
+    # mouth was never seen open is not rejected as closed_mouth_sequence_rejected; it can only prompt (coherent
+    # delivery still needs the mouth seen open). On the clips every real intake rejected as closed-mouth (t_a1, t_g1,
+    # in all three lightings) had occlusion 1.0, the not-taken ones 0.30-0.55 but one, which the mouth-before rule
+    # rejects.
+    covered_mouth_occlusion: float = 0.95
 
 
 @dataclass
@@ -61,6 +96,9 @@ class Observation:
     delivery_like: Optional[bool] = None
     contradiction: bool = False
     style: str = "unknown"
+    front: Optional[float] = None   # hand depth against the face; None without the depth model
+    object_checked: bool = False    # the object detector ran on this frame
+    held_object: Optional[str] = None   # what it saw in this hand
 
     def __post_init__(self) -> None:
         if self.delivery_like is None:
@@ -106,6 +144,13 @@ class TemporalEvent:
     tongue_support: bool = False
     candidate_id: int = 0
     occluded_since: Optional[float] = None
+    depth_samples: int = 0          # contact-zone observations with a depth reading
+    depth_front_samples: int = 0    # of which the fingers were in front of the face
+    depth_fronts: List[float] = field(default_factory=list)
+    object_samples: int = 0         # contact-zone observations the object detector checked
+    object_counts: Dict[str, int] = field(default_factory=dict)
+    pre_approach_open_ratio: Optional[float] = None   # the mouth's open fraction before the approach (None: too few)
+    pre_approach_samples: int = 0
 
 
 class TemporalIntakePipeline:
@@ -143,6 +188,7 @@ class TemporalIntakePipeline:
         self.reacquired = False
         self.completion_reason: Optional[str] = None
         self.reset_reason: Optional[str] = None
+        self.mouth_history: deque = deque()   # (timestamp, mouth open) of the recent frames with a face
 
     def _stage(self, stage: Stage, now: float, reason: str) -> None:
         self.event.stage = stage
@@ -197,9 +243,29 @@ class TemporalIntakePipeline:
                     del self.tracks[track_id]
         return matched
 
+    def _note_mouth(self, now: float, mouth_open: Optional[bool]) -> None:
+        """Keep the mouth readings of the last 2 * pre_approach_seconds (the window before an approach)."""
+        if mouth_open is not None:
+            self.mouth_history.append((now, bool(mouth_open)))
+        horizon = now - 2 * self.config.pre_approach_seconds
+        while self.mouth_history and self.mouth_history[0][0] < horizon:
+            self.mouth_history.popleft()
+
+    def _mouth_before(self, start: float) -> tuple[Optional[float], int]:
+        """The open fraction of the mouth readings in the pre_approach_seconds before `start` (this frame left out),
+        and how many there were; None when there were fewer than pre_approach_min_samples."""
+        window = [opened for at, opened in self.mouth_history
+                  if start - self.config.pre_approach_seconds <= at < start]
+        if len(window) < self.config.pre_approach_min_samples:
+            return None, len(window)
+        return sum(window) / len(window), len(window)
+
     def process(
-        self, now: float, face_reliable: bool, observations: List[Observation]
+        self, now: float, face_reliable: bool, observations: List[Observation],
+        mouth_open: Optional[bool] = None,
     ) -> dict:
+        """One frame. `mouth_open`: the face's mouth reading on this frame (None without one), kept for the
+        mouth-before-the-approach rule; the observations' own mouth flags are unchanged."""
         self.reacquired = False
         self.hand_lost = False
         self.completion_reason = None
@@ -210,6 +276,8 @@ class TemporalIntakePipeline:
         if self.last_timestamp is not None and now <= self.last_timestamp:
             return self.result("stale_timestamp", accepted=False)
         self.last_timestamp = now
+        before = self._mouth_before(now)   # read before this frame's reading joins the history
+        self._note_mouth(now, mouth_open if face_reliable else None)
 
         matched = self._match(observations, now)
         event = self.event
@@ -265,6 +333,7 @@ class TemporalIntakePipeline:
                     event.active_track = track_id
                     event.started_at = now
                     event.pre_contact_mouth_open = obs.mouth_open
+                    event.pre_approach_open_ratio, event.pre_approach_samples = before
                     self._stage(Stage.APPROACHING, now, "inward_velocity_toward_mouth")
                     break
 
@@ -381,6 +450,15 @@ class TemporalIntakePipeline:
         )
         event.tongue_samples.append((now, obs.tongue_support))
         event.style_counts[obs.style] = event.style_counts.get(obs.style, 0) + 1
+        if obs.front is not None and event.contact_at is not None and obs.distance <= self.config.exit_distance:
+            event.depth_samples += 1
+            event.depth_front_samples += int(obs.front >= self.config.depth_front_threshold)
+            if len(event.depth_fronts) < 64:
+                event.depth_fronts.append(obs.front)
+        if obs.object_checked and event.contact_at is not None and obs.distance <= self.config.exit_distance:
+            event.object_samples += 1
+            if obs.held_object:
+                event.object_counts[obs.held_object] = event.object_counts.get(obs.held_object, 0) + 1
         if event.contact_at is None:
             event.pre_contact_mouth_open |= obs.mouth_open
         else:
@@ -398,7 +476,8 @@ class TemporalIntakePipeline:
             or event.contact_mouth_open
             or event.post_contact_mouth_open
         )
-        if not mouth_evidence:
+        mouth_hidden = event.max_occlusion >= self.config.covered_mouth_occlusion
+        if not mouth_evidence and not mouth_hidden:
             result = self.result(
                 decision="none",
                 confidence=0.0,
@@ -412,6 +491,22 @@ class TemporalIntakePipeline:
             # The result was built before the reset: carry its reason on this one
             # frame, so the monitor logs it.
             result["reset_reason"] = "closed_mouth_sequence_rejected"
+            return result
+
+        open_before = (event.pre_approach_open_ratio is not None
+                       and event.pre_approach_open_ratio >= self.config.pre_approach_open_max)
+        if not event.delivery_seen and open_before:
+            # The mouth was already open before the hand came, and no holding grip was seen: a cough, a yawn or
+            # talk, not a dose. Like a closed-mouth gesture it re-arms at once and never prompts.
+            result = self.result(
+                decision="none",
+                confidence=0.0,
+                candidate_id=None,
+                decision_reason="mouth_open_before_approach_rejected",
+            )
+            self._reset(now, stage=Stage.READY, reason="mouth_open_before_approach_rejected")
+            self.tracks.clear()
+            result["reset_reason"] = "mouth_open_before_approach_rejected"
             return result
 
         event.candidate_id += 1
@@ -431,6 +526,7 @@ class TemporalIntakePipeline:
         flat_ratio = event.flat_palm_ratio_sum / max(event.samples, 1)
         coherent_delivery = (
             not force_middle
+            and not open_before     # a grip after an open mouth (a phone, talk) prompts, never auto-logs
             and mouth_evidence
             and event.delivery_seen
             and event.outward_seen
@@ -475,6 +571,18 @@ class TemporalIntakePipeline:
         )
         self.reset_reason = reason
         self.transition_reason = reason
+
+    def _depth_no_contact(self, event: TemporalEvent) -> bool:
+        """The depth model saw the fingers in front of the face, not at the lips, for most of the contact."""
+        return (event.depth_samples >= self.config.depth_min_samples
+                and event.depth_front_samples >= self.config.depth_front_ratio * event.depth_samples)
+
+    def _object_in_hand(self, event: TemporalEvent) -> Optional[str]:
+        """The object the detector saw in the hand for most of the contact, or None."""
+        if event.object_samples < self.config.object_min_samples or not event.object_counts:
+            return None
+        label, count = max(event.object_counts.items(), key=lambda item: item[1])
+        return label if count >= self.config.object_ratio * event.object_samples else None
 
     def result(
         self,
@@ -548,4 +656,13 @@ class TemporalIntakePipeline:
             "flat_palm_ratio": round(flat_ratio, 3),
             "peak_mouth_occlusion": round(event.max_occlusion, 3),
             "event_style": event_style,
+            "depth_samples": event.depth_samples,
+            "depth_front_median": (round(sorted(event.depth_fronts)[len(event.depth_fronts) // 2], 4)
+                                   if event.depth_fronts else None),
+            "depth_no_contact": self._depth_no_contact(event),
+            "object_samples": event.object_samples,
+            "object_in_hand": self._object_in_hand(event),
+            "pre_approach_open_ratio": (None if event.pre_approach_open_ratio is None
+                                        else round(event.pre_approach_open_ratio, 3)),
+            "pre_approach_samples": event.pre_approach_samples,
         }

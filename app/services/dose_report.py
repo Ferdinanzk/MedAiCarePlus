@@ -54,8 +54,8 @@ VERIFICATION_WORDS = {
                                                  "wrong medicine"),
     "uncertain": ("無法辨識（沒有讀到標籤文字）", "could not be verified (no label text was read)"),
 }
-# The robot's or the server's facial-expression reading during the event: only a clear negative one is worth a
-# line to family; everyday expressions never change what is sent.
+# The server's (or, without one, the robot's) facial-expression reading during the event: only a clear, reliable
+# negative one is worth a line to family; everyday expressions never change what is sent.
 NEGATIVE_EMOTIONS = {"sad": ("難過", "sad"), "angry": ("生氣", "angry"), "fear": ("害怕", "afraid"),
                      "disgust": ("不舒服", "uncomfortable")}
 EMOTION_MIN = 0.5
@@ -76,9 +76,38 @@ def verification_words(verification: dict | None) -> tuple[str, str] | None:
     return zh, en
 
 
+def family_face(evidence: dict | None) -> dict | None:
+    """The face reading the family's mood line is made from (16 Nov 2026, the user's decision): the server's own
+    reading of the live dose session (evidence.emotion_face, dose_emotion.snapshot) when the request or event has one,
+    else the robot's summary (evidence.emotion). Never the voice or the words (evidence.mood is shown in the app
+    only): the core notice covers facial-expression analysis at medication time."""
+    evidence = evidence if isinstance(evidence, dict) else {}
+    face = evidence.get("emotion_face")
+    return face if isinstance(face, dict) else evidence.get("emotion")
+
+
+def _reliable_face(emotion: dict) -> bool:
+    """A reading marked uncertain or mostly covered (dose_emotion's flags) is not; a robot summary ({top, confidence,
+    samples, fused_samples}) is only when its top came from the face alone (no sample fused with the voice or the
+    words) and from enough faces (dose_emotion.uncertain). A plain {top, confidence} is taken as it is."""
+    if emotion.get("uncertain") or emotion.get("mostly_occluded"):
+        return False
+    if "uncertain" in emotion:
+        return True
+    if number(emotion.get("fused_samples")):
+        return False
+    samples = number(emotion.get("samples"))
+    if samples is None:
+        return True
+    from app.services.dose_emotion import uncertain   # dose_emotion imports this module
+
+    return not uncertain(samples, number(emotion.get("confidence")))
+
+
 def emotion_note(emotion: dict | None) -> tuple[str, str] | None:
-    """(zh, en) when the emotion reading is a clear negative one ({top, confidence}), else None."""
-    if not isinstance(emotion, dict):
+    """(zh, en) when the face reading (family_face) is a clear, reliable negative one ({top, confidence}), else
+    None."""
+    if not isinstance(emotion, dict) or not _reliable_face(emotion):
         return None
     top, confidence = emotion.get("top"), number(emotion.get("confidence"))
     words = NEGATIVE_EMOTIONS.get(str(top or "").lower())

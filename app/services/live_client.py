@@ -10,10 +10,14 @@ Event names and payloads as measured in the Phase 2 spike (11 Oct 2026, 51 sessi
 - session.input_transcript.delta / session.output_transcript.delta {delta, start_ms, end_ms}; no "done" event;
 - session.input_audio.muted / unmuted {client_event_id} acknowledge mute and unmute (measured 0.25 s);
 - error {error: {type, code, message, param, client_event_id?}}, code content_filter when moderation cut a reply;
+  input_audio_rate_limit_exceeded when our input audio came faster than real time (16 Nov 2026: the session stayed
+  open after it);
 - session.usage.updated {usage: {seconds}} on the way, and session.closed {reason, usage: {seconds}} at the end,
   reason close_requested, expired, content, remote_hangup or connection_lost.
 GPT-Live has no event that stops its speech: the relay stops a reply by not forwarding its audio.
-The key goes only into the Authorization header: never into a log, an exception or a LiveEvent.
+The key goes only into the Authorization header: never into a log, an exception or a LiveEvent. An error's own message
+is logged (16 Nov 2026: it is what tells which limit OpenAI applied), passed through redact() and cut short, and goes
+into no exception or LiveEvent.
 """
 
 import asyncio
@@ -32,12 +36,22 @@ from app.services.ai_crypto import redact
 log = logging.getLogger(__name__)
 
 LIVE_URL = "wss://api.openai.com/v1/live/sessions"
-CODES = ("live_auth", "live_unavailable", "rate_limit_exceeded", "content_filter", "live_closed")
+CODES = ("live_auth", "live_unavailable", "rate_limit_exceeded", "content_filter", "live_closed",
+         "input_rate_limited", "injection_refused")
 ACK_SECONDS = 5.0          # longest wait for a mute or unmute acknowledgement
 SOCKET_CLOSE_SECONDS = 1.0  # websockets' close_timeout: it drops the connection itself after this
 CHECK_INSTRUCTIONS = "This is a connection check. Stay silent."
+ERROR_MESSAGE_CHARS = 160   # how much of an error's own message (redacted first) the warning line keeps
 _AUTH_CODES = ("invalid_api_key", "authentication_error", "permission_denied")
-_RATE_CODES = ("rate_limit_exceeded", "insufficient_quota")
+_RATE_CODES = ("rate_limit_exceeded", "insufficient_quota")   # the account's quota: at a start, no session at all
+# Our input audio came faster than real time (16 Nov 2026, over a phone hotspot: a burst after a slow start or after a
+# Wi-Fi stall). OpenAI kept the session open each time; the relay goes on and only a run of them falls back
+# (live_session.INPUT_RATE_ERRORS_TO_FALL_BACK), so it is input_rate_limited, never rate_limit_exceeded
+_INPUT_RATE_CODES = ("input_audio_rate_limit_exceeded",)
+# An error naming one of our own notes (instructions_append's instructions-N, commentary's commentary-N) refused that
+# note, not the session (16 Nov 2026: a mood note refused with context_injection_incomplete as the session closed), so
+# it is injection_refused whatever OpenAI's code; a moderation cut is still content_filter, so its safety check runs
+_INJECTION_EVENTS = ("instructions-", "commentary-")
 
 
 class LiveError(Exception):
@@ -53,7 +67,9 @@ class LiveEvent:
     """One event for the relay.
     - "started": the session is open (text: its id). Always the first event.
     - "audio": GPT-Live's voice (data: PCM16 mono at the session's rate).
-    - "input_text" / "output_text": a transcript fragment of the patient / of GPT-Live's speech (text).
+    - "input_text" / "output_text": a transcript fragment of the patient / of GPT-Live's speech (text), with the
+      delta's start_ms and end_ms as GPT-Live sent them (milliseconds into the session's audio; None when missing):
+      the relay attributes the patient's fragments to an utterance with them (live_session's second confirm of a name).
     - "error": code is one of CODES; text is OpenAI's own code, for logs. The session may go on after it.
     - "closed": reason is OpenAI's close reason, "connection_lost" when the socket dropped without one, or
       "close_requested" when close() gave up waiting; usage_seconds is the billed time when known. Always the last."""
@@ -64,6 +80,8 @@ class LiveEvent:
     code: str = ""
     reason: str = ""
     usage_seconds: float | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
 
 
 def _status_code(status: int) -> str:
@@ -80,15 +98,26 @@ def _upstream_code(event: dict) -> str:
     return str(error.get("code") or event.get("code") or error.get("type") or "")
 
 
+def _event_id(event: dict) -> str:
+    """The id of our event an `error` event names (client_event_id), or ""."""
+    error = event.get("error") if isinstance(event.get("error"), dict) else {}
+    return str(error.get("client_event_id") or event.get("client_event_id") or "")
+
+
 def _error_code(event: dict) -> str:
-    """The code for an `error` event: OpenAI's own code mapped onto CODES."""
+    """The code for an `error` event: OpenAI's own code mapped onto CODES. A moderation cut is content_filter first,
+    whatever it names; then an error naming one of our notes is injection_refused (_INJECTION_EVENTS)."""
     upstream = _upstream_code(event)
     if upstream == "content_filter":
         return "content_filter"
+    if _event_id(event).startswith(_INJECTION_EVENTS):
+        return "injection_refused"
     if upstream in _AUTH_CODES:
         return "live_auth"
     if upstream in _RATE_CODES:
         return "rate_limit_exceeded"
+    if upstream in _INPUT_RATE_CODES:
+        return "input_rate_limited"
     return "live_unavailable"
 
 
@@ -106,6 +135,13 @@ def _seconds(event: dict) -> float | None:
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         return None
     return float(seconds)
+
+
+def _ms_field(value) -> int | None:
+    """A transcript delta's start_ms or end_ms as a number of milliseconds, or None when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
 
 
 def _audio(delta) -> bytes | None:
@@ -308,7 +344,8 @@ class LiveClient:
             delta = event.get("delta")
             if isinstance(delta, str) and delta:
                 role = "input_text" if kind == "session.input_transcript.delta" else "output_text"
-                self._queue.put_nowait(LiveEvent(role, text=delta))
+                self._queue.put_nowait(LiveEvent(role, text=delta, start_ms=_ms_field(event.get("start_ms")),
+                                                 end_ms=_ms_field(event.get("end_ms"))))
         elif kind in ("session.input_audio.muted", "session.input_audio.unmuted"):
             future = self._acks.get(str(event.get("client_event_id") or ""))
             if future is not None and not future.done():
@@ -317,10 +354,14 @@ class LiveClient:
             code = _error_code(event)
             upstream = redact(_upstream_code(event), self._api_key)[:80]
             error = event.get("error") if isinstance(event.get("error"), dict) else {}
-            future = self._acks.get(str(error.get("client_event_id") or event.get("client_event_id") or ""))
+            event_id = _event_id(event)
+            future = self._acks.get(event_id)
             if future is not None and not future.done():
                 future.set_exception(LiveError(code))
-            log.warning("GPT-Live error: %s (%s)", code, upstream)
+            # OpenAI's own message says which limit or check refused us; redacted before it is cut, never in the event
+            message = redact(str(error.get("message") or event.get("message") or ""), self._api_key)
+            log.warning("GPT-Live error: %s (%s; event %s): %s", code, upstream,
+                        redact(event_id, self._api_key)[:80] or "-", message[:ERROR_MESSAGE_CHARS])
             self._queue.put_nowait(LiveEvent("error", code=code, text=upstream))
         elif kind == "session.usage.updated":
             seconds = _seconds(event)

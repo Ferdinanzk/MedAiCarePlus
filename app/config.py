@@ -5,6 +5,10 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent.parent   # MedAiCarePlus/
 _AI_ROOT = _HERE.parent
 
+# Optional immediate LINE invitation for manually requested medicine visits.
+# Every medicine patient search has a fifteen-second limit, regardless of this switch.
+REACHY_DEMO_MODE = os.getenv("REACHY_DEMO_MODE", "0") == "1"
+
 FACE_REC_BASE = Path(os.getenv(
     "FACE_REC_BASE",
     str(_HERE / "models" / "face_recognition")
@@ -20,11 +24,37 @@ EMOTION_MODEL_PATH = Path(os.getenv(
     str(_HERE / "models" / "emotion_seed43" / "model_fp32.onnx")
 ))
 
+# Speech emotion from the patient's voice in a live chat (services/voice_emotion.py; models/voice_emotion/README.md).
+# Optional: without the file the mood note reads the words and the face only.
+VOICE_EMOTION_MODEL_PATH = Path(os.getenv(
+    "VOICE_EMOTION_MODEL_PATH",
+    str(_HERE / "models" / "voice_emotion" / "model.onnx")
+))
+
 # MediaPipe face/hand/pose landmark models as ONNX, for camera frames the Reachy streams to the server.
 LANDMARK_MODEL_DIR = Path(os.getenv(
     "LANDMARK_MODEL_DIR",
     str(_HERE / "models" / "landmarks")
 ))
+
+# Monocular depth for the hand-at-the-lips check on the robot's frames (services/landmarks/depth.py). Optional:
+# a missing file turns the check off. DEPTH_INPUT_SIZE is the model input's long side in pixels (a multiple of
+# 14); DEPTH_EVERY is how often it runs while a hand is near a face (every Nth frame).
+DEPTH_MODEL_PATH = Path(os.getenv(
+    "DEPTH_MODEL_PATH",
+    str(_HERE / "models" / "depth" / "depth_anything_v2_small.onnx")
+))
+DEPTH_INPUT_SIZE = int(os.getenv("DEPTH_INPUT_SIZE", "") or "266")
+DEPTH_EVERY = int(os.getenv("DEPTH_EVERY", "") or "3")
+
+# COCO object detector for what the hand at the mouth holds (services/landmarks/objects.py). Optional: a missing
+# file turns it off. OBJECT_SCORE is the detection threshold; OBJECT_EVERY as DEPTH_EVERY.
+OBJECT_MODEL_PATH = Path(os.getenv(
+    "OBJECT_MODEL_PATH",
+    str(_HERE / "models" / "objects" / "yolox_s.onnx")
+))
+OBJECT_SCORE = float(os.getenv("OBJECT_SCORE", "") or "0.5")
+OBJECT_EVERY = int(os.getenv("OBJECT_EVERY", "") or "3")
 
 YOLO_MODEL_PATH = Path(os.getenv(
     "YOLO_MODEL_PATH",
@@ -180,3 +210,39 @@ LIVE_BACKEND_MODEL = os.getenv("LIVE_BACKEND_MODEL", "").strip() or "gpt-5.6-lun
 # the prescription OCR's Gemini model: the frame leaves the server. Off (the default) those tools answer "vision_off"
 # and nothing leaves; no patient notice covers it yet, so turn it on only on a test installation.
 LIVE_VISION_CLOUD = os.getenv("LIVE_VISION_CLOUD", "").strip().lower() in ("1", "true", "yes")
+# The attention gate in a companion live chat (services/attention.py, plan of 15 Nov 2026): GPT-Live hears only speech
+# meant for 小慈 (its name, the patient facing it, the follow-up window, the patient alone); side talk goes to OpenAI as
+# silence and is heard only on this server (services/side_talk.py). Per patient it follows the Reachy card's switch
+# ("user".reachy_attention, on by default). "off" turns it off for everyone; "shadow" decides and logs but changes
+# nothing (every word reaches GPT-Live as before), to measure how often 小慈 answers side talk.
+LIVE_ATTENTION = os.getenv("LIVE_ATTENTION", "on").strip().lower()
+if LIVE_ATTENTION not in ("on", "off", "shadow"):
+    LIVE_ATTENTION = "on"
+# Keep input attention filtering, but play every generated reply even if the
+# camera loses the patient or a name is later classified as a sound-alike.
+LIVE_PLAY_ALL_REPLIES = os.getenv("LIVE_PLAY_ALL_REPLIES", "0") == "1"
+# Two more checks at each speech onset of a companion live chat (16 Nov 2026: a TV and bystanders kept GPT-Live
+# listening), both measured before they decide anything. LIVE_MOUTH_GATE (attention.MOUTH_MOVE_MIN): the patient's
+# lips must have moved in the last 1.5 s of landmark packets; "shadow" (the default) logs what it would decide and
+# changes nothing, "on" makes a still mouth side talk, "off" does not measure it. LIVE_ENERGY_GATE
+# (live_session.ENERGY_LEAD_SECONDS): a window louder than the room's noise floor must come just before the onset;
+# "shadow" (the default) logs it, "on" makes a quieter onset side talk. Anything else is the default.
+LIVE_MOUTH_GATE = os.getenv("LIVE_MOUTH_GATE", "shadow").strip().lower()
+if LIVE_MOUTH_GATE not in ("off", "shadow", "on"):
+    LIVE_MOUTH_GATE = "shadow"
+LIVE_ENERGY_GATE = os.getenv("LIVE_ENERGY_GATE", "shadow").strip().lower()
+if LIVE_ENERGY_GATE not in ("shadow", "on"):
+    LIVE_ENERGY_GATE = "shadow"
+# A reading of the patient's voice (services/voice_emotion.py) is always kept with their turn's emotion; this lets it
+# also tell GPT-Live a mood note on its own. Off (the default) until the note no longer cuts GPT-Live's answer off
+# (an instruction that lands as it begins to answer, AB_REPORT of 8 Nov 2026).
+LIVE_VOICE_MOOD_NOTES = os.getenv("LIVE_VOICE_MOOD_NOTES", "").strip().lower() in ("1", "true", "yes")
+ATTENTION_MODEL_DIR = Path(os.getenv("ATTENTION_MODEL_DIR", str(_HERE / "models" / "attention")))
+# Family calls through the robot (services/family_call.py, 15 Nov 2026), for testing only: no patient notice covers a
+# family member seeing and hearing the room yet. Off (the default), no alert carries a call link and every call route
+# answers 404. On, a dose still not taken after FAMILY_CALL_AFTER_VISITS robot visits sends each verified family
+# contact a private link that works for FAMILY_CALL_LINK_MINUTES; a call lasts at most FAMILY_CALL_MAX_MINUTES.
+FAMILY_CALL = os.getenv("FAMILY_CALL", "").strip().lower() in ("1", "true", "yes")
+FAMILY_CALL_AFTER_VISITS = max(1, int(os.getenv("FAMILY_CALL_AFTER_VISITS", "3") or 3))
+FAMILY_CALL_LINK_MINUTES = max(5, int(os.getenv("FAMILY_CALL_LINK_MINUTES", "30") or 30))
+FAMILY_CALL_MAX_MINUTES = max(1, int(os.getenv("FAMILY_CALL_MAX_MINUTES", "15") or 15))

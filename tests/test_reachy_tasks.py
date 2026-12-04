@@ -29,6 +29,17 @@ ROBOT_CONSENT = {"core": {"granted": True, "terms_version": config.TERMS_VERSION
                  "robot_camera": {"granted": True, "terms_version": config.TERMS_VERSION}}
 DEVICE = str(uuid.uuid4())
 OTHER_DEVICE = str(uuid.uuid4())
+# 30 Nov 2026: only a fresh chat handoff may outrank the deployed order. The wake tests share this fake.
+EXPECTED_FRESH_HANDOFF = ("t.detail->'handoff'->>'from' = 'chat' AND t.detail->'handoff'->>'conversation_id' IS NOT NULL "
+                          "AND (t.detail->'handoff'->>'at')::timestamptz BETWEEN "
+                          "NOW() - INTERVAL '120 seconds' AND NOW() "
+                          "AND (t.detail->'handoff'->>'conversation_id' = $3::text OR EXISTS "
+                          "(SELECT 1 FROM conversation c WHERE c.u_id = t.u_id "
+                          "AND c.conversation_id::text = t.detail->'handoff'->>'conversation_id' "
+                          "AND c.ended_at IS NOT NULL AND c.end_reason = 'medicine'))")
+EXPECTED_LEASE_ORDER = (f"ORDER BY CASE WHEN {EXPECTED_FRESH_HANDOFF} THEN 0 ELSE 1 END, "
+                        f"CASE WHEN {EXPECTED_FRESH_HANDOFF} THEN (t.detail->'handoff'->>'at')::timestamptz "
+                        f"END DESC NULLS LAST, {reachy_tasks.LEASE_ORDER_SQL} LIMIT 1")
 
 
 class _Transaction:
@@ -73,6 +84,7 @@ class FakeDB:
         self.outbox_now = None
         self.due_checks = []
         self.protection = True
+        self.conversation_endings = {}  # a fresh handoff survives only the intentional medicine ending
 
     # helpers
     def transaction(self):
@@ -154,6 +166,9 @@ class FakeDB:
 
     # asyncpg surface
     async def fetchval(self, query, *args):
+        if query == reachy_tasks.MEDICINE_END_SQL:
+            assert args[0] == 7
+            return 1 if self.conversation_endings.get(args[1]) == "medicine" else None
         if "SELECT device_id FROM reachy_device" in query:
             device = self.devices.get(args[0])
             return device["device_id"] if device and not device["revoked"] else None
@@ -199,16 +214,28 @@ class FakeDB:
         raise AssertionError(query)
 
     async def fetchrow(self, query, *args):
+        if query == 'SELECT name, line_id FROM "user" WHERE u_id = $1':
+            return {"name": self.users.get(args[0]), "line_id": None}
         if "SET status = 'leased'" in query:
             assert "FOR UPDATE SKIP LOCKED" in query
             assert "AND NOT EXISTS (SELECT 1 FROM intake i" in query
             assert (f"AND i.intake_stats IN ('pending','missed') "
-                    f"AND NOT ({dose_safety.startable_sql('i', 'NOW()')})") in query and len(args) == 2
+                    f"AND NOT ({dose_safety.startable_sql('i', 'NOW()')})") in query and len(args) == 3
             assert "AND (t.not_before IS NULL OR (t.not_before <= NOW() AND EXISTS (SELECT 1 FROM intake" in query
 
-            assert "ORDER BY (t.reason = 'checkin'), t.slot_time, t.created_at" in query   # medicine first
-            queued = sorted((t for t in self.tasks if self.leasable(t, args[0])),
-                            key=lambda t: (t["reason"] == "checkin", t["slot_time"], t["created_at"]))
+            assert EXPECTED_LEASE_ORDER in query
+
+            def lease_key(t):
+                mark = json.loads(t["detail"] or "{}").get("handoff") or {}
+                at = datetime.fromisoformat(mark["at"]) if mark.get("at") else None
+                fresh = (mark.get("from") == "chat" and mark.get("conversation_id") and at is not None
+                         and 0 <= (self.now - at).total_seconds() <= 120
+                         and (mark["conversation_id"] == args[2]
+                              or self.conversation_endings.get(mark["conversation_id"]) == "medicine"))
+                return (not fresh, -at.timestamp() if fresh else 0, t["reason"] == "checkin",
+                        not reachy_tasks.is_wake(t), t["slot_time"], t["created_at"])
+
+            queued = sorted((t for t in self.tasks if self.leasable(t, args[0])), key=lease_key)
             if not queued:
                 return None
             task = queued[0]
@@ -233,7 +260,17 @@ class FakeDB:
             task = self.by_id(args[0])
             task["status"] = args[1]
             if args[2] is not None:
-                task["detail"] = args[2]
+                # The robot's detail replaces the stored one; its own copies of a wake call's keys are dropped and
+                # the stored ones stay (the SQL written out here, not read from the module: an edit that stops keeping
+                # or stripping them must fail this)
+                keys = ("wake", "wake_request_id", "wake_risk", "demo_search", "demo_resume",
+                        "demo_wake_request_id", "demo_waiting", "demo_skipped_ids", "demo_resumed_task")
+                for key in keys:
+                    assert f"- '{key}'" in query and f"'{key}', detail->'{key}'" in query
+                old = json.loads(task["detail"] or "{}")
+                kept = {key: old[key] for key in keys if old.get(key) is not None}
+                robot = {key: value for key, value in json.loads(args[2]).items() if key not in keys}
+                task["detail"] = json.dumps({**robot, **kept})
             if "finished_at = NOW()" in query:
                 task.update(finished_at=self.now, lease_until=None)
             else:
@@ -244,6 +281,8 @@ class FakeDB:
         raise AssertionError(query)
 
     async def fetch(self, query, *args):
+        if query.startswith("SELECT m.med_name FROM intake i JOIN medication m"):
+            return [{"med_name": self.doses[i]["med_name"]} for i in args[1] if i in self.doses]
         if dose_facts.is_facts(query):
             assert args[0] == 7
             self.due_checks.append(list(args[1]))
@@ -304,9 +343,20 @@ class FakeDB:
             for t in self.tasks:
                 if t["status"] in OPEN and t["expires_at"] <= args[0]:
                     t.update(status="expired", finished_at=args[0], lease_until=None)
-        elif "SET status = 'queued'" in query:
+        elif "'wake_lease_lost'" in query:   # maintenance: a wake call's lapsed lease ends the call
+            assert ("WHERE status IN ('leased','searching','in_progress') AND lease_until < $1 "
+                    "AND detail->>'wake' = 'true'") in query
             for t in self.tasks:
-                if t["status"] in ("leased", "searching", "in_progress") and t["lease_until"] < args[0]:
+                if (t["status"] in ("leased", "searching", "in_progress") and t["lease_until"] < args[0]
+                        and reachy_tasks.is_wake(t)):
+                    detail = json.loads(t["detail"] or "{}")
+                    t.update(status="aborted", finished_at=args[0], lease_until=None,
+                             detail=json.dumps({**detail, "reason": "wake_lease_lost"}))
+        elif "SET status = 'queued'" in query:
+            assert "AND (detail->>'wake') IS DISTINCT FROM 'true'" in query
+            for t in self.tasks:
+                if (t["status"] in ("leased", "searching", "in_progress") and t["lease_until"] < args[0]
+                        and not reachy_tasks.is_wake(t)):
                     t.update(status="queued", lease_owner=None, lease_until=None)
         elif "'nothing_to_prompt'" in query:   # maintenance: a meal retry whose doses were all resolved meanwhile
             assert "WHERE t.status = 'queued' AND t.not_before IS NOT NULL AND NOT EXISTS" in query
@@ -320,6 +370,7 @@ class FakeDB:
             assert ("expires_at = GREATEST(expires_at, "
                     f"$3 + INTERVAL '{reachy_tasks.MANUAL_TASK_MIN_MINUTES} minutes') WHERE u_id = $1 "
                     "AND status = 'queued' AND not_before IS NOT NULL AND not_before < $3 "
+                    "AND (detail->'demo_search'->>'demo_retry') IS DISTINCT FROM 'true' "
                     "AND intk_ids && $2::int[]") in query
             u_id, intk_ids, not_before = args
             for t in self.tasks:
@@ -359,6 +410,10 @@ class FakeDB:
         elif "UPDATE intake SET missed_reminders_sent = missed_reminders_sent + 1" in query:   # the job's retry count
             for i in args[0]:
                 self.doses[i]["missed_reminders_sent"] = self.doses[i].get("missed_reminders_sent", 0) + 1
+        elif query == ("UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || $2::jsonb "
+                       "WHERE task_id = $1::uuid"):   # _enqueue's detail (the wake call's) on the task it inserted
+            task = self.by_id(args[0])
+            task["detail"] = json.dumps({**json.loads(task["detail"] or "{}"), **json.loads(args[1])})
         elif "jsonb_build_object('retry_due'" in query:   # enqueue_reachy_task: a missed retry for a held task
             task = self.by_id(args[0])
             if task["status"] == "in_progress":
@@ -494,6 +549,30 @@ def test_lease_next_leases_oldest_queued_and_returns_payload(db):
     assert [d["supported"] for d in task["doses"]] == [False, True, False]
     assert db.by_id(first)["lease_until"] == T0 + timedelta(seconds=60)
     assert run(reachy_tasks.lease_next(7, DEVICE, 0))["task_id"] == later
+    assert run(reachy_tasks.lease_next(7, DEVICE, 0)) is None
+
+
+@pytest.mark.parametrize("age,ending,fresh", [
+    (0, "open", True), (119, "open", True), (120, "open", True), (120.001, "open", False),
+    (600, "open", False), (-1, "open", False), (0, "medicine", True), (121, "medicine", False),
+    (0, "goodbye", False), (0, "patient_left", False), (0, "risk", False), (0, "fallback", False),
+    (0, "error", False), (0, "web_ended", False),
+])
+def test_only_fresh_chat_handoff_leases_before_an_older_unmarked_reminder(db, monkeypatch, age, ending, fresh):
+    """A fresh handoff goes first; even its secondary timestamp sort must disappear once it is stale."""
+    assert reachy_tasks.HANDOFF_MARK_SECONDS == 120
+    relay = types.SimpleNamespace(companion=True, conversation_id="accepted-chat", outcome=None, _over_notified=False)
+    monkeypatch.setattr(reachy_tasks, "find_live_chat", lambda u_id: relay if ending == "open" and u_id == 7 else None)
+    db.conversation_endings["accepted-chat"] = ending
+    older = enqueue(db, intk_ids=(101,))
+    accepted = enqueue(db, slot=T0 + timedelta(minutes=5), intk_ids=(102,))
+    db.by_id(accepted)["detail"] = json.dumps({"handoff": {
+        "from": "chat", "conversation_id": "accepted-chat", "at": (T0 - timedelta(seconds=age)).isoformat()}})
+    first = run(reachy_tasks.lease_next(7, DEVICE, 0))
+    assert first["task_id"] == (accepted if fresh else older)
+    assert ("handoff" in first) is fresh
+    second = run(reachy_tasks.lease_next(7, DEVICE, 0))
+    assert second["task_id"] == (older if fresh else accepted) and "handoff" not in second
     assert run(reachy_tasks.lease_next(7, DEVICE, 0)) is None
 
 
@@ -1769,7 +1848,8 @@ def test_switching_off_cancels_only_a_meal_retry_still_waiting(db):
         "SELECT task_id FROM reachy_task WHERE u_id = $1 AND status = 'in_progress' FOR UPDATE",
         "UPDATE reachy_task SET status = 'aborted', finished_at = NOW(), detail = COALESCE(detail, '{}'::jsonb) "
         "|| jsonb_build_object('reason', 'meal_retry_off') WHERE u_id = $1 AND status = 'queued' "
-        "AND not_before IS NOT NULL"]
+        "AND not_before IS NOT NULL "
+        "AND (detail->'demo_search'->>'demo_retry') IS DISTINCT FROM 'true'"]
     assert all(depth > 0 for query, args, depth in db.executed)
 
 

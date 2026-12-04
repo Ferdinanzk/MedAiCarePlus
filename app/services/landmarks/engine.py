@@ -20,6 +20,8 @@ from typing import Callable
 import numpy as np
 
 from app.services.landmarks import geometry as geo
+from app.services.landmarks.depth import DepthModel, hand_depth, near_face
+from app.services.landmarks.objects import ObjectDetector, held_objects
 from app.services.landmarks.packets import MAX_FACES, MAX_HANDS, MAX_POSES, build_packet
 
 MODEL_FILES = (
@@ -29,6 +31,8 @@ MODEL_FILES = (
 )
 DETECT_EVERY = 3
 POSE_EVERY = 2
+DEPTH_EVERY = 3          # the depth model (depth.py), while a hand is near a face: every Nth frame
+OBJECT_EVERY = 3         # the object detector (objects.py), the same way
 MIN_DETECTION = 0.5      # Tasks defaults: min_*_detection_confidence, min_*_presence_confidence
 MIN_PRESENCE = 0.5
 SAME_INSTANCE_IOU = 0.5  # AssociationNormRectCalculator's min_similarity_threshold
@@ -135,12 +139,19 @@ class OnnxModel:
 
 
 class Tracker:
-    """One MediaPipe landmarker (detector + landmark model) in VIDEO mode, for up to max_instances people/hands."""
+    """One MediaPipe landmarker (detector + landmark model) in VIDEO mode, for up to max_instances people/hands.
+
+    With `instances` (an Executor), the landmark runs of the faces / hands / bodies it already follows go out to it
+    together, while the detector runs, instead of one after another (C:\\pilldetector\\harness\\live_server.py,
+    parallel_trackers): the same model on the same crops, so the same landmarks, for one run's wait. It must not be
+    the executor that runs step() itself, so a step never waits on a pool it occupies.
+    """
 
     def __init__(self, spec: PipelineSpec, detector, landmarker, detect_every: int = DETECT_EVERY,
-                 run_every: int = 1):
+                 run_every: int = 1, instances: Executor | None = None):
         self.spec, self.detector, self.landmarker = spec, detector, landmarker
         self.detect_every, self.run_every = detect_every, run_every
+        self.instances = instances
         self.last: list[np.ndarray] = []
         self.anchors = geo.ssd_anchors(spec.detector.size, spec.detector.strides)
         box_values = 4 + 2 * spec.detector.keypoints
@@ -190,6 +201,10 @@ class Tracker:
         if index % self.run_every:
             return self.last
         rois = list(self.rois)
+        # The ones already followed start at once on `instances`, in parallel, while the detector runs; a newly
+        # detected one runs here afterwards. Their results are read in the same order as before.
+        pending = ([self.instances.submit(self.landmarks, image, roi) for roi in rois]
+                   if self.instances is not None and rois else [])
         due = index % self.detect_every == 0 or (not rois and self.spec.cheap_detector)
         if len(rois) < self.spec.max_instances and due:
             for candidate in self.detect(image):
@@ -198,8 +213,9 @@ class Tracker:
                 if all(geo.iou_bounds(candidate.bounds(), r.bounds()) < SAME_INSTANCE_IOU for r in rois):
                     rois.append(candidate)
         found, next_rois = [], []
-        for roi in rois:
-            presence, points = self.landmarks(image, roi)
+        for position, roi in enumerate(rois):
+            presence, points = (pending[position].result() if position < len(pending)
+                                else self.landmarks(image, roi))
             if presence < MIN_PRESENCE:
                 continue
             next_roi = self.spec.roi_from_landmarks(points)
@@ -241,22 +257,48 @@ class VisionEngine:
     """
 
     def __init__(self, models: dict[str, OnnxModel], executor: Executor, detect_every: int = DETECT_EVERY,
-                 pose_every: int = POSE_EVERY):
+                 pose_every: int = POSE_EVERY, depth: DepthModel | None = None, depth_every: int = DEPTH_EVERY,
+                 objects: ObjectDetector | None = None, objects_every: int = OBJECT_EVERY,
+                 instances: Executor | None = None):
+        """`instances`: where each tracker's per-person landmark runs go in parallel (Tracker); a different
+        executor from `executor`, which runs the trackers themselves. None runs them one after another."""
         self._executor = executor
+        self._depth, self._depth_every = depth, max(1, int(depth_every))
+        self._objects, self._objects_every = objects, max(1, int(objects_every))
+        self._near_face = False      # a hand was near a face on the last frame
+        self._frames = 0
         self.trackers = {
             name: Tracker(spec, models[spec.detector_file], models[spec.landmark_file], detect_every,
-                          pose_every if name == "pose" else 1)
+                          pose_every if name == "pose" else 1, instances=instances)
             for name, spec in SPECS.items()
         }
 
     def process(self, image, frame_seq: int, timestamp_ms: float) -> dict:
         """Pillow RGB image -> landmark packet (without session_id/generation)."""
         width, height = image.size
+        # The depth model and the object detector run beside the trackers, on the frames after one with a hand
+        # near a face (their readings are only used while a hand is at the mouth) and at most every
+        # depth_every / objects_every frames: each costs several landmark runs. The packet then carries
+        # hand_depth, and objects + hand_objects, in step with hands.
+        depth_future = objects_future = None
+        if self._depth is not None and self._near_face and self._frames % self._depth_every == 0:
+            depth_future = self._executor.submit(self._depth.disparity, image)
+        if self._objects is not None and self._near_face and self._frames % self._objects_every == 0:
+            objects_future = self._executor.submit(self._objects.detect, image)
+        self._frames += 1
         # ONNX Runtime and Pillow release the GIL, so the three trackers run on separate cores.
         futures = {name: self._executor.submit(tracker.step, image) for name, tracker in self.trackers.items()}
         faces, hands, poses = (futures[name].result() for name in ("face", "hand", "pose"))
-        return build_packet(
+        packet = build_packet(
             SimpleNamespace(face_landmarks=[_normalised(p, width, height) for p in faces]),
             SimpleNamespace(hand_landmarks=[_normalised(p, width, height) for p in hands]),
             SimpleNamespace(pose_landmarks=[_normalised(p, width, height, visibility=True) for p in poses]),
             frame_seq, timestamp_ms, width, height)
+        if self._depth is not None or self._objects is not None:
+            self._near_face = near_face(packet["faces"], packet["hands"])
+        if depth_future is not None:
+            packet["hand_depth"] = hand_depth(depth_future.result(), packet["faces"], packet["hands"])
+        if objects_future is not None:
+            packet["objects"] = objects_future.result()
+            packet["hand_objects"] = held_objects(packet["objects"], packet["hands"])
+        return packet

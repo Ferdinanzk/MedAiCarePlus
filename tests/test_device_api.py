@@ -156,6 +156,8 @@ class FakeConn:
             return None      # no alert for this dose within the hour
         if "FROM family_contacts" in query:
             return 1         # contacts that can receive family alerts (the Reachy card's status)
+        if "FROM conversation c JOIN reachy_task t" in query:
+            return None      # no check-in chat running (the Reachy card's status, api_reachy.RUNNING_CHAT_SQL)
         if query == 'SELECT reachy_mic_muted FROM "user" WHERE u_id = $1':   # the heartbeat's microphone switch
             self.mic_muted_asked.append((args, self.depth))
             return self.mic_muted

@@ -38,6 +38,7 @@ interface FamilyContact {
   notify_emotion: boolean;
   notify_weekly: boolean;
   notify_taken: boolean;
+  share_summary: boolean;
 }
 
 function getAuthHeaders(): Record<string, string> {
@@ -94,6 +95,7 @@ export default function Family() {
     notify_emotion: true,
     notify_weekly: false,
     notify_taken: true,
+    share_summary: false,
   });
 
   useEffect(() => {
@@ -130,7 +132,7 @@ export default function Family() {
   const takenOffGlobal = !!globalSettings && !globalSettings.notify_family_on_taken;
 
   const resetForm = () => {
-    setForm({ name: '', relationship: 'family', notify_missed: true, notify_emotion: true, notify_weekly: false, notify_taken: true });
+    setForm({ name: '', relationship: 'family', notify_missed: true, notify_emotion: true, notify_weekly: false, notify_taken: true, share_summary: false });
     setEditingId(null);
     setModalCode(null);
     setShowForm(false);
@@ -144,6 +146,7 @@ export default function Family() {
       notify_emotion: c.notify_emotion,
       notify_weekly: c.notify_weekly,
       notify_taken: c.notify_taken,
+      share_summary: !!c.share_summary,
     });
     setEditingId(c.id);
     setShowForm(true);
@@ -352,6 +355,7 @@ export default function Family() {
                   { key: 'notify_taken' as const, label: t('family.notifyTaken'), offGlobal: takenOffGlobal, hint: t('family.takenAlertsOffGlobal') },
                   { key: 'notify_emotion' as const, label: t('family.notifyEmotion'), offGlobal: moodOffGlobal, hint: t('family.moodAlertsOffGlobal') },
                   { key: 'notify_weekly' as const, label: t('family.notifyWeekly'), offGlobal: false, hint: '' },
+                  { key: 'share_summary' as const, label: t('family.shareSummary'), offGlobal: false, hint: '' },
                 ].map((item) => (
                   <div key={item.key}>
                     <label className={`flex items-center gap-2 ${item.offGlobal ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}>

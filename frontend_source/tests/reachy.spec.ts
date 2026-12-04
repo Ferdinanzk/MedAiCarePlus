@@ -62,6 +62,8 @@ interface MockOptions {
   liveVoice?: boolean;
   /** The meal retry switch ("user".reachy_meal_retry, quick fix 5); left out: off, as the server's default. */
   mealRetry?: boolean;
+  /** The wake call switch ("user".reachy_wake, 16 Nov 2026); left out: on, as the server's default. */
+  wake?: boolean;
   /** The microphone switch ("user".reachy_mic_muted, quick fix 8); left out: not muted, as the server's default. */
   micMuted?: boolean;
   /** The daemon's microphone volume from the robot's last heartbeat; left out: null (none reported). */
@@ -69,12 +71,25 @@ interface MockOptions {
   /** Quick fix 9: the robot applied a microphone press at once (the server's direct call) and answered this volume.
    *  Left out: no control address (a robot app before 0.17.2), so the answer says mic_applied false. */
   micApply?: ((muted: boolean) => number | null) | null;
+  /** The check-in chat the server says runs now (status chat_id); left out: none. */
+  chatId?: string | null;
 }
 
 /** What POST /api/reachy/demo-dose answers when it succeeds (quick fix 6). */
 const demoDoseAnswer = { task_id: 't-demo', status: 'queued', intk_id: 901, med_id: 51, med_name: 'Acetal 500mg' };
 
 async function mockApi(page: Page, options: MockOptions = {}) {
+  // The page counts its status reads as it sends them (settledStatusReads), before they reach the mocked server.
+  await page.addInitScript(() => {
+    const send = window.fetch;
+    const counter = window as unknown as { reachyStatusFetches: number };
+    counter.reachyStatusFetches = 0;
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (new URL(url, location.href).pathname === '/api/reachy/status') counter.reachyStatusFetches += 1;
+      return send.call(window, input, init);
+    };
+  });
   const state = {
     paired: options.paired ?? false,
     scopes: {
@@ -93,6 +108,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
     liveVoiceTest: options.liveVoiceTest ?? false,
     liveVoice: options.liveVoice ?? false,
     mealRetry: options.mealRetry ?? false,
+    wake: options.wake ?? true,
     micMuted: options.micMuted ?? false,
     micVolume: options.micVolume ?? null,
     micApply: options.micApply ?? null,
@@ -108,13 +124,22 @@ async function mockApi(page: Page, options: MockOptions = {}) {
     demoPosts: 0,
     demoGate: null as Promise<void> | null,
     demoError: null as { status: number; detail: string } | null,
+    /** End conversation: the running chat (status chat_id), the bodies POST /api/reachy/checkin/end got, whether the
+     *  chat was the live one, and while set the gate it waits for and the error it answers. `keepChat`: the status
+     *  still lists the chat after the press, as while the live relay is ending it. */
+    chatId: options.chatId ?? null,
+    endPosts: [] as Record<string, unknown>[],
+    endLive: true,
+    endGate: null as Promise<void> | null,
+    endError: null as { status: number; detail: string } | null,
+    keepChat: false,
   };
   const robotStatus = () => state.paired
     ? { paired: true, device_id: 'd-1', label: 'Reachy Mini', auto_record: state.autoRecord, last_seen_at: new Date().toISOString(),
         online: state.online, robot_reachable: true, landmark_fps: 15.2, last_task: null, alert_contacts: 1,
         call_name: state.callName ?? REGISTERED_NAME, call_name_custom: state.callName !== null,
-        live_voice: state.liveVoice, live_voice_test: state.liveVoiceTest, meal_retry: state.mealRetry,
-        mic_muted: state.micMuted, mic_volume: state.micVolume,
+        live_voice: state.liveVoice, live_voice_test: state.liveVoiceTest, meal_retry: state.mealRetry, wake: state.wake,
+        mic_muted: state.micMuted, mic_volume: state.micVolume, chat_id: state.chatId,
         ...(state.camera === undefined ? {} : { camera: state.camera }) }
     : { paired: false };
   const consentStatus = () => ({
@@ -178,6 +203,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
       if ('auto_record' in body) state.autoRecord = body.auto_record;
       if ('live_voice' in body) state.liveVoice = body.live_voice;
       if ('meal_retry' in body) state.mealRetry = body.meal_retry;
+      if ('wake' in body) state.wake = body.wake;
       if ('mic_muted' in body) state.micMuted = body.mic_muted;
       // Quick fix 9: a microphone press says whether the robot applied it at once, and then keeps the robot's volume.
       if ('mic_muted' in body && state.micApply) state.micVolume = state.micApply(body.mic_muted);
@@ -188,6 +214,13 @@ async function mockApi(page: Page, options: MockOptions = {}) {
       if (state.demoGate) await state.demoGate;
       if (state.demoError) return route.fulfill({ status: state.demoError.status, json: { detail: state.demoError.detail } });
       return route.fulfill({ json: demoDoseAnswer });
+    }
+    if (path === '/api/reachy/checkin/end' && request.method() === 'POST') {
+      state.endPosts.push(request.postDataJSON());
+      if (state.endGate) await state.endGate;
+      if (state.endError) return route.fulfill({ status: state.endError.status, json: { detail: state.endError.detail } });
+      if (!state.keepChat) state.chatId = null;
+      return route.fulfill({ json: { ended: true, live: state.endLive } });
     }
     if (path === '/api/reachy/tasks') {
       state.taskPosts.push(request.postDataJSON());
@@ -210,7 +243,7 @@ test('robot notice consent, pairing shows the key once, and auto-record defaults
   await page.goto('/settings');
   await page.getByRole('button', { name: /Read the Reachy notice|閱讀 Reachy 聲明/ }).click();
   await expect(page.getByText('cannot identify')).toBeVisible();
-  await page.getByRole('button', { name: /Allow the Reachy camera|允許 Reachy 於服藥時間開啟鏡頭/ }).click();
+  await page.getByRole('button', { name: /Allow the Reachy camera|允許小慈於服藥時間開啟鏡頭/ }).click();
   await expect.poll(() => api.consentPosts.length).toBe(1);
   expect(api.consentPosts[0]).toMatchObject({
     kind: 'robot', terms_version: '2026-10', document_sha256: 'r'.repeat(64),
@@ -218,7 +251,7 @@ test('robot notice consent, pairing shows the key once, and auto-record defaults
   });
   await page.getByRole('button', { name: /Pair a Reachy robot|配對 Reachy 機器人/ }).click();
   await expect(page.getByText('rdv1.secret-token')).toBeVisible();
-  const autoRecord = page.getByRole('checkbox', { name: /record doses by itself|讓 Reachy 自行記錄服藥/ });
+  const autoRecord = page.getByRole('checkbox', { name: /record doses by itself|讓小慈自行記錄服藥/ });
   await expect(autoRecord).not.toBeChecked();
   // Playwright scrolls minimally; centre it so the fixed mobile nav doesn't cover it.
   await autoRecord.evaluate(element => element.scrollIntoView({ block: 'center' }));
@@ -234,9 +267,9 @@ test('intake offers Reachy only when paired and queues the selected dose', async
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
   await page.goto('/intake');
-  await page.getByRole('button', { name: /Use Reachy|使用 Reachy/ }).click();
+  await page.getByRole('button', { name: /Use Reachy|請小慈協助/ }).click();
   await expect.poll(() => api.taskPosts).toEqual([{ intk_id: 41 }]);
-  await expect(page.getByText(/Reachy will come and help you take Aspirin|Reachy 會來協助您服用 Aspirin/)).toBeVisible();
+  await expect(page.getByText(/Reachy will come and help you take Aspirin|小慈會來協助您服用 Aspirin/)).toBeVisible();
 });
 
 test('intake hides Reachy when not paired', async ({ page }) => {
@@ -244,7 +277,7 @@ test('intake hides Reachy when not paired', async ({ page }) => {
   await mockApi(page);
   await page.goto('/intake');
   await expect(page.getByText('Aspirin')).toBeVisible();
-  await expect(page.getByRole('button', { name: /Use Reachy|使用 Reachy/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Use Reachy|請小慈協助/ })).toHaveCount(0);
 });
 
 // ── The Reachy card's test alert uses a real dose: only one that is due now (3 Oct 2026) ──
@@ -328,12 +361,41 @@ test('a dose that becomes due while the page is open is offered without a reload
 
 const memorySwitch = (page: Page) => page.getByRole('checkbox', { name: /Remember our chats|記住聊天內容/ });
 const checkinSwitch = (page: Page) => page.getByRole('checkbox', { name: /Daily check-ins|每日關心/ });
-const DELETE_ALL = /Also delete everything Reachy remembers|也要刪除 Reachy 記得的所有事/;
+const DELETE_ALL = /Also delete everything Reachy remembers|也要刪除小慈記得的所有事/;
 
 async function clickCentred(locator: Locator) {
   // Playwright scrolls minimally; centre it so the fixed mobile nav doesn't cover it.
   await locator.evaluate(element => element.scrollIntoView({ block: 'center' }));
   await locator.click();
+}
+
+/** The status reads the page sent since it was loaded (once, in the test), once every one of them has reached the
+ *  mocked server: a read still on its way is waited for, so a card that reads when it should not is seen, not missed. */
+async function settledStatusReads(page: Page, api: { statusReads: number }) {
+  const sent = await page.evaluate(() => (window as unknown as { reachyStatusFetches: number }).reachyStatusFetches);
+  await expect.poll(() => api.statusReads).toBe(sent);
+  return sent;
+}
+
+const STATUS_REREAD_MS = 10_000;   // ReachyCard.tsx: the status read again this long after the last one
+
+/** Moves the page's clock on until the card's next status read has reached the mocked server; fails when none
+ *  comes, or when more than one does. Returns the reads so far. */
+async function nextStatusRead(page: Page, api: { statusReads: number }) {
+  const before = await settledStatusReads(page, api);
+  await expect.poll(async () => {
+    await page.clock.fastForward(STATUS_REREAD_MS);   // fires each due timer at most once
+    return settledStatusReads(page, api);
+  }).toBe(before + 1);
+  return before + 1;
+}
+
+/** Shows or hides the page, as switching the browser's tab does (document.visibilityState). */
+async function setPageVisible(page: Page, visible: boolean) {
+  await page.evaluate(shown => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (shown ? 'visible' : 'hidden') });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, visible);
 }
 
 const kindsAndScopes = (posts: Record<string, unknown>[]) => posts.map(post => [post.kind, post.scopes]);
@@ -515,7 +577,7 @@ test('the check-ins help names the AI connections card, not a company', async ({
 // Set REACHY_SCREENSHOTS to a folder to save the card at 390 and 1280 px.
 
 const nameField = (page: Page) =>
-  reachyCard(page).getByRole('textbox', { name: /What should Reachy call you\?|Reachy 要怎麼稱呼您？/ });
+  reachyCard(page).getByRole('textbox', { name: /What should Reachy call you\?|小慈要怎麼稱呼您？/ });
 const saveName = (page: Page) => reachyCard(page).getByRole('button', { name: /^(Save|儲存)$/ });
 const resetName = (page: Page) => reachyCard(page).getByRole('button', { name: /Use my registered name|改用註冊時的姓名/ });
 const liveSwitch = (page: Page) => page.getByRole('checkbox', { name: /Live voice \(test\)|即時語音（測試）/ });
@@ -559,7 +621,7 @@ test('a name the server refuses is explained next to the field, in both language
   await nameField(page).fill('Dr. Lin 2');
   await clickCentred(saveName(page));
   await expect(reachyCard(page).getByRole('alert')).toHaveText(
-    'Reachy 無法使用這個名字。請用最多 8 個中文字，或最多 20 個英文字母和空格，不能有數字、符號，或和健康、藥物有關的字。');
+    '小慈無法使用這個名字。請用最多 8 個中文字，或最多 20 個英文字母和空格，不能有數字、符號，或和健康、藥物有關的字。');
   expect(api.settingsPatches).toEqual([{ call_name: 'Dr. Lin 2' }]);
   await expect(nameField(page)).toHaveValue('Dr. Lin 2');          // kept, so it can be fixed
   await page.getByRole('button', { name: '中文' }).first().click();
@@ -628,7 +690,7 @@ test("the meal retry switch defaults off, saves only meal_retry and flips only o
   const help = reachyCard(page).locator('label').filter({ has: mealRetrySwitch(page) });
   await expect(help).toContainText('還沒吃飯時，20 分鐘後再來提醒');
   await expect(help).toContainText(
-    '長輩說還沒吃飯時，Reachy 會在 20 分鐘後回來再提醒一次（最多 3 次）。關閉時只提醒要飯後吃藥並結束這次服藥。');
+    '長輩說還沒吃飯時，小慈會在 20 分鐘後回來再提醒一次（最多 3 次）。關閉時只提醒要飯後吃藥並結束這次服藥。');
 
   // The switch mirrors the server's value: while the PATCH waits for its answer it stays off.
   let answer = () => {};
@@ -667,6 +729,57 @@ test('the meal retry switch shows the value the server has, in English too', asy
   expect(source).not.toContain('??');        // the Chinese words were saved as UTF-8, not as question marks
 });
 
+// ── The wake call (16 Nov 2026, test only): 小慈 listens for its name while it rests ──
+
+const wakeSwitch = (page: Page) => page.getByRole('checkbox', { name: /Wake Xiao Ci by name|叫名字喚醒小慈/ });
+
+test("the wake switch shows only with the live voice test, defaults on and saves only wake on the server's answer",
+  async ({ page }) => {
+    await seedSession(page);
+    const api = await mockApi(page, { paired: true, robotConsent: true });
+    await page.goto('/settings');   // the app starts in Traditional Chinese
+    await expect(nameField(page)).toBeVisible();   // the card has loaded, or a count of 0 proves nothing
+    await expect(wakeSwitch(page)).toHaveCount(0);
+
+    api.liveVoiceTest = true;                      // LIVE_VOICE_TEST=1 in the server's .env
+    await page.reload();
+    await expect(wakeSwitch(page)).toBeChecked();
+    const help = reachyCard(page).locator('label').filter({ has: wakeSwitch(page) });
+    await expect(help).toContainText('小慈會一直在機器人上聽有沒有人叫它的名字');
+    await expect(help).toContainText('即使鏡頭前沒有人也會');
+
+    // It mirrors the server's value: while the PATCH waits for its answer it stays on.
+    let answer = () => {};
+    api.settingsGate = new Promise<void>(resolve => { answer = resolve; });
+    await clickCentred(wakeSwitch(page));
+    await expect.poll(() => api.settingsPatches).toEqual([{ wake: false }]);
+    await expect(wakeSwitch(page)).toBeChecked();
+    answer();
+    await expect(wakeSwitch(page)).not.toBeChecked();
+    api.settingsGate = null;
+    await clickCentred(wakeSwitch(page));
+    await expect.poll(() => api.settingsPatches).toEqual([{ wake: false }, { wake: true }]);
+    await expect(wakeSwitch(page)).toBeChecked();
+
+    await page.getByRole('button', { name: '中文' }).first().click();
+    await expect(help).toContainText('Xiao Ci listens for its name (Xiao Ci, Ri Xi or Reachy) on the robot all the time');
+    await expect(help).toContainText('even when nobody is in front of the camera');
+  });
+
+test('the wake switch shows the value the server has and fits a phone', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page, { paired: true, robotConsent: true, liveVoiceTest: true, wake: false });
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.goto('/settings');
+  await expect(wakeSwitch(page)).not.toBeChecked();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(api.settingsPatches).toEqual([]);   // showing the card sends nothing
+  if (process.env.REACHY_SCREENSHOTS) {
+    await wakeSwitch(page).evaluate(element => element.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await page.screenshot({ path: `${process.env.REACHY_SCREENSHOTS}/reachy-wake-390.png` });
+  }
+});
+
 test('the Reachy card translations have the same keys in English and Traditional Chinese', () => {
   const source = readFileSync(new URL('../src/i18n.ts', import.meta.url), 'utf8');
   const blocks = [...source.matchAll(/^ {6}reachy: \{\r?\n([\s\S]*?)^ {6}\},/gm)];
@@ -675,17 +788,19 @@ test('the Reachy card translations have the same keys in English and Traditional
   expect(keys[0]).toEqual(keys[1]);
   expect(keys[0]).toEqual(expect.arrayContaining([
     'callName', 'callNameHelp', 'callNamePlaceholder', 'callNameReset', 'callNameSaved', 'callNameInvalid',
-    'liveVoice', 'liveVoiceHelp', 'mealRetry', 'mealRetryHelp',
+    'liveVoice', 'liveVoiceHelp', 'mealRetry', 'mealRetryHelp', 'wake', 'wakeHelp',
     'micSwitch', 'micSwitchHelp', 'micApplying', 'micAtZero',
     'micNowOn', 'micNowOnVolume', 'micNowOff', 'micTurnOff', 'micTurnOn', 'micApplied', 'micSaved',
     'demoDose', 'demoDoseHelp', 'demoDoseSent', 'demoDoseNotPaired', 'demoDoseSlotBusy', 'demoDoseOffline',
+    'endChatRunning', 'endChat', 'endChatHelp', 'endChatDone', 'endChatDoneText', 'endChatGone', 'endChatMedicine',
+    'endChatSpeaking', 'endChatEnding', 'endChatFailed',
   ]));
 });
 
 // ── Quick fix 6 (20 Oct 2026): a demo dose of Acetal 500mg, for testing the intake flow ──
 
 const demoButton = (page: Page) => page.getByRole('button', { name: /Demo dose: Acetal 500mg|示範藥物：Acetal 500mg/ });
-const DEMO_HELP_ZH = '建立一份 Acetal 500mg（飯後）的示範劑量，Reachy 會馬上來提醒服藥，家人也會像真的服藥一樣收到 LINE 確認。之前的示範劑量會先清除。';
+const DEMO_HELP_ZH = '建立一份 Acetal 500mg（飯後）的示範劑量，小慈會馬上來提醒服藥，家人也會像真的服藥一樣收到 LINE 確認。之前的示範劑量會先清除。';
 const DEMO_HELP_EN = 'Creates a demo dose of Acetal 500mg (after meals) now. Reachy comes right away, and family get the LINE ' +
   'confirmation as for a real dose. Earlier demo doses are cleared first.';
 
@@ -714,7 +829,7 @@ test('a demo dose press posts once, waits disabled and says Reachy is on the way
   await expect(demoButton(page)).toBeDisabled();   // while its request runs
   await demoButton(page).click({ force: true });   // a second press meanwhile sends nothing
   answer();
-  await expect(reachyCard(page).getByRole('status').filter({ hasText: '已建立示範劑量，Reachy 正在過來。' })).toBeVisible();
+  await expect(reachyCard(page).getByRole('status').filter({ hasText: '已建立示範劑量，小慈正在過來。' })).toBeVisible();
   await expect(demoButton(page)).toBeEnabled();
   expect(api.demoPosts).toBe(1);
   await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
@@ -728,19 +843,19 @@ test("a refused demo dose is explained in the card's own words", async ({ page }
     [409, 'robot_not_paired', '機器人已取消配對，請先重新配對。'],
     [403, 'robot_consent_required', '請先同意 Reachy 聲明。'],
     // Not "try again": the press keeps failing until that 5-minute slot is over (review of quick fix 6).
-    [409, 'slot_busy', 'Reachy 這幾分鐘已有其他服藥提醒，請 5 分鐘後再試。'],
+    [409, 'slot_busy', '小慈這幾分鐘已有其他服藥提醒，請 5 分鐘後再試。'],
     [500, 'request_failed', '操作未成功，請再試一次。'],
   ];
   for (const [status, detail, words] of cases) {
     api.demoError = { status, detail };
     await clickCentred(demoButton(page));
     await expect(reachyCard(page).getByRole('alert')).toHaveText(words);
-    await expect(reachyCard(page).getByText('已建立示範劑量，Reachy 正在過來。')).toHaveCount(0);
+    await expect(reachyCard(page).getByText('已建立示範劑量，小慈正在過來。')).toHaveCount(0);
   }
   expect(api.demoPosts).toBe(cases.length);
   api.demoError = null;
   await clickCentred(demoButton(page));
-  await expect(reachyCard(page).getByText('已建立示範劑量，Reachy 正在過來。')).toBeVisible();
+  await expect(reachyCard(page).getByText('已建立示範劑量，小慈正在過來。')).toBeVisible();
   await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);   // a press that works clears the error
 });
 
@@ -775,7 +890,7 @@ test('the demo dose button in English, on a phone and a desktop screen', async (
 
 // ── Review of quick fix 6 ──
 
-const DEMO_OFFLINE_ZH = 'Reachy 目前離線：要等它重新上線才會來提醒示範劑量，家人也可能收到「機器人離線」的 LINE 通知。';
+const DEMO_OFFLINE_ZH = '小慈目前離線：要等它重新上線才會來提醒示範劑量，家人也可能收到「機器人離線」的 LINE 通知。';
 const DEMO_OFFLINE_EN = 'Reachy is offline. It comes for a demo dose only once it is back online, and family may get a ' +
   'LINE notice that the robot is offline.';
 
@@ -832,11 +947,11 @@ const micButton = (page: Page) => reachyCard(page).getByRole('button', { name: M
 const micBox = (page: Page) => micButton(page).locator('xpath=..');
 /** The state line, exactly ("目前：開啟" is also the start of "目前：開啟（音量 40）"). */
 const micState = (page: Page, words: string) => reachyCard(page).getByText(words, { exact: true });
-const MIC_HELP_ZH = '關閉時會把 Reachy 的麥克風音量設為 0，Reachy 聽不到任何聲音（包括「我吃完了」和聊天）。約 10 秒內生效。';
+const MIC_HELP_ZH = '關閉時會把小慈的麥克風音量設為 0，小慈聽不到任何聲音（包括「我吃完了」和聊天）。約 10 秒內生效。';
 const MIC_HELP_EN = 'When off, Reachy\'s microphone volume is set to 0, so Reachy hears nothing (including "I finished" and ' +
   'chats). Takes effect within about 10 seconds.';
 const MIC_APPLYING = /正在套用到機器人…|Applying on the robot…/;
-const MIC_AT_ZERO_ZH = '機器人的麥克風音量是 0，Reachy 聽不到聲音。請在 Reachy Mini Control 把麥克風音量調高。';
+const MIC_AT_ZERO_ZH = '機器人的麥克風音量是 0，小慈聽不到聲音。請在 Reachy Mini Control 把麥克風音量調高。';
 const MIC_AT_ZERO_EN = "The robot's microphone volume is 0, so Reachy hears nothing. Raise it in Reachy Mini Control.";
 const MIC_SAVED_ZH = '已儲存，機器人約 10 秒內套用';
 const MIC_SAVED_EN = 'Saved. The robot applies it within about 10 seconds.';
@@ -933,15 +1048,15 @@ test('a press the robot applied at once shows the new state, says so for a few s
     await expect(reachyCard(page).getByText(MIC_SAVED_ZH, { exact: true })).toHaveCount(0);
     await page.clock.fastForward(MIC_APPLIED_MS);
     await expect(reachyCard(page).getByText(MIC_APPLIED_ZH, { exact: true })).toHaveCount(0);
-    await page.clock.fastForward(60_000);
-    expect(api.statusReads).toBe(reads);   // confirmed by the robot: no re-reads
+    await page.clock.fastForward(60_000);   // fires each due timer once: the card's regular read, a re-read if any
+    expect(await settledStatusReads(page, api)).toBe(reads + 1);   // confirmed by the robot: no microphone re-reads
 
     await clickCentred(micButton(page));
     await expect(micState(page, '目前：開啟（音量 100）')).toBeVisible();
     await expect(reachyCard(page).getByText(MIC_APPLIED_ZH, { exact: true })).toBeVisible();
     await expect(micButton(page)).toHaveText('關閉麥克風');
     expect(api.settingsPatches).toEqual([{ mic_muted: true }, { mic_muted: false }]);
-    expect(api.statusReads).toBe(reads);
+    expect(await settledStatusReads(page, api)).toBe(reads + 1);
   });
 
 test('the microphone button in English, with no volume before one is reported, on a phone and a desktop',
@@ -1037,13 +1152,15 @@ test('switched on, the applying line gives way to the volume line once the re-re
   await expect(reachyCard(page).getByText('正在套用到機器人…')).toBeVisible();
   await expect(reachyCard(page).getByText(MIC_AT_ZERO_ZH)).toHaveCount(0);
   const reads = api.statusReads;
-  await expect.poll(async () => { await page.clock.fastForward(3000); return api.statusReads; },
-    { timeout: 20_000 }).toBeGreaterThanOrEqual(reads + MIC_REREADS);
+  // A short poll interval: at the default (up to 1 s) the 20 re-reads took about 20 s, at the edge of the timeout
+  await expect.poll(async () => { await page.clock.fastForward(3000); return settledStatusReads(page, api); },
+    { timeout: 20_000, intervals: [250] }).toBeGreaterThanOrEqual(reads + MIC_REREADS);
   // Still 0 after every re-read: no endless applying line, but where to raise it.
   await expect(reachyCard(page).getByText(MIC_AT_ZERO_ZH)).toBeVisible();
   await expect(reachyCard(page).getByText(MIC_APPLYING)).toHaveCount(0);
-  await page.clock.fastForward(10_000);
-  expect(api.statusReads).toBe(reads + MIC_REREADS);   // and the card stops reading
+  await page.clock.fastForward(STATUS_REREAD_MS);   // fires each due timer once
+  // and the microphone re-reads stop: only the card's regular read comes
+  expect(await settledStatusReads(page, api)).toBe(reads + MIC_REREADS + 1);
 });
 
 test('an offline robot shows no microphone volume and no applying line', async ({ page }) => {
@@ -1090,4 +1207,253 @@ test("a microphone re-read sent before another switch's answer never puts that s
   await expect(micButton(page)).toHaveText('開啟麥克風');
   await expect(mealRetrySwitch(page)).toBeChecked();
   expect(api.settingsPatches).toEqual([{ mic_muted: true }, { meal_retry: true }]);
+});
+
+// ── End conversation (16 Nov 2026): the card ends 小慈's running check-in chat, as after a goodbye ──
+
+const endChatButton = (page: Page) => reachyCard(page).getByRole('button', { name: /^(結束對話|End conversation)$/ });
+const END_CHAT_HELP_ZH = '如果小慈沒聽到您說再見，可以按這裡結束聊天。小慈會說再見後休息，不會影響吃藥的提醒和紀錄。';
+const END_CHAT_HELP_EN = 'If Reachy missed the goodbye, press here to end the chat. Reachy says goodbye and rests. ' +
+  'Medicine reminders and records do not change.';
+
+/** A refused press: the reason in plain words right under the button (in view where the press was), the card's only
+ *  alert, and the button still there to press again. */
+async function expectRefusal(page: Page, text: string) {
+  const refusal = reachyCard(page).getByRole('alert');
+  await expect(refusal).toHaveText(text);
+  await expect(endChatButton(page)).toBeEnabled();
+  await expect(refusal).toBeInViewport();
+  const button = await endChatButton(page).boundingBox();
+  const shown = await refusal.boundingBox();
+  const gap = shown!.y - (button!.y + button!.height);
+  expect(gap).toBeGreaterThanOrEqual(0);
+  expect(gap).toBeLessThan(24);   // right under the button
+}
+
+test('End conversation shows only while the server says a chat runs', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page, { paired: true, robotConsent: true });
+  await page.goto('/settings');
+  await expect(micButton(page)).toBeVisible();
+  await expect(endChatButton(page)).toHaveCount(0);   // no chat running
+  api.chatId = 'c-1';
+  await page.reload();
+  await expect(endChatButton(page)).toBeVisible();
+  await expect(reachyCard(page)).toContainText('小慈正在聊天中。');
+  await expect(reachyCard(page)).toContainText(END_CHAT_HELP_ZH);
+  expect(api.endPosts).toEqual([]);   // showing it sends nothing
+  api.paired = false;
+  await page.reload();
+  await expect(endChatButton(page)).toHaveCount(0);   // no robot, no chat
+});
+
+test('a press ends the live chat, waits disabled, and the button goes once the server answered', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
+  await page.goto('/settings');   // the app starts in Traditional Chinese
+  let answer = () => {};
+  api.endGate = new Promise<void>(resolve => { answer = resolve; });
+  api.keepChat = true;            // the status still lists the chat while the live relay ends it
+  await clickCentred(endChatButton(page));
+  await expect.poll(() => api.endPosts).toEqual([{ conversation_id: 'c-1' }]);
+  await expect(endChatButton(page)).toBeDisabled();   // still there until the server answers
+  await endChatButton(page).click({ force: true });   // a second press meanwhile sends nothing
+  answer();
+  await expect(reachyCard(page).getByRole('status').filter({ hasText: '已結束對話，小慈說完再見就會休息。' })).toBeVisible();
+  await expect(endChatButton(page)).toHaveCount(0);
+  expect(api.endPosts).toEqual([{ conversation_id: 'c-1' }]);
+  expect(api.settingsPatches).toEqual([]);
+  await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
+});
+
+test('End conversation in English: a text chat, and the refusals in plain words, on a phone and a desktop',
+  async ({ page }) => {
+    await seedSession(page);
+    const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-2' });
+    await page.goto('/settings');
+    await page.getByRole('button', { name: '中文' }).first().click();
+    await expect(reachyCard(page)).toContainText('Reachy is in a conversation now.');
+    await expect(reachyCard(page)).toContainText(END_CHAT_HELP_EN);
+    for (const width of [1280, 390]) {   // the phone last: the refusals below are read there
+      await page.setViewportSize({ width, height: 900 });
+      await expect(endChatButton(page)).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      expect((await endChatButton(page).boundingBox())?.height).toBeGreaterThanOrEqual(56);   // min-h-14: a large button
+      if (process.env.REACHY_SCREENSHOTS) {
+        await endChatButton(page).evaluate(element => element.scrollIntoView({ block: 'center', behavior: 'instant' }));
+        await page.screenshot({ path: `${process.env.REACHY_SCREENSHOTS}/reachy-end-chat-${width}.png` });
+      }
+    }
+    // The live chat cannot end safely now: nothing changes, and the card says why, right under the button.
+    for (const [detail, text] of [
+      ['medicine_in_progress', 'Reachy is helping with a medicine or saying a reminder right now. Please try again in a moment.'],
+      ['patient_speaking', 'Reachy is listening to you right now. Please press again in a moment.'],
+      ['chat_ending', 'Reachy is already ending this conversation. If the button is still here in a moment, press it again.'],
+    ]) {
+      api.endError = { status: 409, detail };
+      await clickCentred(endChatButton(page));
+      await expectRefusal(page, text);
+    }
+    // Any other failure is said there too, never only in the card's alert at its bottom.
+    api.endError = { status: 500, detail: 'Internal Server Error' };
+    await clickCentred(endChatButton(page));
+    await expectRefusal(page, 'The conversation could not be ended just now. Please press again in a moment.');
+    // Today's text chat: ended on the server, and the robot stops at the patient's next words.
+    api.endError = null;
+    api.endLive = false;
+    await clickCentred(endChatButton(page));
+    await expect(reachyCard(page).getByRole('status').filter(
+      { hasText: 'Conversation ended. Reachy stops and rests the next time you speak.' })).toBeVisible();
+    await expect(endChatButton(page)).toHaveCount(0);
+    await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
+    // A chat that had ended already (the page was open since): said plainly, and the card reloads.
+    api.chatId = 'c-3';
+    await page.reload();
+    await page.getByRole('button', { name: '中文' }).first().click();   // the app starts in Traditional Chinese again
+    await expect(endChatButton(page)).toBeVisible();
+    api.endError = { status: 409, detail: 'no_chat_running' };
+    api.chatId = null;
+    await clickCentred(endChatButton(page));
+    await expect(reachyCard(page).getByRole('status').filter({ hasText: 'This conversation has already ended.' }))
+      .toBeVisible();
+    await expect(endChatButton(page)).toHaveCount(0);
+    await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
+    expect(api.endPosts).toEqual([...Array(5).fill({ conversation_id: 'c-2' }), { conversation_id: 'c-3' }]);
+  });
+
+test('End conversation refusals in Traditional Chinese show right under the button on a phone', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
+  await page.setViewportSize({ width: 393, height: 851 });
+  await page.goto('/settings');   // the app starts in Traditional Chinese
+  for (const [status, detail, text] of [
+    [409, 'medicine_in_progress', '小慈正在幫忙吃藥或說提醒，請等一下再結束對話。'],
+    [409, 'patient_speaking', '小慈正在聽您說話，請等一下再按一次。'],
+    [409, 'chat_ending', '小慈已經在結束這段對話了。如果等一下按鈕還在，請再按一次。'],
+    [409, 'conflict', '現在無法結束對話，請等一下再按一次。'],   // any other failure: said there too
+  ] as const) {
+    api.endError = { status, detail };
+    await clickCentred(endChatButton(page));
+    await expectRefusal(page, text);
+  }
+  api.endError = null;   // pressed again a moment later: it ends, and the refusal goes
+  await clickCentred(endChatButton(page));
+  await expect(reachyCard(page).getByRole('status').filter({ hasText: '已結束對話，小慈說完再見就會休息。' })).toBeVisible();
+  await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
+  expect(api.endPosts).toEqual(Array(5).fill({ conversation_id: 'c-1' }));
+});
+
+/** Waits until the page has stopped scrolling (the card scrolls a press's answer into view smoothly). */
+async function scrollSettled(page: Page) {
+  let last = Number.NaN;
+  await expect.poll(async () => {
+    const now = await page.evaluate(() => window.scrollY);
+    const still = now === last;
+    last = now;
+    return still;
+  }, { intervals: [150] }).toBe(true);
+}
+
+test("a press just above a phone's bottom bar has its answer scrolled into view, clear of the bar", async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
+  await page.setViewportSize({ width: 393, height: 727 });   // a Pixel 5's page area
+  await page.goto('/settings');   // the app starts in Traditional Chinese
+  const bar = page.locator('nav.fixed');
+  await expect(bar).toBeVisible();
+  const barTop = (await bar.boundingBox())!.y;
+  for (const [status, detail, text] of [
+    [409, 'medicine_in_progress', '小慈正在幫忙吃藥或說提醒，請等一下再結束對話。'],
+    [500, 'Internal Server Error', '現在無法結束對話，請等一下再按一次。'],
+  ] as const) {
+    api.endError = { status, detail };
+    // The patient scrolled only until the whole button showed (or not at all): it sits right above the bottom bar,
+    // so the words under it would start behind the bar.
+    await scrollSettled(page);   // the answer before was scrolled into view smoothly
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+    const atTop = (await endChatButton(page).boundingBox())!;
+    await page.evaluate(by => window.scrollBy({ top: by, behavior: 'instant' }),
+      Math.max(0, atTop.y + atTop.height - (barTop - 4)));
+    const button = (await endChatButton(page).boundingBox())!;
+    const gap = barTop - (button.y + button.height);
+    expect(gap).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeLessThan(16);
+    await endChatButton(page).click();   // where it is: no centring first
+    const refusal = reachyCard(page).getByRole('alert');
+    await expect(refusal).toHaveText(text);
+    await expect(refusal).toBeInViewport({ ratio: 1 });
+    await expect.poll(async () => {
+      const shown = (await refusal.boundingBox())!;
+      return shown.y + shown.height <= barTop;   // above the bar, not behind it
+    }).toBe(true);
+    await expect(endChatButton(page)).toBeInViewport({ ratio: 1 });
+  }
+  expect(api.endPosts).toEqual(Array(2).fill({ conversation_id: 'c-1' }));
+});
+
+test('while the card is open it reads the status again, so End conversation comes and goes with the chat',
+  async ({ page }) => {
+    await page.clock.install();
+    await seedSession(page);
+    const api = await mockApi(page, { paired: true, robotConsent: true });
+    await page.goto('/settings');
+    await expect(micButton(page)).toBeVisible();
+    await expect(endChatButton(page)).toHaveCount(0);   // no chat yet
+    // "Talk to Reachy now" only queues the check-in: the robot starts the chat later, while the card is open.
+    api.chatId = 'c-1';
+    let reads = await nextStatusRead(page, api);
+    await expect(endChatButton(page)).toBeVisible();
+    api.chatId = null;                                  // the patient said goodbye and 小慈 heard it
+    reads = await nextStatusRead(page, api);
+    await expect(endChatButton(page)).toHaveCount(0);
+    // A hidden page reads nothing; shown again, it reads on.
+    await setPageVisible(page, false);
+    api.chatId = 'c-2';
+    await page.clock.fastForward(6 * STATUS_REREAD_MS);
+    expect(await settledStatusReads(page, api)).toBe(reads);
+    await expect(endChatButton(page)).toHaveCount(0);
+    await setPageVisible(page, true);
+    reads = await nextStatusRead(page, api);
+    await expect(endChatButton(page)).toBeVisible();
+    // Another page: the card is gone and reads nothing; back on Settings it reads at once and goes on.
+    await page.evaluate(() => {
+      window.history.pushState({}, '', '/conversations');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await expect(reachyCard(page)).toHaveCount(0);
+    await page.clock.fastForward(6 * STATUS_REREAD_MS);
+    expect(await settledStatusReads(page, api)).toBe(reads);
+    await page.evaluate(() => window.history.back());
+    await expect(endChatButton(page)).toBeVisible();
+    reads = await settledStatusReads(page, api);
+    // No robot any more: no more reads.
+    api.paired = false;
+    reads = await nextStatusRead(page, api);
+    await expect(micButton(page)).toHaveCount(0);
+    await expect(endChatButton(page)).toHaveCount(0);
+    await page.clock.fastForward(6 * STATUS_REREAD_MS);
+    expect(await settledStatusReads(page, api)).toBe(reads);
+    expect(api.endPosts).toEqual([]);
+  });
+
+test('the notice of an ended chat goes once another chat runs', async ({ page }) => {
+  await page.clock.install();
+  await seedSession(page);
+  const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
+  await page.goto('/settings');
+  api.endLive = false;
+  await clickCentred(endChatButton(page));
+  const ended = reachyCard(page).getByRole('status').filter({ hasText: '已結束對話。您下次說話時，小慈就會停下來休息。' });
+  await expect(ended).toBeVisible();
+  await expect(endChatButton(page)).toHaveCount(0);
+  api.chatId = 'c-2';                                   // a later check-in
+  await nextStatusRead(page, api);
+  await expect(endChatButton(page)).toBeVisible();
+  await expect(reachyCard(page)).toContainText('小慈正在聊天中。');
+  await expect(ended).toHaveCount(0);
+  api.chatId = null;                                    // that one ends too: the old notice does not come back
+  await nextStatusRead(page, api);
+  await expect(endChatButton(page)).toHaveCount(0);
+  await expect(ended).toHaveCount(0);
+  expect(api.endPosts).toEqual([{ conversation_id: 'c-1' }]);
 });

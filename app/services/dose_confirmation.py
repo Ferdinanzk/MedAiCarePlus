@@ -196,7 +196,7 @@ def _request_messages(details: dict, source: str, confirmation_id: str, contact_
         estimate_en = f" (AI estimate that it was taken: {found['en']})" if found else ""
         extra_zh += f"{mark}鏡頭觀察：{seen[0]}{estimate_zh}\n"
         extra_en += f"{mark}Camera watch: {seen[1]}{estimate_en}\n"
-    mood = dose_report.emotion_note(evidence.get("emotion"))
+    mood = dose_report.emotion_note(dose_report.family_face(evidence))   # the face alone (evidence.mood: app only)
     if mood:
         extra_zh += f"{mood[0]}\n"
         extra_en += f"{mood[1]}\n"
@@ -317,8 +317,9 @@ async def _restore(conn, row) -> list[int]:
     return restored
 
 
-async def resolve(conn, confirmation_id: str, contact_id: int, answer: str) -> dict:
-    """Apply a caregiver's answer once. 'taken' records the dose with a stock decrement;
+async def resolve(conn, confirmation_id: str, contact_id: int | None, answer: str) -> dict:
+    """Apply an answer once; contact_id=None means answered on the dashboard.
+    'taken' records the dose with a stock decrement;
     'not_taken' restores each dose's exact previous status.
 
     'taken' is judged as of when the patient was asked (created_at), which is also stored as the time the dose was
@@ -382,6 +383,22 @@ async def resolve(conn, confirmation_id: str, contact_id: int, answer: str) -> d
             str(confirmation_id), resolution, contact_id, datetime.datetime.now(datetime.timezone.utc))
     return {"status": "resolved", "resolution": resolution, "u_id": row["u_id"], "intk_ids": changed,
             "stock_empty": stock_empty, "not_due": not_due, "refused": refused}
+
+
+async def answer_on_dashboard(conn, u_id: int, intk_id: int, answer: str) -> dict:
+    """Answer the patient's open request without LINE replies or taken reports."""
+    async with conn.transaction():
+        confirmation_id = await conn.fetchval(
+            "SELECT confirmation_id FROM dose_confirmation WHERE u_id = $1 AND resolution IS NULL "
+            "AND $2 = ANY(intk_ids) ORDER BY created_at DESC LIMIT 1", u_id, intk_id)
+        if confirmation_id is None:
+            return {"status": "not_found"}
+        result = await resolve(conn, confirmation_id, None, answer)
+        if answer == "taken" and result.get("intk_ids"):
+            # Commit with the answer so the taken report job cannot send a LINE message or video.
+            await conn.execute("UPDATE intake SET taken_notified=TRUE WHERE intk_id = ANY($1::int[])",
+                               result["intk_ids"])
+        return {**result, "confirmation_id": str(confirmation_id)}
 
 
 def _ignored(why: str) -> None:
