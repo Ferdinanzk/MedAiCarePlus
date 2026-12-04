@@ -1,3 +1,4 @@
+import asyncio
 import secrets
 import string
 from pydantic import BaseModel
@@ -181,7 +182,7 @@ async def send_test_notification(contact_id: int, user: dict = Depends(get_conse
     if not row["verified"] or not row["line_id"]:
         return JSONResponse({"detail": "not_linked"}, status_code=400)
 
-    result = LineService.get_instance().send_test_notification(
+    result = await asyncio.to_thread(LineService.get_instance().send_test_notification,
         row["line_id"], row["patient_name"] or "the patient"
     )
     if not result.get("sent"):

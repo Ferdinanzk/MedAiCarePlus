@@ -77,7 +77,7 @@ class DoseEventPayload(BaseModel):
     """A watched dose that ended without a result (bridge/session.py WATCHING): family get the clip and the AI's
     reading (services/dose_event.py)."""
     intk_id: int = Field(gt=0)
-    outcome: Literal["not_seen", "patient_left"]
+    outcome: Literal["not_seen", "patient_left", "patient_refused"]
     evidence: dict | None = None
 
 

@@ -3,8 +3,8 @@ from zoneinfo import ZoneInfo
 
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import line_pause, schedule
-from app.services.line_service import LineService
+from app.services import schedule
+from app.services import outbox
 
 REFILL_DAYS = 7          # warn when the stock lasts this many days or fewer
 UNSCHEDULED_DOSES = 7    # as-needed medicines: warn when this many doses or fewer are left
@@ -48,8 +48,6 @@ async def check_refill_reminders():
         if not due:
             return
 
-        line_svc = LineService.get_instance()
-
         for row, supply in due:
             family = await conn.fetch(
                 """
@@ -67,4 +65,6 @@ async def check_refill_reminders():
                         f"請安排領藥或購買。")
             for contact in family:
                 if contact["line_id"]:
-                    line_svc.send_text(contact["line_id"], text, kind=line_pause.OTHER)
+                    await outbox.enqueue_text(
+                        conn, u_id=row["u_id"], recipient_line_id=contact["line_id"], kind="refill_reminder", text=text,
+                        dedupe_key=f"refill:{row['med_id']}:{today}:{contact['line_id']}")

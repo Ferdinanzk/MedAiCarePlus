@@ -1,4 +1,4 @@
-"""Patient-timed medicine search, with patient and family escalation before the cutoff.
+"""Patient-timed medicine search, with one family notice after the last absent call.
 
 The search clock starts when the robot reports searching, never while a visit waits
 in the queue. Deadlines and progress live on reachy_task for restart recovery.
@@ -38,7 +38,7 @@ async def _put(conn, task_id, fields):
         "WHERE task_id = $1::uuid", str(task_id), json.dumps(fields))
 
 
-async def _notice(conn, task, stage, *, skipped_ids=None):
+async def _notice(conn, task, stage, *, dose_ids=None):
     state = await consent_service.fetch_state(conn, task["u_id"])
     if not consent_service.is_current(state, "core"):
         return
@@ -46,15 +46,15 @@ async def _notice(conn, task, stage, *, skipped_ids=None):
     meds = await conn.fetch(
         "SELECT m.med_name FROM intake i JOIN medication m ON m.med_id = i.med_id "
         "WHERE i.u_id = $1 AND i.intk_id = ANY($2::int[]) ORDER BY i.intk_id",
-        task["u_id"], list(skipped_ids if skipped_ids is not None else task["intk_ids"]))
+        task["u_id"], list(dose_ids if dose_ids is not None else task["intk_ids"]))
     name = (head["name"] if head else None) or "您"
     names = "、".join(row["med_name"] for row in meds)
     if stage == SEARCH_SECONDS:
-        text = (f"用藥提醒：{name}未在鏡頭前就座，這次用藥已記為跳過（尚未確認服用）。\n"
-                f"藥物：{names}\n請關心確認狀況；回來後可呼叫「小慈」繼續這次服藥。")
-    elif stage == FAMILY_HELP_SECONDS:
-        text = (f"用藥協助：小慈還在等候{name}到鏡頭前服藥，請家人協助提醒或陪同就座。\n"
-                f"藥物：{names}\n目前尚未確認服用，這次服藥流程仍在等候中。")
+        search = detail(task).get("demo_search") or {}
+        # Found and then lost from view is not "not found" (retry_stopped, patient_found).
+        absent = "" if search.get("retry_stopped") else f"小慈找了{search.get('demo_round', 1)}次都沒有找到人，"
+        text = (f"用藥提醒：{name}還沒有吃藥。{absent}請您聯絡關心一下。\n"
+                f"藥物：{names}\n{name}回來後說「小慈」，就可以繼續這次服藥。")
     else:
         text = (f"{name}，吃藥的時間到了，請來坐在我面前吃藥。" if stage == 0 else
                 f"{name}，提醒您，請來坐在我面前，讓鏡頭看見您，我陪您吃藥。")
@@ -65,7 +65,7 @@ async def _notice(conn, task, stage, *, skipped_ids=None):
         await outbox.enqueue(conn, u_id=task["u_id"], recipient_line_id=head["line_id"],
                              kind=line_pause.MED_REMINDER, priority=0, messages=messages,
                              dedupe_key=f"{prefix}:patient")
-    if stage in (FAMILY_HELP_SECONDS, SEARCH_SECONDS):
+    if stage == SEARCH_SECONDS:
         await outbox.enqueue_to_contacts(conn, task["u_id"], kind=line_pause.MED_REMINDER,
                                         priority=0, messages=messages, dedupe_prefix=prefix,
                                         contact_flag="notify_skipped")
@@ -122,29 +122,25 @@ async def begin_search(conn, task, now=None):
         if "demo_rounds" not in fields["demo_search"]:
             retries = await conn.fetchval(
                 "SELECT COALESCE(remind_after_retries, 3) FROM notification_settings WHERE u_id = $1", task["u_id"])
-            fields["demo_search"]["demo_rounds"] = 1 + (retries if retries is not None else 3)
+            fields["demo_search"]["demo_rounds"] = max(1, retries if retries is not None else 3)
     await _put(conn, task["task_id"], fields)
     await _notice(conn, task, 0)
     return {**dict(task), "detail": {**meta, **fields}}
 
 
 async def patient_found(conn, task):
-    """Finding the patient ends this search and its clock: a later search of the same visit (family said "not taken",
-    4 Dec 2026) starts a fresh one. In the demo it also ends absence retries, even if the robot later reports them
-    absent again."""
+    """Finding the patient ends absence retries even if the robot later reports them absent again."""
     search = detail(task).get("demo_search")
-    if not search:
+    if not config.REACHY_DEMO_MODE or not search:
         return task
-    fields = {"demo_search": {**search, "active": False}}
-    if config.REACHY_DEMO_MODE:
-        fields["demo_search"]["retry_stopped"] = True
+    fields = {"demo_search": {**search, "retry_stopped": True}}
     await _put(conn, task["task_id"], fields)
     return {**dict(task), "detail": {**detail(task), **fields}}
 
 
 async def _retry(conn, task, search, now):
     # 30 Nov 2026, task 3590246c: the first absent search skipped doses 1434/1550,
-    # so the minute job could never retry them. Keep them open until the last round.
+    # so the minute job could never retry them. Keep them open for the name call.
     # Nest the counter in demo_search: device status already preserves this server
     # field, including on the deployed server without the separate chat-handoff change.
     from app.services import dose_safety, reachy_tasks, schedule
@@ -155,7 +151,7 @@ async def _retry(conn, task, search, now):
     if rounds is None:
         retries = await conn.fetchval(
             "SELECT COALESCE(remind_after_retries, 3) FROM notification_settings WHERE u_id = $1", task["u_id"])
-        rounds = 1 + (retries if retries is not None else 3)
+        rounds = max(1, retries if retries is not None else 3)
     retry_seconds = search.get("retry_seconds")
     if retry_seconds is None:
         retry_seconds = (await robot_timings.read(conn, task["u_id"]))["medicine_retry_seconds"]
@@ -204,7 +200,7 @@ async def _retry(conn, task, search, now):
 async def expire(conn, task, now=None):
     """Caller holds the task lock; touch only doses still pending/missed, never a taken dose."""
     # A repeated caller may still hold the pre-expiry row; read the persisted link
-    # under the same lock so it cannot skip doses or queue a second successor.
+    # under the same lock so it cannot repeat the notice or queue a second successor.
     task = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id = $1::uuid FOR UPDATE", str(task["task_id"]))
     if not task or task["reason"] in ("checkin", "family_call"):
         return
@@ -217,18 +213,18 @@ async def expire(conn, task, now=None):
     if config.REACHY_DEMO_MODE and await _retry(conn, task, search or {}, now or datetime.now(timezone.utc)):
         return
     rows = await conn.fetch(
-        "UPDATE intake SET intake_stats = 'skipped', taken_notified = FALSE "
+        "SELECT intk_id FROM intake "
         "WHERE u_id = $1 AND intk_id = ANY($2::int[]) AND intake_stats IN ('pending','missed') "
-        "RETURNING intk_id", task["u_id"], list(task["intk_ids"]))
+        "ORDER BY intk_id FOR UPDATE", task["u_id"], list(task["intk_ids"]))
     ids = [row["intk_id"] for row in rows]
     await conn.execute(
         "UPDATE reachy_task SET status = 'not_found', finished_at = NOW(), lease_until = NULL "
         "WHERE task_id = $1::uuid", str(task["task_id"]))
-    await _put(conn, task["task_id"], {"demo_waiting": bool(ids), "demo_skipped_ids": ids,
+    await _put(conn, task["task_id"], {"demo_waiting": bool(ids), "demo_waiting_ids": ids,
                                       "reason": "demo_patient_absent"})
-    if ids and not (search or {}).get("family_alerted"):
-        await _notice(conn, task, SEARCH_SECONDS, skipped_ids=ids)
-    log.info("demo medicine %s: patient absent, %d doses skipped; waiting for name call", task["task_id"], len(ids))
+    if ids:
+        await _notice(conn, task, SEARCH_SECONDS, dose_ids=ids)
+    log.info("demo medicine %s: patient absent, %d doses open; waiting for name call", task["task_id"], len(ids))
 
 
 async def sweep(now=None):
@@ -247,15 +243,10 @@ async def sweep(now=None):
             patient_at, family_at = search_stages(seconds)
             if elapsed >= seconds:
                 await expire(conn, task, now)
-            elif elapsed >= family_at and not search.get("family_alerted"):
-                ids = await _pending_ids(conn, task)
-                if ids:
-                    await _notice(conn, task, FAMILY_HELP_SECONDS, skipped_ids=ids)
-                await _put(conn, task["task_id"], {"demo_search": {**search, "family_alerted": True}})
             elif patient_at <= elapsed < family_at and not search.get("reminded"):
                 ids = await _pending_ids(conn, task)
                 if ids:
-                    await _notice(conn, task, PATIENT_REMINDER_SECONDS, skipped_ids=ids)
+                    await _notice(conn, task, PATIENT_REMINDER_SECONDS, dose_ids=ids)
                 await _put(conn, task["task_id"], {"demo_search": {**search, "reminded": True}})
 
 
@@ -267,7 +258,7 @@ async def _pending_ids(conn, task):
 
 
 async def resume(conn, u_id, request_id, now=None):
-    """Wake confirmation already passed. Resume only this demo's automatically skipped doses.
+    """Wake confirmation already passed. Resume this visit's open or legacy skipped doses.
 
     Restoring pending and the native safety checks share the wake transaction: a refusal
     rolls everything back. No face verification is waived by a medicine wake.
@@ -278,11 +269,12 @@ async def resume(conn, u_id, request_id, now=None):
         "AND detail->>'demo_waiting' = 'true' ORDER BY finished_at DESC LIMIT 1 FOR UPDATE", u_id)
     if not task:
         return None
-    ids = detail(task).get("demo_skipped_ids", [])
+    meta = detail(task)
+    ids = meta.get("demo_waiting_ids", meta.get("demo_skipped_ids", []))
     rows = await conn.fetch(
         "UPDATE intake i SET intake_stats = 'pending' FROM medication m "
         "WHERE i.med_id = m.med_id AND i.u_id = $1 AND i.intk_id = ANY($2::int[]) "
-        "AND i.intake_stats = 'skipped' AND m.is_active = TRUE RETURNING i.intk_id", u_id, ids)
+        "AND i.intake_stats IN ('pending','missed','skipped') AND m.is_active = TRUE RETURNING i.intk_id", u_id, ids)
     ids = [row["intk_id"] for row in rows]
     if not ids:
         await _put(conn, task["task_id"], {"demo_waiting": False})

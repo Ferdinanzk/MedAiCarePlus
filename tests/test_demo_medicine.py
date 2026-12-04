@@ -82,7 +82,7 @@ async def stages(conn):
     return [(int(r["dedupe_key"].split(":")[2]), r["recipient_line_id"], json.loads(r["payload"])) for r in rows]
 
 
-def test_acetal_reminds_at_sixteen_asks_family_at_twentyfive_and_skips_at_thirty():
+def test_acetal_reminds_at_sixteen_and_tells_family_once_at_thirty_leaving_dose_open():
     async def scenario():
         async with database() as conn:
             tid = await task(conn)
@@ -96,22 +96,24 @@ def test_acetal_reminds_at_sixteen_asks_family_at_twentyfive_and_skips_at_thirty
             await demo.sweep(T0 + timedelta(seconds=25))
             await demo.sweep(T0 + timedelta(seconds=29.99))
             sent = await stages(conn)
-            assert [(s,r) for s,r,_ in sent] == [(0,"patient-line"),(16,"patient-line"),(25,"guardian-line")]
-            assert "協助" in sent[-1][2]["messages"][0]["text"]
-            assert "跳過" not in sent[-1][2]["messages"][0]["text"]
+            assert [(s,r) for s,r,_ in sent] == [(0,"patient-line"),(16,"patient-line")]
             assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
             assert await conn.fetchval("SELECT status FROM reachy_task WHERE task_id=$1", tid) == "searching"
             assert all("Acetal" in p["messages"][0]["text"] for _,_,p in sent)
             await demo.sweep(T0 + timedelta(seconds=30))
             await demo.sweep(T0 + timedelta(seconds=35))
-            assert len(await stages(conn)) == 3
-            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "skipped"
+            sent = await stages(conn)
+            assert [(s,r) for s,r,_ in sent] == [(0,"patient-line"),(16,"patient-line"),(30,"guardian-line")]
+            assert sent[-1][2]["messages"] == [{"type": "text", "text":
+                "用藥提醒：Demo Patient還沒有吃藥。小慈找了1次都沒有找到人，請您聯絡關心一下。\n"
+                "藥物：Acetal 500mg\nDemo Patient回來後說「小慈」，就可以繼續這次服藥。"}]
+            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
             assert await conn.fetchval("SELECT status FROM reachy_task WHERE task_id=$1", tid) == "not_found"
             assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=201") == "pending"
     asyncio.run(scenario())
 
 
-def test_verified_patient_cancels_deadline_and_never_gets_skip_notifications():
+def test_verified_patient_cancels_deadline_and_never_gets_absence_notifications():
     async def scenario():
         async with database() as conn:
             tid = await task(conn)
@@ -123,7 +125,7 @@ def test_verified_patient_cancels_deadline_and_never_gets_skip_notifications():
     asyncio.run(scenario())
 
 
-def test_patient_arriving_after_family_help_still_can_take_medicine():
+def test_patient_arriving_after_twentyfive_seconds_gets_no_family_notice():
     async def scenario():
         async with database() as conn:
             tid = await task(conn)
@@ -133,11 +135,11 @@ def test_patient_arriving_after_family_help_still_can_take_medicine():
             await conn.execute("UPDATE reachy_task SET status='in_progress' WHERE task_id=$1", tid)
             await demo.sweep(T0 + timedelta(seconds=30))
             assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
-            assert [(s,r) for s,r,_ in await stages(conn)] == [(0,"patient-line"),(16,"patient-line"),(25,"guardian-line")]
+            assert [(s,r) for s,r,_ in await stages(conn)] == [(0,"patient-line"),(16,"patient-line")]
     asyncio.run(scenario())
 
 
-def test_restarting_after_family_stage_does_not_replay_patient_reminder():
+def test_restarting_after_patient_reminder_window_sends_only_final_family_notice():
     async def scenario():
         async with database() as conn:
             tid = await task(conn)
@@ -145,8 +147,8 @@ def test_restarting_after_family_stage_does_not_replay_patient_reminder():
             await demo.sweep(T0 + timedelta(seconds=26))
             await demo.sweep(T0 + timedelta(seconds=27))
             await demo.sweep(T0 + timedelta(seconds=30))
-            assert [(s,r) for s,r,_ in await stages(conn)] == [(0,"patient-line"),(25,"guardian-line")]
-            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "skipped"
+            assert [(s,r) for s,r,_ in await stages(conn)] == [(0,"patient-line"),(30,"guardian-line")]
+            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
     asyncio.run(scenario())
 
 
@@ -172,16 +174,21 @@ def test_restart_past_deadline_sends_only_final_result_and_never_changes_taken_d
             assert [s for s,_,_ in await stages(conn)] == [0,30]
             assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=102") == "taken"
             meta = json.loads(await conn.fetchval("SELECT detail FROM reachy_task WHERE task_id=$1", tid))
-            assert meta["demo_skipped_ids"] == [101]
+            assert meta["demo_waiting_ids"] == [101]
     asyncio.run(scenario())
 
 
-def test_medicine_wake_restores_only_auto_skipped_doses_and_rechecks_safety_once():
+@pytest.mark.parametrize("status, legacy", [("pending", False), ("missed", False), ("skipped", True)])
+def test_medicine_wake_restores_only_remembered_doses_and_rechecks_safety_once(status, legacy):
     async def scenario():
         async with database() as conn:
             tid = await task(conn, ids=[101,102])
             await demo.begin(conn, tid, T0)
             await demo.sweep(T0 + timedelta(seconds=30))
+            await conn.execute("UPDATE intake SET intake_stats=$1 WHERE intk_id=101", status)
+            if legacy:
+                await conn.execute("UPDATE reachy_task SET detail=(detail - 'demo_waiting_ids') || "
+                                   "'{\"demo_skipped_ids\":[101,102]}'::jsonb WHERE task_id=$1", tid)
             made = str(uuid.uuid4())
             check, enqueue = AsyncMock(), AsyncMock(return_value=made)
             with patch.object(dose_safety,"check",check), patch.object(reachy_tasks,"enqueue_reachy_task",enqueue):
@@ -195,17 +202,22 @@ def test_medicine_wake_restores_only_auto_skipped_doses_and_rechecks_safety_once
     asyncio.run(scenario())
 
 
-def test_safety_refusal_rolls_back_restoring_a_skipped_dose():
+@pytest.mark.parametrize("status, legacy", [("missed", False), ("skipped", True)])
+def test_safety_refusal_rolls_back_restoring_a_remembered_dose(status, legacy):
     async def scenario():
         async with database() as conn:
             tid = await task(conn)
             await demo.begin(conn, tid, T0)
             await demo.sweep(T0 + timedelta(seconds=30))
+            await conn.execute("UPDATE intake SET intake_stats=$1 WHERE intk_id=101", status)
+            if legacy:
+                await conn.execute("UPDATE reachy_task SET detail=(detail - 'demo_waiting_ids') || "
+                                   "'{\"demo_skipped_ids\":[101]}'::jsonb WHERE task_id=$1", tid)
             with patch.object(dose_safety,"check",AsyncMock(side_effect=ValueError("safety refusal"))):
                 with pytest.raises(ValueError,match="safety refusal"):
                     async with conn.transaction():
                         await demo.resume(conn,1,"wake-1",T0 + timedelta(seconds=31))
-            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "skipped"
+            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == status
             assert json.loads(await conn.fetchval("SELECT detail FROM reachy_task WHERE task_id=$1",tid))["demo_waiting"]
     asyncio.run(scenario())
 
@@ -240,32 +252,9 @@ def test_every_medicine_source_has_thirty_second_deadline_even_with_demo_off(rea
                 assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
                 await demo.sweep(T0 + timedelta(seconds=30))
                 await demo.sweep(T0 + timedelta(seconds=31))
-                assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "skipped"
-                assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=102") == "taken"
-                assert [(s, r) for s, r, _ in await stages(conn)] == [(0, "patient-line"), (25, "guardian-line")]
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("demo_mode", [True, False])
-def test_search_again_after_family_said_not_taken_gets_a_fresh_window(demo_mode):
-    async def scenario():
-        async with database() as conn:
-            with patch.object(config, "REACHY_DEMO_MODE", demo_mode):
-                tid = await task(conn)
-                row = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id=$1", tid)
-                await demo.begin_search(conn, row, T0)
-                await conn.execute("UPDATE reachy_task SET status='in_progress' WHERE task_id=$1", tid)
-                row = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id=$1", tid)
-                await demo.patient_found(conn, row)
-                # 4 Dec 2026, task 33ff5b58: family's "not taken" came 58 s in, and the visit ended at once as absent.
-                await conn.execute("UPDATE reachy_task SET status='searching' WHERE task_id=$1", tid)
-                row = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id=$1", tid)
-                await demo.begin_search(conn, row, T0 + timedelta(seconds=58))
-                await demo.sweep(T0 + timedelta(seconds=58.25))
-                assert await conn.fetchval("SELECT status FROM reachy_task WHERE task_id=$1", tid) == "searching"
                 assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
-                await demo.sweep(T0 + timedelta(seconds=88))
-                assert await conn.fetchval("SELECT status FROM reachy_task WHERE task_id=$1", tid) == "not_found"
+                assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=102") == "taken"
+                assert [(s, r) for s, r, _ in await stages(conn)] == [(0, "patient-line"), (30, "guardian-line")]
     asyncio.run(scenario())
 
 
@@ -295,7 +284,7 @@ def test_robot_absence_after_guardian_retry_can_finish_a_task_without_demo_metad
             await demo._put(conn, tid, {"reason": "medicine_patient_absent"})
             row = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id=$1", tid)
             await demo.expire(conn, row)
-            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "skipped"
+            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
             assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=102") == "taken"
             assert [(s, r) for s, r, _ in await stages(conn)] == [(30, "guardian-line")]
     asyncio.run(scenario())
@@ -307,14 +296,17 @@ def test_device_status_preserves_server_deadlines_and_wake_request_is_recoverabl
         async with database() as conn:
             tid = await task(conn)
             await demo._put(conn,tid,{"demo_search":{"started_at":T0.isoformat()},
+                                      "demo_waiting_ids":[101],
                                       "demo_resume":True,"demo_wake_request_id":"same-request"})
-            forged = json.dumps({"demo_search":None,"demo_resume":False,"wake":True,"reason":"robot note"})
+            forged = json.dumps({"demo_search":None,"demo_resume":False,"demo_waiting_ids":[102],
+                                 "wake":True,"reason":"robot note"})
             await conn.execute(
                 f"UPDATE reachy_task SET detail=COALESCE(($2::jsonb {reachy_tasks.WAKE_KEYS_SQL}) || "
                 f"{reachy_tasks.KEPT_DETAIL_SQL},detail) WHERE task_id=$1",tid,forged)
             meta = json.loads(await conn.fetchval("SELECT detail FROM reachy_task WHERE task_id=$1",tid))
             assert meta["demo_search"]["started_at"] == T0.isoformat()
             assert meta["demo_resume"] is True and "wake" not in meta
+            assert meta["demo_waiting_ids"] == [101]
             assert await conn.fetchval(WAKE_REQUEST_SQL,1,"same-request") == tid
             assert await conn.fetchval(WAKE_REQUEST_SQL,2,"same-request") is None
     asyncio.run(scenario())

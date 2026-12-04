@@ -44,7 +44,8 @@ def test_only_reminder_sends_use_med_reminder():
                (isinstance(node, ast.Attribute) and node.attr == "MED_REMINDER") or \
                (isinstance(node, ast.Constant) and node.value == "med_reminder"):
                 found.append(_rel(path))
-    assert sorted(found) == ["app/jobs/missed_dose_job.py"] * 2 + ["app/services/reminders.py"], found
+    assert sorted(found) == (["app/jobs/missed_dose_job.py"] * 2 + ["app/services/demo_medicine.py"] * 2 +
+                             ["app/services/reminders.py"]), found
 
 
 def test_send_text_refuses_med_reminder_while_paused(monkeypatch):

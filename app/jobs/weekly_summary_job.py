@@ -4,7 +4,8 @@ from zoneinfo import ZoneInfo
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
 from app.services import adherence as adherence_rules
-from app.services.line_service import LineService
+from app.services import outbox
+from app.services.line_service import weekly_summary_text
 
 
 async def send_weekly_summaries():
@@ -20,8 +21,6 @@ async def send_weekly_summaries():
         patients = await conn.fetch(
             'SELECT u_id AS id, name FROM "user"'
         )
-
-        line_svc = LineService.get_instance()
 
         for patient in patients:
             # Only verified doses count: 'pending_confirmation' (awaiting a
@@ -52,9 +51,7 @@ async def send_weekly_summaries():
 
             for contact in family:
                 if contact["line_id"]:
-                    line_svc.send_weekly_summary(
-                        contact["line_id"],
-                        patient["name"],
-                        adherence,
-                        emotion_summary,
-                    )
+                    await outbox.enqueue_text(
+                        conn, u_id=patient["id"], recipient_line_id=contact["line_id"], kind="weekly_summary",
+                        text=weekly_summary_text(patient["name"], adherence, emotion_summary),
+                        dedupe_key=f"weekly_summary:{patient['id']}:{now.date().isocalendar()[:2]}:{contact['line_id']}")

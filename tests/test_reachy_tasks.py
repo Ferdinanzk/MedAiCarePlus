@@ -264,7 +264,7 @@ class FakeDB:
                 # the stored ones stay (the SQL written out here, not read from the module: an edit that stops keeping
                 # or stripping them must fail this)
                 keys = ("wake", "wake_request_id", "wake_risk", "demo_search", "demo_resume",
-                        "demo_wake_request_id", "demo_waiting", "demo_skipped_ids", "demo_resumed_task")
+                        "demo_wake_request_id", "demo_waiting", "demo_waiting_ids", "demo_skipped_ids", "demo_resumed_task")
                 for key in keys:
                     assert f"- '{key}'" in query and f"'{key}', detail->'{key}'" in query
                 old = json.loads(task["detail"] or "{}")
@@ -279,6 +279,11 @@ class FakeDB:
         if "FROM notification_settings WHERE u_id = $1" in query:   # manual_expires_at: no settings row, the defaults
             return None
         raise AssertionError(query)
+
+    def active_visit(self, intk_id):
+        return any(t["u_id"] == 7 and intk_id in t["intk_ids"]
+                   and t["status"] in ("leased", "searching", "in_progress")
+                   and t.get("lease_until") is not None and t["lease_until"] > self.now for t in self.tasks)
 
     async def fetch(self, query, *args):
         if query.startswith("SELECT m.med_name FROM intake i JOIN medication m"):
@@ -300,7 +305,8 @@ class FakeDB:
                      "missed_reminders_sent": d.get("missed_reminders_sent", 0), "med_id": d["med_id"],
                      "med_name": d["med_name"], "patient_name": self.users[7], "patient_line_id": "U1",
                      "remind_before_minutes": 5, "remind_after_minutes": 10, "remind_after_retries": 3,
-                     "notify_family_on_missed": False, "meal_retry_waiting": self.meal_retry_waiting(i)}
+                     "notify_family_on_missed": False, "meal_retry_waiting": self.meal_retry_waiting(i),
+                     "active_visit": self.active_visit(i), "waiting_visit": False}
                     for i, d in sorted(self.doses.items()) if d["intake_stats"] == "pending"]
         if "SELECT intk_id FROM intake WHERE u_id = $1 AND intk_id = ANY($2::int[])" in query:   # retry_due's open doses
             return [{"intk_id": i} for i in sorted(args[1])
@@ -331,7 +337,10 @@ class FakeDB:
             return result
         if query.startswith("UPDATE intake SET intake_stats = 'missed'"):   # missed_dose_job: the missed mark
             assert f"AND NOT {reachy_tasks.meal_retry_waiting_sql('intake')} RETURNING intk_id" in query
-            marked = [i for i in args[0] if not self.meal_retry_waiting(i)]
+            assert "AND intake_stats = 'pending'" in query
+            assert missed_dose_job.active_visit_sql('intake') in query
+            marked = [i for i in args[0] if self.doses[i]["intake_stats"] == "pending"
+                      and not self.meal_retry_waiting(i) and not self.active_visit(i)]
             for i in marked:
                 self.doses[i]["intake_stats"] = "missed"
             return [{"intk_id": i} for i in marked]
@@ -880,6 +889,8 @@ class _ReminderConn:
         self.queries = []
         self.facts_asked = []
         self.updated = []   # (the statement up to its WHERE, its arguments)
+        self.taken_now = set()
+        self.visits_now = set()
         self.held_now = set()   # doses a meal retry holds by the time they are marked missed (queued during the run)
 
     def transaction(self):
@@ -889,7 +900,10 @@ class _ReminderConn:
         if query.startswith("UPDATE intake SET intake_stats = 'missed'"):   # the missed mark, UPDATE ... RETURNING
             assert f"AND NOT {reachy_tasks.meal_retry_waiting_sql('intake')} RETURNING intk_id" in query
             await self.execute(query, *args)   # logged as a statement, like the others
-            return [{"intk_id": intk_id} for intk_id in args[0] if intk_id not in self.held_now]
+            assert "AND intake_stats = 'pending'" in query
+            assert missed_dose_job.active_visit_sql('intake') in query
+            return [{"intk_id": intk_id} for intk_id in args[0]
+                    if intk_id not in self.held_now | self.taken_now | self.visits_now]
         if dose_facts.is_facts(query):
             # The job's rows hold the facts a test needs (previous_time, and optionally the others).
             u_id, ids, at, zone = args
@@ -930,11 +944,23 @@ class _ReminderPool:
 SEND_KINDS = []   # (text, kind) of the patient texts the last _run_reminders / _run_at sent
 
 
+def _capture_line_queue(monkeypatch, line):
+    async def enqueue_text(conn, *, u_id, recipient_line_id, text, kind, dedupe_key, priority=2):
+        if line_pause.blocks(kind):
+            return False
+        if kind == "missed_alert":
+            line.family(recipient_line_id, text)
+        else:
+            line.send_text(recipient_line_id, text, kind=kind)
+        return True
+    monkeypatch.setattr(outbox, "enqueue_text", enqueue_text)
+
+
 class _Line:
     def send_text(self, *args, **kw):
         pass
 
-    def send_missed_dose_alert(self, *args, **kwargs):
+    def family(self, *args, **kwargs):
         pass
 
 
@@ -943,7 +969,7 @@ def _reminder_rows(slot, reminder_sent=False, retries_sent=0):
              "missed_reminders_sent": retries_sent, "med_id": intk_id, "med_name": f"Med {intk_id}",
              "patient_name": "Pearl", "patient_line_id": "U1", "remind_before_minutes": 5,
              "remind_after_minutes": 10, "remind_after_retries": 3, "notify_family_on_missed": False,
-             "meal_retry_waiting": False}
+             "meal_retry_waiting": False, "active_visit": False, "waiting_visit": False}
             for intk_id in (101, 102)]
 
 
@@ -964,7 +990,7 @@ def test_reminder_flag_and_task_enqueue_share_a_transaction(monkeypatch, offset,
 
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
     monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
-    monkeypatch.setattr(missed_dose_job.LineService, "get_instance", classmethod(lambda cls: _Line()))
+    _capture_line_queue(monkeypatch, _Line())
     run(missed_dose_job.check_missed_doses())
     assert len(calls) == 1
     u_id, slot_time, intk_ids, task_reason, expires_at, depth, at = calls[0]
@@ -999,7 +1025,7 @@ def test_reminder_further_ahead_than_the_early_window_sends_line_but_no_robot_ta
     line.send_text = lambda *args, **kw: sent.append(args)
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
     monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
-    monkeypatch.setattr(missed_dose_job.LineService, "get_instance", classmethod(lambda cls: line))
+    _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     assert sent and calls == []
     assert any(entry[0] == "execute" and entry[1].startswith("UPDATE intake SET reminder_sent = TRUE")
@@ -1031,7 +1057,7 @@ def test_upcoming_robot_task_waits_for_halfway_from_the_same_medicines_previous_
     monkeypatch.setattr(missed_dose_job, "datetime", _Clock)
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
     monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
-    monkeypatch.setattr(missed_dose_job.LineService, "get_instance", classmethod(lambda cls: line))
+    _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     assert sent and bool(calls) is robot
     # Overdose protection decides (dose_safety.allowed), on the job's clock, for the slot's doses together.
@@ -1052,7 +1078,7 @@ def _run_reminders(monkeypatch, conn, enqueue=None):
     line.send_text = lambda line_id, text, **kw: (sent.append(text), SEND_KINDS.append((text, kw.get("kind"))))
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
     monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
-    monkeypatch.setattr(missed_dose_job.LineService, "get_instance", classmethod(lambda cls: line))
+    _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     return calls, sent
 
@@ -1136,7 +1162,7 @@ class _FamilyConn(_ReminderConn):
 _A_MINUTE_BEFORE = object()
 
 
-def _run_at(monkeypatch, moment, rows, last_run=_A_MINUTE_BEFORE, held_now=()):
+def _run_at(monkeypatch, moment, rows, last_run=_A_MINUTE_BEFORE, held_now=(), taken_now=(), visits_now=()):
     """check_missed_doses at `moment` over `rows` (family on), the job's previous run at `last_run` (default: a minute
     before, as in normal operation; None: the first run since the process started), and `held_now` the doses a meal
     retry holds by the time they are marked missed; returns (robot calls, patient texts, family alerts, the conn)."""
@@ -1153,6 +1179,8 @@ def _run_at(monkeypatch, moment, rows, last_run=_A_MINUTE_BEFORE, held_now=()):
         row["notify_family_on_missed"] = True
     conn = _FamilyConn(rows)
     conn.held_now = set(held_now)
+    conn.taken_now = set(taken_now)
+    conn.visits_now = set(visits_now)
     calls, sent, family = [], [], []
     SEND_KINDS.clear()
 
@@ -1161,11 +1189,11 @@ def _run_at(monkeypatch, moment, rows, last_run=_A_MINUTE_BEFORE, held_now=()):
 
     line = _Line()
     line.send_text = lambda line_id, text, **kw: (sent.append(text), SEND_KINDS.append((text, kw.get("kind"))))
-    line.send_missed_dose_alert = lambda *args, **kwargs: family.append((args, kwargs))
+    line.family = lambda to, text: family.append((to, text))
     monkeypatch.setattr(missed_dose_job, "datetime", _Clock)
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: _ReminderPool(conn))
     monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", fake_enqueue)
-    monkeypatch.setattr(missed_dose_job.LineService, "get_instance", classmethod(lambda cls: line))
+    _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     return calls, sent, family, conn
 
@@ -1187,8 +1215,8 @@ def test_after_an_outage_a_slot_past_its_last_retry_is_only_reported_missed_whil
     (text,) = sent                                                  # the missed alert alone
     assert "請盡快服用" not in text and "逾時" not in text
     assert text.startswith("❌ 用藥未完成") and "系統離線" in text
-    ((args, kwargs),) = family
-    assert args[0] == "UF" and kwargs == {"offline": True}
+    ((to, family_text),) = family
+    assert to == "UF" and "\u7cfb\u7d71\u96e2\u7dda" in family_text
     executed = [entry[1] for entry in conn.log if entry[0] == "execute"]
     assert not any(q.startswith("UPDATE intake SET missed_reminders_sent") for q in executed)
     assert any(q.startswith("UPDATE intake SET intake_stats = 'missed'") for q in executed)
@@ -1209,8 +1237,8 @@ def test_a_slot_reached_on_time_keeps_its_last_retry_and_plain_missed_alerts(mon
     assert [reason for _, reason in calls] == ["missed_retry"]
     retry, missed = sent
     assert "請盡快服用" in retry and missed.startswith("❌ 用藥未完成") and "系統離線" not in missed
-    ((args, kwargs),) = family
-    assert kwargs == {"offline": False}
+    ((to, family_text),) = family
+    assert "\u7cfb\u7d71\u96e2\u7dda" not in family_text
 
 
 def test_which_patient_texts_are_medication_reminders(monkeypatch):
@@ -1250,8 +1278,8 @@ def test_a_dose_back_from_family_confirmation_late_is_not_called_missed_while_of
     calls, sent, family, conn = _run_at(monkeypatch, moment, rows)          # the previous run a minute ago
     assert sent and not any("系統離線" in text for text in sent)
     assert sent[-1].startswith("❌ 用藥未完成")
-    ((args, kwargs),) = family
-    assert kwargs == {"offline": False}
+    ((to, family_text),) = family
+    assert "\u7cfb\u7d71\u96e2\u7dda" not in family_text
     executed = [entry[1] for entry in conn.log if entry[0] == "execute"]
     assert any(q.startswith("UPDATE intake SET intake_stats = 'missed'") for q in executed)
     assert missed_dose_job._last_run_at == moment                            # this run is the next one's evidence
@@ -1405,7 +1433,7 @@ def _job_on(db, monkeypatch, online=True):
     monkeypatch.setattr(missed_dose_job, "datetime", _Clock)
     monkeypatch.setattr(missed_dose_job, "_last_run_at", db.now - timedelta(minutes=1))
     monkeypatch.setattr(missed_dose_job, "get_pool", lambda: db)
-    monkeypatch.setattr(missed_dose_job.LineService, "get_instance", classmethod(lambda cls: line))
+    _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     return sent
 
@@ -1892,8 +1920,8 @@ def test_the_missed_dose_job_leaves_a_dose_a_meal_retry_waits_for_alone(monkeypa
     retry, missed = sent
     assert "Med 101" not in retry and "Med 101" not in missed and "Med 102" in missed
     assert _updated(conn, "UPDATE intake SET intake_stats = 'missed'") == [([102],)]
-    ((args, kwargs),) = family
-    assert args[2] == "Med 102"
+    ((to, family_text),) = family
+    assert "Med 102" in family_text and "Med 101" not in family_text
 
 
 def test_the_missed_dose_job_is_silent_while_every_dose_of_the_slot_waits(monkeypatch):
@@ -1915,8 +1943,8 @@ def test_the_missed_dose_job_handles_the_dose_as_before_once_the_meal_retry_has_
     (missed,) = sent
     assert missed.startswith("❌ 用藥未完成") and "Med 101" in missed and "系統離線" not in missed
     assert _updated(conn, "UPDATE intake SET intake_stats = 'missed'") == [([101],)]
-    ((args, kwargs),) = family
-    assert args[2] == "Med 101" and kwargs == {"offline": False}
+    ((to, family_text),) = family
+    assert "Med 101" in family_text and "Med 102" not in family_text and "\u7cfb\u7d71\u96e2\u7dda" not in family_text
     rows = [row for row in _waiting_rows(SLOT_20, 1, waiting=()) if row["id"] == 101]   # it ended at +25 min
     calls, sent, family, conn = _run_at(monkeypatch, SLOT_20 + timedelta(minutes=25), rows)
     assert calls == [([101], "missed_retry")] and len(sent) == 1 and "請盡快服用" in sent[0] and family == []
@@ -1931,8 +1959,8 @@ def test_a_meal_retry_queued_during_the_jobs_run_keeps_its_dose_from_the_missed_
     calls, sent, family, conn = _run_at(monkeypatch, moment, _waiting_rows(SLOT_20, 2, waiting=()), held_now={101})
     retry, missed = sent
     assert missed.startswith("❌ 用藥未完成") and "Med 102" in missed and "Med 101" not in missed
-    ((args, kwargs),) = family
-    assert args[2] == "Med 102"
+    ((to, family_text),) = family
+    assert "Med 102" in family_text and "Med 101" not in family_text
     calls, sent, family, conn = _run_at(monkeypatch, moment, _waiting_rows(SLOT_20, 2, waiting=()),
                                         held_now={101, 102})
     assert len(sent) == 1 and "請盡快服用" in sent[0] and family == []   # the third retry only
@@ -2024,3 +2052,59 @@ def test_a_task_says_no_live_when_any_condition_is_missing(live_ready, monkeypat
         live_ready.devices[7]["revoked"] = True
     task = run(reachy_tasks.lease_next(7, DEVICE, 0))
     assert task["live"] is False
+
+
+@pytest.mark.parametrize("retries_sent", [0, 3])
+def test_dec_4_155529_active_robot_visit_never_alerts_family(monkeypatch, retries_sent):
+    """4 Dec 2026 15:55:29 Taipei: family were alerted while Reachy was with the patient."""
+    moment = datetime(2026, 12, 4, 7, 55, 29, tzinfo=timezone.utc)
+    slot = moment.replace(minute=20, second=0)
+    rows = _reminder_rows(slot, reminder_sent=True, retries_sent=retries_sent)
+    for row in rows:
+        row["active_visit"] = True
+    calls, sent, family, conn = _run_at(monkeypatch, moment, rows)
+    assert calls == sent == family == []
+    assert not any("missed_alert" in query or "intake_stats = 'missed'" in query for query, _ in conn.updated)
+    assert missed_dose_job.active_visit_sql("i") + " AS active_visit" in conn.queries[0]
+
+
+@pytest.mark.parametrize("changed", ["taken_now", "visits_now"])
+@pytest.mark.parametrize("ids", [(101,), (101, 102)])
+def test_missed_update_rechecks_a_dose_taken_or_leased_after_selection(monkeypatch, changed, ids):
+    rows = _reminder_rows(SLOT_20, reminder_sent=True, retries_sent=3)
+    calls, sent, family, conn = _run_at(monkeypatch, SLOT_20 + timedelta(minutes=35), rows, **{changed: ids})
+    assert calls == []
+    if len(ids) == 2:
+        assert sent == family == []
+        assert not any("missed_alert" in query for query, _ in conn.updated)
+    else:
+        assert len(sent) == len(family) == 1
+        assert "Med 102" in sent[0] and "Med 101" not in sent[0]
+        assert "Med 102" in family[0][1] and "Med 101" not in family[0][1]
+
+
+@pytest.mark.parametrize("status", ["queued", "leased", "searching", "in_progress", "completed", "aborted"])
+@pytest.mark.parametrize("seconds_left", [-1, 0, 60])
+def test_visit_hold_requires_an_active_status_matching_dose_and_unlapsed_lease(db, monkeypatch, status, seconds_left):
+    db.doses[102]["intake_stats"] = "taken"
+    db.doses[101]["missed_reminders_sent"] = 3
+    db.now = T0 + timedelta(minutes=35)
+    db.tasks.append({"task_id": "visit", "u_id": 7, "intk_ids": [101], "status": status,
+                     "lease_until": db.now + timedelta(seconds=seconds_left)})
+    held = status in ("leased", "searching", "in_progress") and seconds_left > 0
+    sent = _job_on(db, monkeypatch)
+    assert (db.doses[101]["intake_stats"] == "pending") is held
+    assert (sent == []) is held
+    if held:
+        db.tasks[0]["status"] = "completed"
+        db.now += timedelta(minutes=1)
+        assert len(_job_on(db, monkeypatch)) == 1
+        assert db.doses[101]["intake_stats"] == "missed"
+
+
+def test_active_visit_does_not_hold_another_dose_in_the_same_slot(monkeypatch):
+    rows = _reminder_rows(SLOT_20, reminder_sent=True, retries_sent=3)
+    rows[0]["active_visit"] = True
+    calls, sent, family, conn = _run_at(monkeypatch, SLOT_20 + timedelta(minutes=35), rows)
+    assert calls == [] and len(sent) == len(family) == 1
+    assert "Med 102" in family[0][1] and "Med 101" not in family[0][1]

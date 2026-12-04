@@ -57,7 +57,7 @@ def test_every_line_has_its_words_in_both_languages():
         "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
         "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "thanks", "ack", "thinking_1",
         "thinking_2", "thinking_3", "family_no_answer", "retry_limit", "intake_low", "intake_mid", "intake_high",
-        "wake_ack", "medicine_invitation", "medicine_not_found", "opening", "reminder_lead", "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
+        "wake_ack", "medicine_invitation", "medicine_not_found", "refuse_encourage", "opening", "reminder_lead", "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
 
 
 MANIFEST = Path(__file__).resolve().parents[2] / "medcare-reachy-bridge" / "medcare_reachy" / "bridge" / "clips" / \
@@ -539,8 +539,8 @@ def test_no_line_is_a_404_but_a_failing_lookup_is_not(env, monkeypatch):
 # ── rendered ahead: the fixed lines at startup, and again every 30 min ──
 
 def test_the_fixed_lines_are_rendered_ahead_once_and_the_failures_are_named(voice, tmp_path):
-    total = 2 * len(voice_lines.FIXED_LINES)                          # 29 lines x 2 languages
-    assert len(voice_lines.FIXED_LINES) == 29
+    total = 2 * len(voice_lines.FIXED_LINES)                          # 30 lines x 2 languages
+    assert len(voice_lines.FIXED_LINES) == 30
     assert asyncio.run(voice_lines.render_fixed_ahead()) == [] and len(voice.renders) == total
     for language in ("zh-TW", "en"):
         kept = {p.name.rsplit("_", 1)[0] for p in (tmp_path / "lines" / language).iterdir()}
@@ -586,14 +586,14 @@ def test_the_startup_report_marks_the_voice_lines_stage_without_holding_up_the_s
         gate["release"] = asyncio.Event()
         await startup_report.finish(None, live_status="ok")
         # the summary is logged before the renders finish: the stage is still pending, its renders in the background
-        assert logged[-1]["pending"] and not logged[-1]["ok"] and "58 fixed lines" in logged[-1]["detail"]
+        assert logged[-1]["pending"] and not logged[-1]["ok"] and "60 fixed lines" in logged[-1]["detail"]
         assert startup_report._tasks
         gate["release"].set()
         await asyncio.gather(*startup_report._tasks)
         return startup_report.summary()["stages"]["voice_lines"]   # the stage's final mark, after the renders
 
     stage = asyncio.run(scenario())
-    assert stage["ok"] and not stage["pending"] and "58 fixed lines kept" in stage["detail"]
+    assert stage["ok"] and not stage["pending"] and "60 fixed lines kept" in stage["detail"]
     stage = asyncio.run(scenario())
     assert not stage["ok"] and not stage["pending"] and "30 min" in stage["detail"]
     assert "helpline/en, rest/zh-TW" in stage["detail"] and "sk-x" not in stage["detail"]
@@ -625,7 +625,7 @@ def test_the_retry_logs_what_is_still_missing(voice, caplog):
     voice.fail = RuntimeError("speech API answered 503")
     with caplog.at_level(logging.WARNING):
         asyncio.run(voice_lines.retry_missing())
-    assert "58 fixed lines are still missing" in caplog.text and "checkin_greeting/zh-TW" in caplog.text
+    assert "60 fixed lines are still missing" in caplog.text and "checkin_greeting/zh-TW" in caplog.text
 
 
 # ── rendered ahead: the patient's lines ──

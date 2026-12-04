@@ -68,3 +68,14 @@ async def enqueue_to_contacts(conn, u_id: int, *, kind: str, priority: int, mess
                                dedupe_key=f"{dedupe_prefix}:{contact['id']}",
                                recipient_contact_id=contact["id"])
     return count
+
+
+async def enqueue_text(conn, *, u_id: int, recipient_line_id: str, text: str, kind: str,
+                       dedupe_key: str, priority: int = 2) -> bool:
+    """Queue a text unless reminders are paused now; the dispatcher checks again before sending."""
+    from app.services import line_pause
+
+    if line_pause.blocks(kind):
+        return False
+    return await enqueue(conn, u_id=u_id, recipient_line_id=recipient_line_id, kind=kind, priority=priority,
+                         messages=[{"type": "text", "text": text}], dedupe_key=dedupe_key)

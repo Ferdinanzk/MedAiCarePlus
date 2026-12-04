@@ -40,10 +40,15 @@ The running stack is **`docker-compose.yml`** (project `medcareai2`, services `p
 ```powershell
 cd "d:\medcareai2_20260920\app"
 docker compose up -d                 # start
-docker compose up -d --build app     # rebuild after ANY backend or frontend edit
-.\scripts\rebuild-app.ps1            # the same, but refuses while a dose session runs (-Force overrides)
 docker compose logs -f app           # tail logs
 ```
+
+### Installing a change: one way only (4 Dec 2026)
+Small changes kept undoing other fixes, because they were built from old copies and nothing tested the whole flow.
+- **Start from the running code:** this folder, branch `live`, is the server that runs. `C:/medcareai/medcare-reachy-current`, branch `live`, is the robot app. The other server and robot-app folders beside them are old copies: never build or install from them.
+- **Install with `bash scripts/install.sh server`**, or `bash scripts/install.sh robot --watching` with a person next to the robot. It installs only committed code of `live`, runs the whole medicine flow (`scripts/whole-flow-test.sh`) and every test first, refuses when one fails or a visit is running, and puts the previous version back when the new one does not start. `--check` runs the tests and installs nothing.
+- **Never** `docker compose up --build`, a hand-made image or a hand copy to the robot: they skip all of that. `scripts/rebuild-app.ps1` is only for a change of packages or models (then tag the result `medcareai2-app:base` and set `base_commit` in `install.sh`).
+- **When a step of the flow changes on purpose**, change `tests/test_whole_flow.py` in the same commit.
 
 App: http://localhost:8080 · Health: http://localhost:8080/health. The host port is `WEB_PORT`, default 8080, because the Reachy Mini daemon owns 8000. The robot's device API is host port 8001, bound to `DEVICE_BIND`.
 

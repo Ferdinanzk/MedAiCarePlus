@@ -118,11 +118,13 @@ def checkin_allowed(consent_state: dict) -> bool:
 # screened as a risk (wake.confirm). Only the server sets them: the robot's own status details never set, change or
 # drop those keys (set_status strips the robot's copies, WAKE_KEYS_SQL, and keeps the stored ones, KEPT_DETAIL_SQL).
 WAKE_KEYS_SQL = ("- 'wake' - 'wake_request_id' - 'wake_risk' - 'demo_search' - 'demo_resume' "
-                 "- 'demo_wake_request_id' - 'demo_waiting' - 'demo_skipped_ids' - 'demo_resumed_task' - 'handoff'")
+                 "- 'demo_wake_request_id' - 'demo_waiting' - 'demo_waiting_ids' - 'demo_skipped_ids' "
+                 "- 'demo_resumed_task' - 'handoff'")
 KEPT_DETAIL_SQL = ("jsonb_strip_nulls(jsonb_build_object('wake', detail->'wake', "
                    "'wake_request_id', detail->'wake_request_id', 'wake_risk', detail->'wake_risk', "
                    "'demo_search', detail->'demo_search', 'demo_resume', detail->'demo_resume', "
                    "'demo_wake_request_id', detail->'demo_wake_request_id', 'demo_waiting', detail->'demo_waiting', "
+                   "'demo_waiting_ids', detail->'demo_waiting_ids', "
                    "'demo_skipped_ids', detail->'demo_skipped_ids', 'demo_resumed_task', detail->'demo_resumed_task', "
                    "'handoff', detail->'handoff'))")
 
@@ -525,7 +527,7 @@ async def set_status(u_id: int, device_id: str, task_id: str, status: str, detai
         if status == "searching" and task["intk_ids"]:
             from app.services import demo_medicine
             task = await demo_medicine.begin_search(conn, task)
-        if status == "in_progress" and task["intk_ids"]:
+        if status == "in_progress" and config.REACHY_DEMO_MODE and task["intk_ids"]:
             from app.services import demo_medicine
             task = await demo_medicine.patient_found(conn, task)
         if status == "not_found" and (detail or {}).get("reason") in (
@@ -534,10 +536,9 @@ async def set_status(u_id: int, device_id: str, task_id: str, status: str, detai
             await demo_medicine.expire(conn, task)
             task = await conn.fetchrow("SELECT * FROM reachy_task WHERE task_id = $1::uuid", task_id)
         payload = await task_payload(conn, task)
-    if (status in ("completed", "not_found") and task["intk_ids"] and task["reason"] not in ("checkin", "family_call")
+    if (status == "completed" and task["intk_ids"] and task["reason"] not in ("checkin", "family_call")
             and not (_detail(task).get("demo_search") or {}).get("retry_task")):
-        # An absent demo round with a successor is still the same visit, as in
-        # demo_medicine.sweep; do not add a family-call alert only on the robot path.
+        # Absence gets only demo_medicine's final text, never a family-call link.
         # A visit for these doses is over: when one is still not taken after FAMILY_CALL_AFTER_VISITS visits, family
         # get a call link (services/family_call.py). After the commit, in the background: never in this transaction
         from app.services import family_call

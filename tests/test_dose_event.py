@@ -147,6 +147,37 @@ def test_without_the_video_consent_or_frames_the_text_still_goes_and_says_why(wo
     assert "沒有影片：當時沒有鏡頭畫面" in world.sent[0]["messages"][0]["text"] and world.clips == []
 
 
+def test_patient_refused_asks_family_to_help_once_per_contact_and_keeps_dose_open(world, monkeypatch):
+    async def insert(query, *args):
+        if 'SELECT name FROM "user"' in query:
+            return "阿嬤"
+        assert "INSERT INTO notification_outbox" in query and "ON CONFLICT" in query
+        if args[0] in world.conn.inserted:
+            return None
+        world.conn.inserted.append(args[0])
+        world.sent.append(__import__("json").loads(args[-1]))
+        return len(world.conn.inserted)
+
+    # Exercise the real outbox dedupe path with an in-memory unique-key insert.
+    from importlib import import_module
+    import inspect
+    original = inspect.getsource(import_module("app.services.outbox"))
+    namespace = {}
+    exec(compile(original, "outbox.py", "exec"), namespace)
+    monkeypatch.setattr(outbox, "enqueue", namespace["enqueue"])
+    monkeypatch.setattr(world.conn, "fetchval", insert)
+    for count in (2, 0):
+        result = asyncio.run(dose_event.report(7, kind="watch", dedupe="robot:t:5:patient_refused",
+                                               intk_ids=[5], frames=[], medication_name="NUCAN",
+                                               intake="patient_refused"))
+        assert result["contacts"] == count
+    assert len(world.sent) == 2
+    text = world.sent[0]["messages"][0]["text"]
+    assert "病人表示不想服用這個藥，請家人協助關心" in text and "NUCAN" in text
+    assert "the patient said they do not want to take this medicine; please help them" in text
+    assert world.conn.executed == []  # no dose status transition
+
+
 def test_without_a_public_link_the_clip_is_dropped_and_the_text_goes_alone(world, monkeypatch, caplog):
     monkeypatch.setattr(dose_event, "_clock", lambda: 1000.0 + 11 * 0.2)
     monkeypatch.setattr(dose_video, "no_link_reason", lambda: "tunnel reaches another server")

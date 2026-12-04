@@ -332,8 +332,13 @@ def test_weekly_adherence_counts_pending_confirmation_as_not_taken(monkeypatch):
             return [{"line_id": "U-amy"}]
 
     sent = []
-    service = types.SimpleNamespace(send_weekly_summary=lambda *args: sent.append(args))
+    async def enqueue_text(conn, **fields):
+        sent.append(fields)
+        return True
     monkeypatch.setattr(weekly_summary_job, "get_pool", lambda: _Pool(Conn()))
-    monkeypatch.setattr(weekly_summary_job.LineService, "get_instance", classmethod(lambda cls: service))
+    monkeypatch.setattr(weekly_summary_job.outbox, "enqueue_text", enqueue_text)
     asyncio.run(weekly_summary_job.send_weekly_summaries())
-    assert sent == [("U-amy", "Pearl", 50.0, "穩定")]
+    (message,) = sent
+    assert message["recipient_line_id"] == "U-amy" and message["kind"] == "weekly_summary"
+    assert message["text"] == weekly_summary_job.weekly_summary_text("Pearl", 50.0, "\u7a69\u5b9a")
+    assert message["dedupe_key"].startswith("weekly_summary:7:")

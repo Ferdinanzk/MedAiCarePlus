@@ -44,7 +44,7 @@ FIXED_LINES = ("checkin_greeting", "repeat", "helpline", "rest", "medicine", "wi
                "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
                "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "thanks", "ack", "thinking_1",
                "thinking_2", "thinking_3", "family_no_answer", "retry_limit", "intake_low", "intake_mid", "intake_high",
-               "wake_ack", "medicine_invitation", "medicine_not_found")
+               "wake_ack", "medicine_invitation", "medicine_not_found", "refuse_encourage")
 # They carry the call name: rendered per patient. The chat's lines need check-in consent; the dose flow's lines
 # (DOSE_LINES) only the robot's consent, as every line of a dose task.
 DOSE_LINES = ("not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
@@ -52,6 +52,9 @@ PATIENT_LINES = ("opening", "reminder_lead") + DOSE_LINES
 LINE_IDS = FIXED_LINES + PATIENT_LINES
 LANGUAGES = ("zh-TW", "en")
 LINE_TEXTS = {
+    "refuse_encourage": {
+        "zh-TW": "沒關係，我們慢慢來。這個藥對您的身體很重要，我陪您一起吃，好嗎？",
+        "en": "That's all right, let's take it slowly. This medicine matters for your health. Shall we take it together?"},
     "checkin_greeting": {"zh-TW": "您好！我來找您聊聊天。", "en": "Hello! I came to have a chat with you."},
     "rest": {"zh-TW": "我先休息一下，有需要再叫我喔。", "en": "I'll rest for a bit. Call me if you need anything."},
     "medicine": {"zh-TW": "該吃藥囉，我們等一下再聊。",

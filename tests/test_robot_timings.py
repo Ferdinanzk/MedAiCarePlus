@@ -203,14 +203,14 @@ def test_visit_captures_settings_at_search_start_and_scales_stages(seconds):
                 await demo.sweep(conn.now)
                 assert (await retry.row(conn, tid))["status"] == "searching"
             keys = [r["dedupe_key"] for r in await conn.fetch("SELECT dedupe_key FROM notification_outbox")]
-            assert {int(k.split(":")[2]) for k in keys} == {0, 16, 25}  # stable stage IDs, scaled delivery times
+            assert {int(k.split(":")[2]) for k in keys} == {0, 16}  # patient reminders only during search
             payload = await reachy_tasks.task_payload(conn, await retry.row(conn, tid))
             assert payload["search_seconds"] == seconds
             assert payload["search_elapsed_seconds"] == pytest.approx(seconds - .01)
             conn.now = retry.T0 + timedelta(seconds=seconds)
             await demo.sweep(conn.now)
             assert (await retry.row(conn, tid))["status"] == "not_found"
-            assert await retry.dose_status(conn) == "skipped"
+            assert await retry.dose_status(conn) == "pending"
     asyncio.run(scenario())
 
 
@@ -238,7 +238,7 @@ def test_retry_wait_and_round_limit_are_frozen_but_next_search_uses_new_duration
     async def scenario():
         async with database() as (conn, _):
             await conn.execute("UPDATE notification_settings SET medicine_search_seconds=10, "
-                               "medicine_retry_seconds=17, remind_after_retries=2")
+                               "medicine_retry_seconds=17, remind_after_retries=3")
             first = await retry.start(conn)
             await conn.execute("UPDATE notification_settings SET medicine_search_seconds=60, "
                                "medicine_retry_seconds=5, remind_after_retries=0")

@@ -30,6 +30,40 @@ def verification_success_text(patient_name: str) -> str:
     )
 
 
+def missed_dose_alert_text(patient_name: str, medication_name: str, scheduled_time: str, offline: bool = False) -> str:
+    text = (
+        f"⚠️ 用藥提醒\n"
+        f"{patient_name} 錯過了預定用藥\n"
+        f"藥物：\n{medication_name}\n"
+        f"預定時間：{scheduled_time}\n"
+        + ("（這段時間系統離線，沒能及時提醒。）\n" if offline else "")
+        + (f"（管理員已暫停 LINE 用藥提醒，{patient_name} 沒有收到 LINE 提醒。）\n"
+           if line_pause.state()["paused"] else "") +
+        f"請關心確認狀況。"
+    )
+    return text
+
+
+def emotion_alert_text(patient_name: str, emotion: str, score: float) -> str:
+    text = (
+        f"💙 情緒提醒\n"
+        f"{patient_name} 今天的情緒較低落\n"
+        f"檢測結果: {emotion} ({score:.0%})\n"
+        f"請多加關心。"
+    )
+    return text
+
+
+def weekly_summary_text(patient_name: str, adherence: float, emotion_summary: str) -> str:
+    text = (
+        f"📊 每週健康摘要\n"
+        f"{patient_name} 本週用藥順從率: {adherence:.0%}\n"
+        f"情緒狀態: {emotion_summary}\n"
+        f"保持健康！"
+    )
+    return text
+
+
 class LineService:
     """LINE Messaging API wrapper for sending notifications to family contacts."""
 
@@ -236,17 +270,7 @@ class LineService:
     def send_missed_dose_alert(self, to: str, patient_name: str, medication_name: str, scheduled_time: str,
                                offline: bool = False) -> dict:
         # offline: missed while the system was down, so no reminder went out (missed_dose_job.missed_offline)
-        text = (
-            f"⚠️ 用藥提醒\n"
-            f"{patient_name} 錯過了預定用藥\n"
-            f"藥物：\n{medication_name}\n"
-            f"預定時間：{scheduled_time}\n"
-            + ("（這段時間系統離線，沒能及時提醒。）\n" if offline else "")
-            + (f"（管理員已暫停 LINE 用藥提醒，{patient_name} 沒有收到 LINE 提醒。）\n"
-               if line_pause.state()["paused"] else "") +
-            f"請關心確認狀況。"
-        )
-        return self.send_text(to, text, kind=line_pause.OTHER)
+        return self.send_text(to, missed_dose_alert_text(patient_name, medication_name, scheduled_time, offline), kind=line_pause.OTHER)
 
     def send_taken_confirmation(self, to: str, patient_name: str, medication_names: str, slot_time: str) -> dict:
         text = (
@@ -258,22 +282,10 @@ class LineService:
         return self.send_text(to, text, kind=line_pause.OTHER)
 
     def send_emotion_alert(self, to: str, patient_name: str, emotion: str, score: float) -> dict:
-        text = (
-            f"💙 情緒提醒\n"
-            f"{patient_name} 今天的情緒較低落\n"
-            f"檢測結果: {emotion} ({score:.0%})\n"
-            f"請多加關心。"
-        )
-        return self.send_text(to, text, kind=line_pause.OTHER)
+        return self.send_text(to, emotion_alert_text(patient_name, emotion, score), kind=line_pause.OTHER)
 
     def send_weekly_summary(self, to: str, patient_name: str, adherence: float, emotion_summary: str) -> dict:
-        text = (
-            f"📊 每週健康摘要\n"
-            f"{patient_name} 本週用藥順從率: {adherence:.0%}\n"
-            f"情緒狀態: {emotion_summary}\n"
-            f"保持健康！"
-        )
-        return self.send_text(to, text, kind=line_pause.OTHER)
+        return self.send_text(to, weekly_summary_text(patient_name, adherence, emotion_summary), kind=line_pause.OTHER)
 
     def send_test_notification(self, to: str, patient_name: str) -> dict:
         text = (

@@ -232,7 +232,7 @@ async def notify_missed_dose(
 ):
     """Send a missed-dose alert to a family contact's LINE."""
     svc = LineService.get_instance()
-    result = svc.send_missed_dose_alert(line_id, patient_name, medication_name, scheduled_time)
+    result = await asyncio.to_thread(svc.send_missed_dose_alert, line_id, patient_name, medication_name, scheduled_time)
     return result
 
 
@@ -246,7 +246,7 @@ async def notify_emotion_alert(
 ):
     """Send a low-emotion alert to a family contact's LINE."""
     svc = LineService.get_instance()
-    result = svc.send_emotion_alert(line_id, patient_name, emotion, score)
+    result = await asyncio.to_thread(svc.send_emotion_alert, line_id, patient_name, emotion, score)
     return result
 
 
@@ -260,7 +260,7 @@ async def notify_weekly_summary(
 ):
     """Send a weekly health summary to a family contact's LINE."""
     svc = LineService.get_instance()
-    result = svc.send_weekly_summary(line_id, patient_name, adherence, emotion_summary)
+    result = await asyncio.to_thread(svc.send_weekly_summary, line_id, patient_name, adherence, emotion_summary)
     return result
 
 
@@ -310,7 +310,7 @@ async def send_manual_medication_reminder(user: dict = Depends(get_consented_use
                        "請依照處方與排定時間服藥；若已服用，請勿重複服用。\n"
                        "Please follow your prescription and scheduled time. "
                        "Do not take an extra dose if you already took it.")
-        results.append(svc.send_text(line_id, message, kind=line_pause.OTHER))
+        results.append(await asyncio.to_thread(svc.send_text, line_id, message, kind=line_pause.OTHER))
     sent = sum(bool(result.get("sent")) for result in results)
     if not sent:
         return JSONResponse({"detail": "LINE could not send the reminder"}, status_code=502)

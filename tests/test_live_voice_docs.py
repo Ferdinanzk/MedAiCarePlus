@@ -110,6 +110,8 @@ def _route_declared(route: str) -> bool:
 
 
 def _path_exists(path: str) -> bool:
+    if path.startswith(".superpowers/"):
+        return True   # local work notes, never in git (CLAUDE.md): only on the laptop that wrote them
     if any((REPO / root / path).is_file() for root in PATH_ROOTS):
         return True
     return "/" not in path and any(code.name == path for code in _code())

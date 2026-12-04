@@ -44,6 +44,8 @@ INTAKE_WORDS = {
     "uncertain": ("有手到嘴邊的動作，但 AI 不確定", "a hand-to-mouth moment the AI was not sure of"),
     "not_taken": ("沒有看到服藥動作", "no intake was seen"),
     "not_seen": ("沒有看到服藥動作", "no intake was seen"),
+    "patient_refused": ("病人表示不想服用這個藥，請家人協助關心",
+                        "the patient said they do not want to take this medicine; please help them"),
     "patient_left": ("病人離開了鏡頭前，沒有看到服藥", "the patient left the camera before any intake was seen"),
     "still_monitoring": ("對話結束時還在觀察，沒有結果", "the chat ended while still watching: no result"),
     "no_camera": ("當時沒有鏡頭畫面", "the camera was not available"),

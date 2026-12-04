@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -105,7 +106,7 @@ async def skip_intake(payload: RecordPayload, user: dict = Depends(get_consented
         line_svc = LineService.get_instance()
         for contact in family:
             if contact["line_id"]:
-                line_svc.send_text(
+                await asyncio.to_thread(line_svc.send_text,
                     contact["line_id"],
                     (
                         f"⚠️ 用藥提醒\n"

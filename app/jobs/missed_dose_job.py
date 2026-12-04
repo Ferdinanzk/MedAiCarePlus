@@ -4,8 +4,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import dose_safety, line_pause, schedule
-from app.services.line_service import LineService
+from app.services import dose_safety, line_pause, outbox, schedule
+from app.services.line_service import missed_dose_alert_text
 from app.services.reachy_tasks import enqueue_reachy_task, meal_retry_waiting_sql
 
 log = logging.getLogger(__name__)
@@ -52,6 +52,20 @@ def _reminder_text(head: str, intro: str, closing: str, names: list[str], held: 
     return "\n".join(lines)
 
 
+def active_visit_sql(dose: str) -> str:
+    """A robot currently holds this dose; a lapsed lease holds nothing."""
+    return (f"EXISTS (SELECT 1 FROM reachy_task visit WHERE visit.u_id = {dose}.u_id "
+            "AND visit.status IN ('leased','searching','in_progress') AND visit.lease_until > NOW() "
+            f"AND {dose}.intk_id = ANY(visit.intk_ids))")
+
+
+def waiting_visit_sql(dose: str) -> str:
+    """Family was told about absence; this dose waits for the patient's name call."""
+    return (f"EXISTS (SELECT 1 FROM reachy_task visit WHERE visit.u_id = {dose}.u_id "
+            "AND visit.detail->>'demo_waiting' = 'true' "
+            f"AND {dose}.intk_id = ANY(visit.intk_ids))")
+
+
 async def check_missed_doses():
     """
     Called every 1 minute.
@@ -77,7 +91,9 @@ async def check_missed_doses():
                    COALESCE(ns.remind_after_minutes, 10) AS remind_after_minutes,
                    COALESCE(ns.remind_after_retries, 3) AS remind_after_retries,
                    COALESCE(ns.notify_family_on_missed, TRUE) AS notify_family_on_missed,
-                   {meal_retry_waiting_sql('i')} AS meal_retry_waiting
+                   {meal_retry_waiting_sql('i')} AS meal_retry_waiting,
+                   {active_visit_sql('i')} AS active_visit,
+                   {waiting_visit_sql('i')} AS waiting_visit
             FROM intake i
             JOIN medication m ON m.med_id = i.med_id
             JOIN "user" u ON u.u_id = i.u_id
@@ -89,8 +105,6 @@ async def check_missed_doses():
         if not rows:
             _last_run_at = now
             return
-
-        line_svc = LineService.get_instance()
 
         # --- Group intakes by (u_id, 5-minute slot) ---
         # For each group we track:
@@ -114,13 +128,14 @@ async def check_missed_doses():
             # counted with the slot's (the flags below cover every dose of the slot), so afterwards the job goes on
             # where the slot's timeline is: the missed alerts once its last retry has passed, never a burst of late
             # "please take it" texts.
-            due_rows = [r for r in group_rows if not r["meal_retry_waiting"]]
+            due_rows = [r for r in group_rows if not r["meal_retry_waiting"] and not r["active_visit"]
+                        and not r["waiting_visit"]]
+            # Active visits share this hold: once released, resume at the slot's current time.
             due_ids = [r["id"] for r in due_rows]
             med_names = [r["med_name"] for r in due_rows]
             # The patient's clock: the database hands times back in UTC ("14:00" was sent for the 22:00 dose).
             local_slot = slot_time.astimezone(_TZ)
             slot_label = local_slot.strftime("%H:%M")
-            med_list_str = _format_med_list(med_names)
 
             # The per-group settings (assume they are uniform across the group
             # since the group is one user; just read from the first row).
@@ -133,6 +148,7 @@ async def check_missed_doses():
             notify_family_on_missed = first["notify_family_on_missed"]
             patient_line_id = first["patient_line_id"]
             patient_name = first["patient_name"]
+            key = f"dose_slot:{u_id}:{slot_time.isoformat()}"
 
             # Group-level reminder state: a reminder has been sent for the
             # group if it has been sent for EVERY intake in the group.
@@ -190,19 +206,22 @@ async def check_missed_doses():
                 and not all_reminder_sent
                 and 0 < time_to_slot <= remind_before_secs
             ):
-                allowed, names, held = await protection_verdicts()
-                if patient_line_id and due_rows:
-                    msg = _reminder_text("🔔 用藥提醒", f"您預定於 {slot_label} 服用以下藥物：", "請準時服用。",
-                                         names, held)
-                    line_svc.send_text(patient_line_id, msg, kind=line_pause.MED_REMINDER)
-                    await conn.execute(
-                        "INSERT INTO notification (u_id, category, type, message) "
-                        "VALUES ($1, 'user', 'upcoming_reminder', $2)",
-                        u_id,
-                        f"Upcoming reminder for {slot_label} slot ({len(med_names)} med(s)): {', '.join(med_names)}",
-                    )
-                # The reminder flag and the robot task commit together.
                 async with conn.transaction():
+                    allowed, names, held = await protection_verdicts()
+                    if patient_line_id and due_rows:
+                        msg = _reminder_text("🔔 用藥提醒", f"您預定於 {slot_label} 服用以下藥物：", "請準時服用。",
+                                             names, held)
+                        await outbox.enqueue_text(
+                            conn, u_id=u_id, recipient_line_id=patient_line_id, text=msg, kind=line_pause.MED_REMINDER,
+                            dedupe_key=f"{key}:upcoming:{patient_line_id}")
+                        # The app's own notice stays while LINE reminders are paused.
+                        await conn.execute(
+                            "INSERT INTO notification (u_id, category, type, message) "
+                            "VALUES ($1, 'user', 'upcoming_reminder', $2)",
+                            u_id,
+                            f"Upcoming reminder for {slot_label} slot ({len(med_names)} med(s)): {', '.join(med_names)}",
+                        )
+                    # The reminder flag and the robot task commit together.
                     await conn.execute(
                         "UPDATE intake SET reminder_sent = TRUE WHERE intk_id = ANY($1::int[])",
                         intk_ids,
@@ -216,19 +235,21 @@ async def check_missed_doses():
                     and time_since_slot >= (group_retry_count + 1) * remind_after_secs
                     and group_retry_count < remind_after_retries
                 ):
-                    time_passed_mins = int((group_retry_count + 1) * remind_after_minutes)
-                    allowed, names, held = await protection_verdicts()
-                    if patient_line_id and due_rows:
-                        msg = _reminder_text("⚠️ 逾時用藥提醒", f"您已逾時 {time_passed_mins} 分鐘未服用以下藥物：",
-                                             "請盡快服用。", names, held)
-                        line_svc.send_text(patient_line_id, msg, kind=line_pause.MED_REMINDER)
-                        await conn.execute(
-                            "INSERT INTO notification (u_id, category, type, message) "
-                            "VALUES ($1, 'user', 'missed_reminder', $2)",
-                            u_id,
-                            f"Missed warning ({time_passed_mins}m) for {slot_label} slot ({len(med_names)} med(s)): {', '.join(med_names)}",
-                        )
                     async with conn.transaction():
+                        time_passed_mins = int((group_retry_count + 1) * remind_after_minutes)
+                        allowed, names, held = await protection_verdicts()
+                        if patient_line_id and due_rows:
+                            msg = _reminder_text("⚠️ 逾時用藥提醒", f"您已逾時 {time_passed_mins} 分鐘未服用以下藥物：",
+                                                 "請盡快服用。", names, held)
+                            await outbox.enqueue_text(
+                                conn, u_id=u_id, recipient_line_id=patient_line_id, text=msg, kind=line_pause.MED_REMINDER,
+                                dedupe_key=f"{key}:retry:{group_retry_count + 1}:{patient_line_id}")
+                            await conn.execute(
+                                "INSERT INTO notification (u_id, category, type, message) "
+                                "VALUES ($1, 'user', 'missed_reminder', $2)",
+                                u_id,
+                                f"Missed warning ({time_passed_mins}m) for {slot_label} slot ({len(med_names)} med(s)): {', '.join(med_names)}",
+                            )
                         await conn.execute(
                             "UPDATE intake SET missed_reminders_sent = missed_reminders_sent + 1 "
                             "WHERE intk_id = ANY($1::int[])",
@@ -237,63 +258,82 @@ async def check_missed_doses():
                         await send_robot(allowed, "missed_retry")
 
                 # --- 3. Final Missed Alert (one per slot per recipient) ---
+                waiting_ids = [r["id"] for r in group_rows if r["waiting_visit"]]
+                if time_since_slot >= remind_after_retries * remind_after_secs and waiting_ids:
+                    # Absence already notified family. Recheck the wait at write time;
+                    # the dose can become missed at its normal time without another alert.
+                    await conn.execute(
+                        "UPDATE intake SET intake_stats = 'missed' "
+                        "WHERE intk_id = ANY($1::int[]) AND intake_stats = 'pending' "
+                        f"AND {waiting_visit_sql('intake')} "
+                        f"AND NOT {active_visit_sql('intake')} "
+                        f"AND NOT {meal_retry_waiting_sql('intake')}", waiting_ids)
                 if time_since_slot >= remind_after_retries * remind_after_secs and due_rows:
-                    # The hold is read again as the doses are marked (review of quick fix 4): a meal retry that a robot
-                    # report queued since this run's first query keeps its dose, which gets no missed mark or alert.
-                    missed = {row["intk_id"] for row in await conn.fetch(
-                        "UPDATE intake SET intake_stats = 'missed', notify_stats = 'sent' "
-                        f"WHERE intk_id = ANY($1::int[]) AND NOT {meal_retry_waiting_sql('intake')} RETURNING intk_id",
-                        due_ids,
-                    )}
-                    if not missed:
-                        continue
-                    med_names = [r["med_name"] for r in due_rows if r["id"] in missed]
-                    med_list_str = _format_med_list(med_names)
+                    async with conn.transaction():
+                        # The hold is read again as the doses are marked (review of quick fix 4): a meal retry that a robot
+                        # report queued since this run's first query keeps its dose, which gets no missed mark or alert.
+                        missed = {row["intk_id"] for row in await conn.fetch(
+                            "UPDATE intake SET intake_stats = 'missed', notify_stats = 'sent' "
+                            "WHERE intk_id = ANY($1::int[]) AND intake_stats = 'pending' "
+                            f"AND NOT {active_visit_sql('intake')} "
+                            f"AND NOT {waiting_visit_sql('intake')} "
+                            f"AND NOT {meal_retry_waiting_sql('intake')} RETURNING intk_id",
+                            due_ids,
+                        )}
+                        if not missed:
+                            continue
+                        med_names = [r["med_name"] for r in due_rows if r["id"] in missed]
+                        med_list_str = _format_med_list(med_names)
 
-                    # Notify family contacts (one message per family member, listing
-                    # all missed meds).
-                    if notify_family_on_missed:
-                        if u_id not in family_cache:
-                            family_cache[u_id] = await conn.fetch(
-                                "SELECT line_id, name FROM family_contacts "
-                                "WHERE u_id = $1 AND notify_missed = TRUE AND verified = TRUE "
-                                "AND relationship IS DISTINCT FROM 'user'",
-                                u_id,
-                            )
-                        for contact in family_cache[u_id]:
-                            if contact["line_id"]:
-                                line_svc.send_missed_dose_alert(
-                                    contact["line_id"],
-                                    patient_name,
-                                    med_list_str,  # group: comma-joined med names
-                                    local_slot.strftime("%Y-%m-%d %H:%M"),
-                                    offline=missed_offline,
+                        # Notify family contacts (one message per family member, listing
+                        # all missed meds).
+                        family_queued = 0
+                        if notify_family_on_missed:
+                            if u_id not in family_cache:
+                                family_cache[u_id] = await conn.fetch(
+                                    "SELECT line_id, name FROM family_contacts "
+                                    "WHERE u_id = $1 AND notify_missed = TRUE AND verified = TRUE "
+                                    "AND relationship IS DISTINCT FROM 'user'",
+                                    u_id,
                                 )
+                            for contact in family_cache[u_id]:
+                                if contact["line_id"]:
+                                    queued = await outbox.enqueue_text(
+                                        conn, u_id=u_id, recipient_line_id=contact["line_id"], kind="missed_alert",
+                                        text=missed_dose_alert_text(patient_name, med_list_str,
+                                                                   local_slot.strftime("%Y-%m-%d %H:%M"), missed_offline),
+                                        dedupe_key=f"{key}:missed:{','.join(map(str, sorted(missed)))}:{contact['line_id']}")
+                                    family_queued += queued
+                                    if not queued:
+                                        continue
+                                    await conn.execute(
+                                        "INSERT INTO notification (u_id, category, type, message) "
+                                        "VALUES ($1, 'family', 'missed_alert', $2)",
+                                        u_id,
+                                        f"Missed alert for {slot_label} slot ({len(med_names)} med(s)) queued for family: {contact['name']}"
+                                        + (" (missed while the system was offline)" if missed_offline else ""),
+                                    )
+
+                        # Notify patient (one message, listing all missed meds).
+                        if patient_line_id:
+                            msg = (
+                                f"❌ 用藥未完成\n"
+                                f"您已錯過 {slot_label} 的預定用藥\n"
+                                + (f"{OFFLINE_NOTE}\n" if missed_offline else "") +
+                                f"藥物：\n{med_list_str}\n"
+                                f"時間：{local_slot.strftime('%Y-%m-%d %H:%M')}\n" +
+                                ("系統已通知您的家人聯絡人。" if family_queued else "")
+                            )
+                            queued = await outbox.enqueue_text(
+                                conn, u_id=u_id, recipient_line_id=patient_line_id, text=msg, kind=line_pause.OTHER,
+                                dedupe_key=f"{key}:missed:{','.join(map(str, sorted(missed)))}:patient:{patient_line_id}")
+                            if queued:
                                 await conn.execute(
                                     "INSERT INTO notification (u_id, category, type, message) "
-                                    "VALUES ($1, 'family', 'missed_alert', $2)",
+                                    "VALUES ($1, 'user', 'missed_alert', $2)",
                                     u_id,
-                                    f"Missed alert for {slot_label} slot ({len(med_names)} med(s)) sent to family: {contact['name']}"
+                                    f"Missed dose final alert for {slot_label} slot ({len(med_names)} med(s)): {', '.join(med_names)}"
                                     + (" (missed while the system was offline)" if missed_offline else ""),
                                 )
-
-                    # Notify patient (one message, listing all missed meds).
-                    if patient_line_id:
-                        msg = (
-                            f"❌ 用藥未完成\n"
-                            f"您已錯過 {slot_label} 的預定用藥\n"
-                            + (f"{OFFLINE_NOTE}\n" if missed_offline else "") +
-                            f"藥物：\n{med_list_str}\n"
-                            f"時間：{local_slot.strftime('%Y-%m-%d %H:%M')}\n"
-                            f"系統已通知您的家人聯絡人。"
-                        )
-                        line_svc.send_text(patient_line_id, msg, kind=line_pause.OTHER)
-                        await conn.execute(
-                            "INSERT INTO notification (u_id, category, type, message) "
-                            "VALUES ($1, 'user', 'missed_alert', $2)",
-                            u_id,
-                            f"Missed dose final alert for {slot_label} slot ({len(med_names)} med(s)): {', '.join(med_names)}"
-                            + (" (missed while the system was offline)" if missed_offline else ""),
-                        )
 
     _last_run_at = now   # only a run that finished: one that failed (the database down) is no evidence
