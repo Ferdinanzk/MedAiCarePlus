@@ -90,7 +90,7 @@ def test_postback_ack_carries_reply_token_others_do_not(clock):
     db.confirmations[confirmation_id] = {
         "confirmation_id": confirmation_id, "u_id": 7, "task_id": None, "intk_ids": [5],
         "previous_status": {"5": "pending"}, "source": "patient_claim", "evidence": None,
-        "created_at": taipei(3, 0, 5).astimezone(datetime.timezone.utc), "reminded_at": None,
+        "created_at": taipei(3, 0, 5).astimezone(datetime.timezone.utc), "started_at": None, "reminded_at": None,
         "resolved_at": None, "resolution": None, "resolved_by": None}
     data = dose_confirmation.sign_postback(dose_confirmation.ACTION, confirmation_id, "taken", 1)
     received = datetime.datetime(2026, 10, 3, 0, 6, tzinfo=datetime.timezone.utc)

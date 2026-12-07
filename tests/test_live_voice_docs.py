@@ -371,3 +371,7 @@ def test_quick_fix_9_names_the_microphone_button_and_its_direct_call():
         assert name in quick_fix_9, f"CLAUDE.md's quick fix 9 bullet doesn't name {name}"
     section = _section("CLAUDE.md")
     assert section.index("- **Quick fix 8") < section.index("- **Quick fix 9") < section.index("- **Not in 2a")
+
+
+def test_hold_quote_matches_the_owners_pause_decision():
+    assert "`HOLD_SECONDS = 1.2`" in (REPO / "CLAUDE.md").read_text(encoding="utf-8")

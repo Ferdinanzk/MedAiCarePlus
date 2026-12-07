@@ -2,6 +2,7 @@
 the golden file tests/scan_parity.json. scan.unit.ts checks the same file against scan.ts; after a change to scan.ts,
 regenerate it with `cd frontend_source && node --experimental-strip-types tests/scan_parity.gen.ts`."""
 
+import ast
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -238,3 +239,24 @@ def test_medicines_of_falls_back_to_the_top_level():
     result = {"med_name": "TOP", "medications": []}
     assert scan_rules.medicines_of(result) == [result]
     assert scan_rules.medicines_of({**result, "medications": [{"med_name": "A"}]}) == [{"med_name": "A"}]
+
+
+def test_dose_forms_have_one_owner():
+    """No second literal vocabulary, regardless of name, order or container type."""
+    root = Path(__file__).resolve().parents[1]
+    owner = root / "app/services/scan_rules.py"
+    forms = set(scan_rules.DOSE_FORMS)
+    duplicates = []
+    for path in sorted((root / "app").rglob("*.py")):
+        if path == owner:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+                continue
+            if (len(node.elts) == len(forms)
+                    and all(isinstance(item, ast.Constant) and isinstance(item.value, str)
+                            for item in node.elts)
+                    and {item.value for item in node.elts} == forms):
+                duplicates.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert not duplicates, "Import scan_rules.DOSE_FORMS instead: " + ", ".join(duplicates)

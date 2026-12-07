@@ -2,8 +2,7 @@ import asyncio
 from fastapi import APIRouter, UploadFile, File, Depends
 from fastapi.responses import JSONResponse
 from app.dependencies import get_consented_user
-from app.config import OCR_GEMINI_IMAGE_BUDGET, OLLAMA_TIMEOUT
-from app.services.ocr_service import OCRService, OCRServiceError
+from app.services.ocr_service import OCRService, OCRServiceError, read_image
 
 router = APIRouter(prefix="/api/ocr", tags=["ocr-api"])
 
@@ -17,8 +16,7 @@ async def parse_prescription(
     image_bytes = await file.read()
     svc = OCRService.get_instance()
     try:
-        timeout = OCR_GEMINI_IMAGE_BUDGET if svc.gemini_api_key else OLLAMA_TIMEOUT
-        result = await asyncio.wait_for(asyncio.to_thread(svc.process_image, image_bytes), timeout=timeout)
+        result = await read_image(svc, image_bytes)
     except asyncio.TimeoutError:
         return JSONResponse(
             {"error": "OCR exceeded its time limit. Please retry.", "code": "ocr_provider_timeout"},

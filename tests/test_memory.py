@@ -4,7 +4,7 @@ import asyncio
 import sys
 import types
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -468,9 +468,75 @@ def test_render_block_orders_lines_and_uses_the_chat_language():
     assert block.startswith(memory.PREAMBLE["zh-TW"]) and "<memory>" in block and block.endswith("</memory>")
     lines = block.split("<memory>\n")[1].removesuffix("\n</memory>").split("\n")
     assert lines == ["稱呼：王奶奶", "這次可以問問：Amy 週日來訪（10/1），過得如何？", "即將到來：10/5 社區合唱演出",
+                     "說過的事：12/1 很久以後的旅行（10/1說）",
                      "家人朋友：孫女 Amy，在台中讀大學（10/2說）",
                      "喜好與習慣：每天早上去公園散步（10/2說）；喜歡在陽台種花（10/1說）"]
-    assert "很久以後" not in block
+
+
+def test_render_block_retained_event_has_event_and_said_dates():
+    today = date(2026, 12, 6)
+    event = _fact("event", "karaoke", "報名參加社區的卡拉OK比賽，可能唱鄧麗君的歌",
+                  event_date=today - timedelta(days=8))
+    event["created_at"] = datetime(2026, 11, 24, tzinfo=timezone.utc)
+    block = memory.render_block([event], "zh-TW", followup=None, today=today)
+    assert "說過的事：11/28 報名參加社區的卡拉OK比賽，可能唱鄧麗君的歌（11/24說）" in block
+
+
+@pytest.mark.parametrize("offset, included", [
+    (-memory.EVENT_KEEP_DAYS - 1, False), (-memory.EVENT_KEEP_DAYS, True),
+    (memory.EVENT_FUTURE_DAYS, True), (memory.EVENT_FUTURE_DAYS + 1, False),
+])
+def test_render_block_events_obey_retention_and_future_boundaries(offset, included):
+    event = _fact("event", "trip", "去旅行", event_date=TODAY + timedelta(days=offset))
+    block = memory.render_block([event], "zh-TW", followup=None, today=TODAY)
+    assert ("去旅行" in block) is included
+
+
+def test_render_block_events_skip_coming_followup_and_missing_dates():
+    coming = _fact("event", "visit", "兒子回家", event_date=TODAY)
+    past = _fact("event", "choir", "合唱演出", event_date=TODAY - timedelta(days=1))
+    other = _fact("event", "trip", "去旅行", event_date=TODAY - timedelta(days=8))
+    # build_block loads only these two follow-up fields, not the complete fact.
+    followup = {key: past[key] for key in ("text", "event_date")}
+    facts = [coming, past, other, _fact("event", "missing", "沒有日期")]
+    block = memory.render_block(facts, "zh-TW", followup=followup, today=TODAY)
+    assert block.count("兒子回家") == block.count("合唱演出") == 1
+    assert "說過的事：9/25 去旅行（10/1說）" in block
+    assert "沒有日期" not in block
+
+
+def test_render_block_events_limit_and_closest_first():
+    assert memory.EVENTS_MAX == 4
+    offsets = [-20, 10, -8, 4, -1, -15]
+    facts = [_fact("event", str(day), f"活動{day}", event_date=TODAY + timedelta(days=day))
+             for day in offsets]
+    block = memory.render_block(facts, "zh-TW", followup=None, today=TODAY)
+    assert block == (memory.PREAMBLE["zh-TW"] + "\n<memory>\n"
+                     "說過的事：10/2 活動-1（10/1說）；10/7 活動4（10/1說）；"
+                     "9/25 活動-8（10/1說）；10/13 活動10（10/1說）\n</memory>")
+
+
+def test_render_block_events_english_label_and_said_date():
+    event = _fact("event", "choir", "Choir concert", event_date=TODAY - timedelta(days=8))
+    block = memory.render_block([event], "en", followup=None, today=TODAY)
+    assert "Things they mentioned: 9/25 Choir concert (said 10/1)" in block
+
+
+@pytest.mark.parametrize("removed", range(1, 5))
+def test_render_block_trims_whole_items_likes_events_people_coming(monkeypatch, removed):
+    facts = [_fact("name", "preferred_name", "王奶奶", source="patient"),
+             _fact("like", "tea", "喜歡喝茶"),
+             _fact("event", "past", "去旅行", event_date=TODAY - timedelta(days=8)),
+             _fact("person", "son", "兒子阿明"),
+             _fact("event", "visit", "兒子回家", event_date=TODAY)]
+    block = memory.render_block(facts, "zh-TW", followup=None, today=TODAY)
+    lines = block.split("<memory>\n")[1].removesuffix("\n</memory>").split("\n")
+    trim_order = ["喜好與習慣", "說過的事", "家人朋友", "即將到來"]
+    remaining = [line for line in lines if line.split("：")[0] not in trim_order[:removed]]
+    expected = "\n".join(remaining)
+    monkeypatch.setitem(memory.BLOCK_MAX, "zh-TW", len(expected))
+    block = memory.render_block(facts, "zh-TW", followup=None, today=TODAY)
+    assert block == memory.PREAMBLE["zh-TW"] + "\n<memory>\n" + expected + "\n</memory>"
 
 
 def test_render_block_adds_last_said_dates_to_people_and_likes():

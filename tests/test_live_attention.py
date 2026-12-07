@@ -38,10 +38,13 @@ class AttentionDB(CompanionDB):
     """The companion fakes' database, plus the patient's attention switch (`attention`)."""
 
     attention = True
+    wake = True   # the Reachy card's wake call switch (wake.SWITCH_SQL), read by the access re-check while waking
 
     async def fetchval(self, query, *args):
         if query == live_session.ATTENTION_SQL:
             return self.attention
+        if query == live_session.wake.SWITCH_SQL:
+            return self.wake
         return await super().fetchval(query, *args)
 
 
@@ -184,7 +187,7 @@ def test_play_all_replies_does_not_withhold_audio_while_a_name_is_being_rechecke
         assert relay._confirming is not None and relay._gate.state == attention.SIDE
         audio = _sound()
         await _live(gated, audio)
-        await _step(gated, relay, 1)
+        await _step(gated, relay, live_session.HOLD_SECONDS)
         assert gated.robot.audio() == [audio.data]
         await _step(gated, relay, live_session.NAME_SECOND_CONFIRM_SECONDS)
         assert relay._gate.suppressed == 0
@@ -447,7 +450,7 @@ def test_a_reply_held_after_sensevoices_rejection_plays_once_gpt_lives_transcrip
         await _mic(gated, [frame])
         assert client.audio[-1] == bytes(len(frame))                # GPT-Live hears silence from the rejection on
         await _live(gated, _sound(), _sound())                      # its reply starts: held
-        await _step(gated, relay, 1.0)
+        await _step(gated, relay, live_session.HOLD_SECONDS)
         assert gated.robot.audio() == []
         await _live(gated, _gpt_heard("小慈，你會聽到我的聲音嗎"))     # its transcript comes in time
         assert (relay._gate.state, relay._gate.reason) == (attention.ENGAGED, "name")
@@ -694,7 +697,7 @@ def test_the_mark_of_a_wordless_reply_never_played_never_carries_to_the_next_rep
         relay, running = await _start(gated)
         await _stretch(gated, relay)
         await _live(gated, _said("你好"), _sound())
-        await _step(gated, relay, 1.0)
+        await _step(gated, relay, live_session.HOLD_SECONDS)
         await _step(gated, relay, 2.0)
         gated.look = TURNED
         await _speak(gated)
@@ -706,7 +709,7 @@ def test_the_mark_of_a_wordless_reply_never_played_never_carries_to_the_next_rep
         await _step(gated, relay, 2.0)
         before = len(gated.robot.audio())
         await _live(gated, _reachy(PLAYED), _sound(), _sound())
-        await _step(gated, relay, 1.0)
+        await _step(gated, relay, live_session.HOLD_SECONDS)
         assert len(gated.robot.audio()) > before                     # played
         await _step(gated, relay, 2.0)
         await _live(gated, _said("謝謝"))
@@ -1121,6 +1124,115 @@ def test_turning_the_switch_off_during_the_chat_stops_the_gate_and_the_listening
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("stretch", [False, True])
+def test_turning_attention_on_mid_chat_filters_within_one_recheck(gated, stretch):
+    async def scenario():
+        gated.switch = gated.db.attention = False
+        relay, running = await _start(gated)
+        client = await _stretch(gated, relay) if stretch else None
+        assert relay._gate is None
+        gated.look = TURNED
+        gated.db.attention = True   # the re-check's read, not the startup callback
+        await _step(gated, relay, live_session.ACCESS_RECHECK_SECONDS)
+        await relay._access_check
+        assert relay._gate is not None and relay._side is gated.side
+        assert relay._phase == ("running" if stretch else "paused")
+        frame = _pcm(900, 40)
+        before = len(client.audio) if client else 0
+        await _mic(gated, [frame])   # even before the next speech onset, the new gate filters
+        if client:
+            assert client.audio[before:] == [bytes(len(frame))]
+        await _speak(gated)
+        await _mic(gated, [frame])
+        assert relay._gate.state == attention.SIDE
+        assert gated.side.fed and all(side for _, side, _ in gated.side.fed)
+        if client:
+            assert client.audio[-1] == bytes(len(frame))
+            assert gated.clients == [client]   # the existing stretch was not restarted
+        else:
+            assert gated.clients == [] and relay._phase == "paused"
+        await _end(gated, running)
+
+    asyncio.run(scenario())
+
+
+def test_attention_can_be_turned_on_again_after_being_turned_off(gated):
+    async def scenario():
+        relay, running = await _start(gated)
+        first_gate, first_side = relay._gate, gated.side
+        gated.db.attention = False
+        await relay._check_access()
+        assert relay._gate is None and relay._side is None and first_side.closed
+        gated.side = FakeSide()
+        gated.db.attention = True
+        await relay._check_access()
+        assert relay._gate is not None and relay._gate is not first_gate
+        assert relay._side is gated.side and not gated.side.closed
+        gated.look = TURNED
+        await _speak(gated)
+        assert relay._phase == "paused" and gated.clients == []
+        await _end(gated, running)
+
+    asyncio.run(scenario())
+
+
+def test_mid_chat_gate_filters_while_listener_loads_and_discards_unsent_audio(gated, monkeypatch):
+    async def scenario():
+        gated.switch = gated.db.attention = False
+        relay, running = await _start(gated)
+        async def wake_on(u_id):
+            return True
+
+        relay.wake_on = wake_on
+        relay._waived = True
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def loading(factory):
+            entered.set()
+            await release.wait()
+            return factory()
+
+        monkeypatch.setattr(live_session.asyncio, "to_thread", loading)
+        frame = _pcm(900, 40)
+        relay._keep(frame)
+        relay._queue_live(frame)
+        gated.db.attention = True
+        checking = asyncio.create_task(relay._check_access())
+        await asyncio.wait_for(entered.wait(), 5)   # a re-check that never opens the gate fails here, never hangs
+        assert relay._gate is not None and not relay._gate_open()
+        assert relay._side is None and not relay._wake_by_name
+        assert not relay._pre_roll and relay._pre_roll_bytes == 0
+        assert not relay._outbound and relay._outbound_bytes == 0
+        release.set()
+        await checking
+        assert relay._side is gated.side and relay._wake_by_name
+        assert relay._gate.unseen_caller == relay._waived
+        await _end(gated, running)
+
+    asyncio.run(scenario())
+
+
+def test_attention_gate_is_built_only_by_open_attention():
+    import ast
+    from pathlib import Path
+
+    app = Path(__file__).resolve().parents[1] / "app"
+    owners = []
+    for path in app.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and (
+                    isinstance(node.func, ast.Attribute) and node.func.attr == "AttentionGate"
+                    or isinstance(node.func, ast.Name) and node.func.id == "AttentionGate"):
+                owners.append((path.relative_to(app).as_posix(), node.lineno))
+    tree = ast.parse((app / "services/live_session.py").read_text(encoding="utf-8-sig"))
+    owner = next(node for node in ast.walk(tree)
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name == "_open_attention")
+    assert len(owners) == 1
+    assert owners[0][0] == "services/live_session.py"
+    assert owner.lineno < owners[0][1] <= owner.end_lineno
+
+
 def test_shadow_mode_decides_and_logs_but_changes_nothing(gated, monkeypatch, caplog):
     monkeypatch.setattr(config, "LIVE_ATTENTION", "shadow")
 
@@ -1146,6 +1258,11 @@ def test_off_for_everyone_never_asks_the_switch(gated, monkeypatch):
     async def scenario():
         relay, running = await _start(gated)
         assert relay._gate is None
+        for enabled in (False, True):
+            gated.db.attention = enabled
+            await _step(gated, relay, live_session.ACCESS_RECHECK_SECONDS)
+            await relay._access_check
+            assert relay._gate is None and relay._side is None
         await _end(gated, running)
 
     asyncio.run(scenario())
@@ -1313,6 +1430,26 @@ def test_the_lone_patient_back_in_view_lifts_a_posture_side_talk_out_of_view_bro
         gated.look = ALONE_TURNED                                   # and turns their head away: nothing comes back
         await _step(gated, relay, 5.0)
         assert [move["state"] for move in gated.robot.json("footing")] == ["side", "engaged"]
+        await _end(gated, running)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("engaged", [False, True])
+def test_only_engaged_onsets_drop_a_held_patient_reply(gated, engaged):
+    async def scenario():
+        relay, running = await _start(gated)
+        await _stretch(gated, relay)
+        await _live(gated, _said("今天出門了"), _reachy("去哪裡呢？"), _sound())
+        segment = relay._segment
+        assert segment.held and segment.released_at is None
+        gated.look = FACING if engaged else OUT_OF_VIEW   # no name: out of view is side talk
+        await _speak(gated)
+        assert (relay._gate.state == attention.ENGAGED) is engaged
+        assert relay._segment is segment and segment.dropped is engaged
+        await _step(gated, relay, live_session.HOLD_SECONDS)
+        assert bool(gated.robot.audio()) is not engaged
+        assert relay._held_dropped == int(engaged)
         await _end(gated, running)
 
     asyncio.run(scenario())

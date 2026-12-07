@@ -243,3 +243,58 @@ def test_confirm_login_needs_a_ticket(env, monkeypatch):
     resp = _confirm(env, {"ticket": signer.dumps("newface")})
     assert resp.status_code == 303
     assert resp.headers["location"] == "/auth/register?face_label=newface&hint=1"
+
+
+@pytest.mark.parametrize("route", ["/api/face/login",   # /api/face/identify issues no session
+                                    "/api/auth/face-login", "/auth/confirm-login"])
+def test_issued_sessions_and_cookie_attributes(env, monkeypatch, route):
+    from app import dependencies
+    from app.services import session_tokens
+
+    issued_at = 1_800_000_000
+    monkeypatch.setattr(TimestampSigner, "get_timestamp", lambda self: issued_at)
+    if route == "/auth/confirm-login":
+        ticket = auth._ticket_signer.dumps("pearl")
+        resp = _confirm(env, {"ticket": ticket})
+        token = resp.cookies[session_tokens.SESSION_COOKIE]
+    else:
+        resp = _post(env, route, [_jpeg(i) for i in range(5)])
+        token = resp.json()["token"]
+    if route in ("/api/auth/face-login", "/auth/confirm-login"):
+        assert resp.headers["set-cookie"] == (
+            f"{session_tokens.SESSION_COOKIE}={token}; HttpOnly; "
+            f"Max-Age={session_tokens.SESSION_MAX_AGE}; Path=/; SameSite=lax"
+        )  # no Secure, Domain or Expires attribute was set by either issuer
+    else:
+        assert "set-cookie" not in resp.headers
+    old = URLSafeTimedSerializer(SECRET_KEY)
+    for age in (0, session_tokens.SESSION_MAX_AGE - 1,
+                session_tokens.SESSION_MAX_AGE, session_tokens.SESSION_MAX_AGE + 1):
+        monkeypatch.setattr(TimestampSigner, "get_timestamp", lambda self: issued_at + age)
+        for checker in (dependencies._unsign_face_token, api_auth._unsign, auth._unsign):
+            result = checker(token)
+            if age <= session_tokens.SESSION_MAX_AGE:
+                assert result == {"u_id": 7, "name": "Pearl"}
+                assert old.loads(token, max_age=session_tokens.SESSION_MAX_AGE) == result
+            else:
+                assert result is None
+
+
+@pytest.mark.parametrize("route", ["/api/auth/logout", "/auth/logout"])
+def test_logout_cookie_attributes_unchanged(env, route):
+    from http.cookies import SimpleCookie
+    from app.services.session_tokens import SESSION_COOKIE
+
+    if route == "/auth/logout":
+        resp = env.client.get(route, follow_redirects=False)
+        assert resp.status_code == 303 and resp.headers["location"] == "/auth/login"
+    else:
+        resp = env.client.post(route)
+        assert resp.status_code == 200 and resp.json() == {"success": True}
+    cookie = SimpleCookie()
+    cookie.load(resp.headers["set-cookie"])
+    morsel = cookie[SESSION_COOKIE]
+    assert morsel.value == ""
+    assert morsel["max-age"] == "0" and morsel["path"] == "/"
+    assert morsel["samesite"] == "lax" and morsel["expires"]
+    assert not morsel["secure"] and not morsel["httponly"] and not morsel["domain"]

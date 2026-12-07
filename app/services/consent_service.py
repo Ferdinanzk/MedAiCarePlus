@@ -6,6 +6,8 @@ from app import config
 from app.database import get_pool
 from app.services import legal_service
 
+ROBOT_SCOPES = ("core", "robot_camera")
+
 CACHE_TTL_SECONDS = 5.0
 _cache: dict[int, tuple[float, dict | None]] = {}
 
@@ -54,6 +56,10 @@ def invalidate(u_id: int) -> None:
 def is_current(state: dict, scope: str) -> bool:
     consent = state.get(scope, {})
     return consent.get("granted") is True and consent.get("terms_version") == config.TERMS_VERSION
+
+
+def robot_consent_current(state: dict) -> bool:
+    return all(is_current(state, scope) for scope in ROBOT_SCOPES)
 
 
 async def record(conn, u_id: int, *, kind: str, terms_version: str, language: str,

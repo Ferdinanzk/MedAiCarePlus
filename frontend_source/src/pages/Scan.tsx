@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { getFaceToken } from '../lib/face-auth';
+import { getFaceAuthHeaders } from '../lib/face-auth';
 import { useNow } from '../hooks/useNow';
 import { aiApi } from '../lib/ai-api';
 import { getExpiryStatus } from '../lib/expiry';
@@ -36,8 +36,7 @@ const INPUT = 'w-full px-3 py-2.5 rounded-xl bg-gray-50 border border-gray-200 t
 const LABEL = 'block text-sm text-gray-500 mb-1';
 
 function getAuthHeaders(): Record<string, string> {
-  const token = getFaceToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return getFaceAuthHeaders();
 }
 
 /**

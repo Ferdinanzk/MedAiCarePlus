@@ -1,4 +1,4 @@
-import { getFaceToken } from './face-auth';
+import { getFaceAuthHeaders } from './face-auth';
 import type { ScanResult } from './scan';
 
 interface Landmark {
@@ -12,8 +12,7 @@ interface Landmark {
 const AI_BASE_URL = import.meta.env.VITE_AI_API_URL || '';
 
 function getAuthHeaders(): Record<string, string> {
-  const token = getFaceToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return getFaceAuthHeaders();
 }
 
 export function aiFetch(path: string, options?: RequestInit): Promise<Response> {

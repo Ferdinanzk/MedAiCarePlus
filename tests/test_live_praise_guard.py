@@ -120,7 +120,7 @@ def test_29_nov_schedule_only_replay_is_cut_once_and_corrected(world, monkeypatc
         assert world.robot.json("flush") == [{"type": "flush"}]
         assert world.robot.audio() == [] and not relay._voice_held()
         assert relay._reply_metrics["cut"] is True
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         assert len(_corrections(world)) == 1
         row = world.db.turns[-1]
         assert row["text"].endswith("拍拍手!您越來越健康了!") and row["metrics"]["live"]["cut"] is True
@@ -145,7 +145,7 @@ def test_records_from_agent_or_backstop_permit_praise(world, monkeypatch, status
         if status == "pending_confirmation" and path == "execute":
             await relay.tools.execute("trigger_antenna_emote", {"preset": "applaud_cheer"})
         await _live(world, _reachy(PRAISE), _sound())
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         await backstop._end(world, running)
         assert world.robot.json("flush") == [] and not _corrections(world)
         assert world.robot.audio() and world.db.turns[-1]["metrics"]["live"]["cut"] is False
@@ -204,7 +204,7 @@ def test_english_celebration_without_evidence_is_corrected(world, monkeypatch):
     async def scenario():
         relay, running = await _begin(world, monkeypatch, language="en")
         await _live(world, _reachy("Well done! You're getting healthier every day!"), _sound())
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         assert world.robot.json("flush") == [{"type": "flush"}]
         assert len(_corrections(world, "en")) == 1 and world.robot.audio() == []
         await backstop._end(world, running)
@@ -219,18 +219,18 @@ def test_each_false_reply_is_corrected_once_and_later_sound_plays(world, monkeyp
             await _live(world, _reachy("拍拍"), _sound())
             assert len(world.robot.json("flush")) == index   # the phrase is not complete yet
             await _live(world, _reachy("手！"), _reachy("您越來越健康了！"), _sound())
-            await _step(world, relay, 0.8)
+            await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
             assert len(world.robot.json("flush")) == len(_corrections(world)) == index + 1
             assert world.db.turns[-1]["metrics"]["live"]["cut"] is True
             assert not relay._voice_held()
             await _live(world, _reachy(live_session.INTENT_LINES["praise_correction"]["zh-TW"]), _sound())
-            await _step(world, relay, 0.8)
+            await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
             await _live(world, _said("接著呢？"))   # a new patient turn closes the audible correction
             assert world.db.turns[-1]["metrics"]["live"]["cut"] is False
             await _step(world, relay, 1.6)
         heard = len(world.robot.audio())
         await _live(world, _reachy("今天天氣不錯。"), _sound())
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         assert len(world.robot.audio()) == heard + 1
         await backstop._end(world, running)
         assert world.db.turns[-1]["metrics"]["live"]["cut"] is False
@@ -259,7 +259,7 @@ def test_unsuccessful_or_unrelated_tools_are_not_evidence(world, monkeypatch, so
             await relay.tools.execute("trigger_antenna_emote", {"preset": "listening_attentive"})
         assert not relay._may_praise and not relay._may_claim_status
         await _live(world, _reachy(PRAISE), _sound())
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         assert len(world.robot.json("flush")) == len(_corrections(world)) == 1
         await backstop._end(world, running)
 
@@ -270,12 +270,12 @@ def test_late_transcript_flushes_audio_already_released_and_drops_the_rest(world
     async def scenario():
         relay, running = await _begin(world, monkeypatch)
         await _live(world, _sound())
-        await _step(world, relay, 0.5)
+        await _step(world, relay, live_session.HOLD_SECONDS)
         assert len(world.robot.audio()) == 1   # this cannot be retracted: the upstream text has not arrived
         await _live(world, _reachy(PRAISE), _sound(), _sound())
         assert world.robot.json("flush") == [{"type": "flush"}]
         assert len(world.robot.audio()) == 1
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         assert len(_corrections(world)) == 1 and world.db.turns[-1]["metrics"]["live"]["cut"] is True
         await backstop._end(world, running)
 
@@ -292,7 +292,7 @@ def test_text_only_cut_does_not_hold_later_replies(world, monkeypatch):
             await _step(world, relay, (live_session.TURN_GAP_SECONDS + 0.1) / 4)
         assert len(_corrections(world)) == 1
         await _live(world, _reachy("我們接著聊。"), _sound())
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         await backstop._end(world, running)
         assert world.robot.audio() and world.db.turns[-1]["metrics"]["live"]["cut"] is False
 
@@ -354,7 +354,7 @@ def test_finished_status_claim_without_evidence_cuts(world, monkeypatch, end):
             await _live(world, _reachy("。"), _sound())
         elif end == "audio_end":
             await _live(world, _sound())
-        await _step(world, relay, 0.8 if end != "text_end" else live_session.TURN_GAP_SECONDS + 0.1)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS if end != "text_end" else live_session.TURN_GAP_SECONDS + 0.1)
         assert world.robot.json("flush") == [{"type": "flush"}]
         assert len(_corrections(world)) == 1
         assert world.db.turns[-1]["metrics"]["live"]["cut"] is True
@@ -395,7 +395,7 @@ def test_1548_mixed_doses_allow_status_but_not_praise(world, monkeypatch, text, 
         else:
             await relay.tools.execute("get_medication_schedule" if source == "schedule" else "check_medication_due", {})
         await _live(world, _reachy(text), _sound())
-        await _step(world, relay, 0.8)
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS)
         await backstop._end(world, running)
         assert bool(world.robot.json("flush")) is cut and bool(_corrections(world)) is cut
         assert world.db.turns[-1]["metrics"]["live"]["cut"] is cut

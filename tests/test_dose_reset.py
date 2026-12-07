@@ -28,6 +28,8 @@ from app.services import consent_service, dose_reset, outbox, reachy_tasks
 from app.services.intake_detection import IntakeDetectionService
 from app.services.line_service import LineService
 from app.services.monitor_service import registry
+from app.services import dose_state
+import dose_facts
 
 NOW = datetime(2026, 11, 24, 4, 5, tzinfo=timezone.utc)  # Nov 24, 12:05 Taipei
 OPEN = ("queued", "leased", "searching", "in_progress")
@@ -82,6 +84,13 @@ class Connection:
 
     async def fetch(self, sql, *args):
         self.calls.append((sql, args))
+        if sql.startswith("UPDATE intake SET intake_stats"):
+            assert self.in_transaction
+            assert not any(name in sql for name in ("notify_stats", "reminder_sent", "missed_reminders_sent"))
+            assert ", WHERE" not in sql
+            if self.fail_update:
+                raise RuntimeError("failed write")
+            return dose_facts.move(sql, args, {r["intk_id"]: r for r in self.doses})
         if sql == dose_reset.TASKS_SQL:
             assert self.in_transaction and "cardinality(intk_ids) > 0" in sql and "FOR UPDATE" in sql
             return [r for r in self.tasks if r["u_id"] == args[0] and r["status"] in OPEN and r["intk_ids"]]
@@ -116,24 +125,17 @@ class Connection:
             assert args[:2] == (7, 10)
             self.stock += Decimal(1) if args[2] is None else args[2]
         elif sql.startswith("UPDATE dose_confirmation"):
-            row = next(r for r in self.confirmations if r["confirmation_id"] == args[1])
-            row.update(resolution="expired", resolved_at=args[2], resolved_by=None)
+            row = next(r for r in self.confirmations if r["confirmation_id"] == args[0])
+            row.update(resolution=args[1], resolved_at=args[3], resolved_by=args[2])
+        elif sql.startswith("UPDATE notification_outbox SET status='cancelled'"):
+            assert any(r["confirmation_id"] == args[0] for r in self.confirmations)
+            assert "last_error='confirmation_closed'" in sql
         elif sql.startswith("UPDATE monitor_event"):
             for row in self.events:
                 if row["u_id"] == args[0] and row["intk_id"] in args[1] and row["outcome"] == "taken":
                     row.update(outcome="rejected", corrected_at=args[2])
-        elif sql.startswith("UPDATE intake"):
-            assert not any(name in sql for name in ("notify_stats", "reminder_sent", "missed_reminders_sent"))
-            assert ", WHERE" not in sql
-            if self.fail_update:
-                raise RuntimeError("failed write")
-            for row in self.doses:
-                if row["u_id"] == args[0] and row["intk_id"] in args[1]:
-                    row.update(intake_stats="pending", actual_intake_time=None, units_taken=None,
-                               detection_confidence=None, detection_method=None, emot_id=None,
-                               taken_notified=False)
         else:
-            raise AssertionError(sql)  # No INSERT/notification/outbox/supply writes are allowed.
+            raise AssertionError(sql)  # No new notifications or supply writes are allowed.
 
 
 class Pool:
@@ -376,8 +378,10 @@ def test_dismissed_notifications_are_not_filtered_by_missed_job():
     # SELECT nor final missed UPDATE may filter it out of reminders/family alerts.
     source = inspect.getsource(missed_dose_job.check_missed_doses)
     assert not re.search(r"(?:\w+\.)?notify_stats\s+(?:IS|IN|NOT|=|!|<|>)", source.replace("notify_stats = 'sent'", ""), re.I)
-    assert source.count("notify_stats") == 1
-    assert "SET intake_stats = 'missed', notify_stats = 'sent'" in source
+    assert source.count("notify_stats") == 0
+    assert 'dose_state.move(conn, u_id, due_ids, "missed"' in source
+    assert dose_state.MOVES["missed"][2] == "notify_stats = 'sent'"
+    assert "notify_stats" not in inspect.getsource(dose_state.move)
 
 
 def test_endpoint_uses_authenticated_owner_and_consent(env, monkeypatch):

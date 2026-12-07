@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { getFaceToken } from '../lib/face-auth';
+import { getFaceAuthHeaders } from '../lib/face-auth';
 import DoseVideoCard from '../components/DoseVideoCard';
 import {
   Users,
@@ -42,8 +42,7 @@ interface FamilyContact {
 }
 
 function getAuthHeaders(): Record<string, string> {
-  const token = getFaceToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return getFaceAuthHeaders();
 }
 
 function getInitials(name: string): string {

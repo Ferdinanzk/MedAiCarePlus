@@ -16,21 +16,23 @@ from zoneinfo import ZoneInfo
 from app import config
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import ai_settings, consent_service, dose_safety, line_pause, ocr_parsing, outbox, schedule
+from app.services import ai_settings, consent_service, dose_safety, line_pause, ocr_parsing, outbox, schedule, visits
 
 log = logging.getLogger(__name__)
 
 LEASE_SECONDS = 60
 OFFLINE_AFTER_SECONDS = 60
 OFFLINE_NOTICE_WINDOW_SECONDS = 6 * 3600
-OPEN_STATUSES = ("queued", "leased", "searching", "in_progress")
+HELD_STATUSES = ("leased", "searching", "in_progress")
+HELD_SQL = "(" + ",".join(f"'{status}'" for status in HELD_STATUSES) + ")"
+OPEN_STATUSES = ("queued",) + HELD_STATUSES
 TERMINAL_STATUSES = ("completed", "not_found", "aborted")
 TRANSITIONS = {
     "leased": {"searching", "aborted"},
     "searching": {"in_progress", "not_found", "aborted"},
     "in_progress": {"completed", "not_found", "aborted"},
 }
-_OPEN_SQL = "('queued','leased','searching','in_progress')"
+_OPEN_SQL = "(" + ",".join(f"'{status}'" for status in OPEN_STATUSES) + ")"
 _MEAL_WAITING_SQL = "('queued','leased','searching')"   # a meal retry that has not reached the patient yet
 _MEAL_WITH_PATIENT_SQL = "('in_progress')"               # Reachy is with the patient for it
 # The robot's latest heartbeat did not say a companion session runs for this very meal retry (alias meal):
@@ -178,9 +180,8 @@ BEFORE_MEAL_WORDS = ("空腹", "飯前", "餐前")
 # Quick fix 5: only while the patient's switch on the Reachy card is on ("user".reachy_meal_retry, off by default).
 # 30 Nov 2026: absent-patient demo retries also use not_before. Their demo_search
 # marker separates them from meal retries, so the meal switch cannot cancel them.
-MEAL_RETRY_MINUTES = 20
-MEAL_RETRY_LIMIT = 3
-MANUAL_TASK_MIN_MINUTES = 15   # a manual task ('Use Reachy', 'Talk to Reachy now') stays open at least this long
+MEAL_RETRY_MINUTES, MEAL_RETRY_LIMIT = visits.MEAL_RETRY_MINUTES, visits.MEAL_RETRY_LIMIT
+MANUAL_TASK_MIN_MINUTES = visits.VISITS["not_eaten"].useful   # also when a waiting one is moved
 
 
 def after_meal(schedule_time, instructions: str | None, dose_time: datetime | None) -> bool:
@@ -215,8 +216,10 @@ async def task_payload(conn, task) -> dict:
     from app.services import memory   # here, not at the top, as voice_lines below
     search = _detail(task).get("demo_search") or {}
     timing = {}
-    if search.get("active"):
-        # The status response and restart payload use the same persisted visit clock (30 Nov 2026).
+    if search.get("active") and task["status"] != "in_progress":
+        # The status response and restart payload use the same persisted visit clock (30 Nov 2026). Not once the
+        # patient was found (5 Dec 2026): a robot app restarted mid-visit took the old clock for a search that was
+        # over, and said it could not find the patient in front of it.
         timing = {"search_seconds": search.get("search_seconds", 30),
                   "search_elapsed_seconds": max(0, (datetime.now(timezone.utc) -
                       datetime.fromisoformat(search["started_at"])).total_seconds())}
@@ -240,11 +243,13 @@ async def task_payload(conn, task) -> dict:
         "live": bool(config.LIVE_VOICE_TEST and head and head["paired"] and checkin
                      and ai_settings.live_target() is not None),
         # The wake call (services/wake.py): the robot woke for its name, so it goes straight to the chat (no search,
-        # no greeting of its own: the server's opening is wake_ack). Only on such a task.
+        # no greeting of its own: the server chooses ack or wake_ack). Only on such a task.
         **({"wake": True} if is_wake(task) else {}),
         **({"handoff": "chat"} if await _task_handoff(conn, task) else {}),
         **({"demo_search": _detail(task)["demo_search"]} if _detail(task).get("demo_search") else {}),
         **({"medicine_wake": True} if _detail(task).get("demo_resume") else {}),
+        # Family said "not taken" before this visit: the robot tells the patient so, once it sees them.
+        **({"family_said_no": True} if _detail(task).get("family_said_no") else {}),
         "doses": [{
             "intk_id": d["intk_id"], "med_id": d["med_id"], "med_name": d["med_name"],
             "pill_description": d["pill_description"], "dose_form": d["dose_form"],
@@ -280,18 +285,6 @@ async def enqueue_family_call(conn, u_id: int, call: dict, seconds: float) -> st
     return task_id
 
 
-async def manual_expires_at(conn, u_id: int, slot_time, start) -> datetime:
-    """When a manual task for the slot at slot_time, open from `start`, expires: at the end of the slot's missed window
-    (remind_after_minutes x (remind_after_retries + 1) after it) or MANUAL_TASK_MIN_MINUTES after `start`, whichever
-    is later."""
-    settings_row = await conn.fetchrow(
-        "SELECT COALESCE(remind_after_minutes, 10) AS after, COALESCE(remind_after_retries, 3) AS retries "
-        "FROM notification_settings WHERE u_id = $1", u_id)
-    after, retries = (settings_row["after"], settings_row["retries"]) if settings_row else (10, 3)
-    return max(slot_time + timedelta(minutes=after * (retries + 1)),
-               start + timedelta(minutes=MANUAL_TASK_MIN_MINUTES))
-
-
 async def _enqueue(conn, u_id: int, slot_time, intk_ids: list[int], reason: str, expires_at,
                    at=None, not_before=None, detail: dict | None = None) -> str | None:
     """Open (or re-arm a queued) task for this slot inside the caller's transaction.
@@ -301,13 +294,17 @@ async def _enqueue(conn, u_id: int, slot_time, intk_ids: list[int], reason: str,
     is never re-armed or reset; a missed_retry for a slot whose task is held
     in_progress (a companion session after a dose was left pending) marks it
     retry_due, so task_due brings the dose up and set_status queues the retry
-    once that task is over. Raises a schedule.DoseRefused when overdose
+    once that task is over. Both queued doses and retry_due doses merge in ascending
+    intk_id order (stable without another intake lookup), without duplicates. Repeated
+    retries keep the later expiry and any family's "not taken" flag.
+    Raises a schedule.DoseRefused when overdose
     protection refuses a listed dose (dose_safety.check, judged at `at`, default
     now): the robot must never start a dose hours early, a second dose, or a
     missed one. Callers that picked the doses at a moment of their own pass it.
     A meal retry passes not_before (_queue_meal_retry): stored with the task, the lease waits for it.
     `detail` (the wake call's, services/wake.detail) goes on a task this call inserts, never on one it re-arms or
-    finds held: such a task was made for something else.
+    finds held: such a task was made for something else. Only family's "not taken" (family_said_no) joins one: it is
+    about the doses, whatever the visit was queued for.
     """
     if (reason not in ("upcoming", "missed_retry", "manual", "checkin", "family_call")
             or (not intk_ids and reason not in ("checkin", "family_call"))):
@@ -317,7 +314,7 @@ async def _enqueue(conn, u_id: int, slot_time, intk_ids: list[int], reason: str,
     if device is None:
         return None
     state = await consent_service.fetch_state(conn, u_id)
-    if not (consent_service.is_current(state, "core") and consent_service.is_current(state, "robot_camera")):
+    if not consent_service.robot_consent_current(state):
         return None
     if intk_ids:
         await dose_safety.check(conn, u_id, list(intk_ids), at=at)
@@ -331,21 +328,29 @@ async def _enqueue(conn, u_id: int, slot_time, intk_ids: list[int], reason: str,
                 "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || $2::jsonb WHERE task_id = $1::uuid",
                 str(task_id), json.dumps(detail, ensure_ascii=False))
         return str(task_id)
+    family_said_no = bool((detail or {}).get("family_said_no"))
     task_id = await conn.fetchval(
-        "UPDATE reachy_task SET attempt = attempt + 1, expires_at = GREATEST(expires_at, $3) "
-        "WHERE u_id = $1 AND slot_time = $2 AND status = 'queued' RETURNING task_id",
-        u_id, slot_time, expires_at)
+        "UPDATE reachy_task SET attempt = attempt + 1, expires_at = GREATEST(expires_at, $3), "
+        "intk_ids = ARRAY(SELECT DISTINCT id FROM unnest(intk_ids || $5::int[]) AS doses(id) ORDER BY id), "
+        "detail = CASE WHEN $4::boolean THEN COALESCE(detail, '{}'::jsonb) || '{\"family_said_no\": true}'::jsonb "
+        "ELSE detail END WHERE u_id = $1 AND slot_time = $2 AND status = 'queued' RETURNING task_id",
+        u_id, slot_time, expires_at, family_said_no, list(intk_ids))
     if task_id is None:
         task_id = await conn.fetchval(
             "SELECT task_id FROM reachy_task WHERE u_id = $1 AND slot_time = $2 "
-            "AND status IN ('leased','searching','in_progress')",
+            f"AND status IN {HELD_SQL}",
             u_id, slot_time)
         if task_id is not None and reason == "missed_retry":
             await conn.execute(
                 "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || jsonb_build_object('retry_due', "
-                "jsonb_build_object('intk_ids', $2::int[], 'expires_at', $3::text)) "
+                "jsonb_build_object('intk_ids', ARRAY(SELECT DISTINCT id FROM unnest(ARRAY("
+                "SELECT value::int FROM jsonb_array_elements_text(detail->'retry_due'->'intk_ids')) "
+                "|| $2::int[]) AS doses(id) ORDER BY id), "
+                "'expires_at', GREATEST((detail->'retry_due'->>'expires_at')::timestamptz, "
+                "$3::text::timestamptz)::text, 'family_said_no', "
+                "COALESCE((detail->'retry_due'->>'family_said_no')::boolean, FALSE) OR $4::boolean)) "
                 "WHERE task_id = $1::uuid AND status = 'in_progress'",
-                str(task_id), list(intk_ids), _iso(expires_at))
+                str(task_id), list(intk_ids), _iso(expires_at), family_said_no)
     return str(task_id) if task_id is not None else None
 
 
@@ -480,7 +485,7 @@ async def current_task(u_id: int, device_id: str) -> dict | None:
     async with get_pool().acquire() as conn:
         task = await conn.fetchrow(
             "SELECT * FROM reachy_task WHERE u_id = $1 AND lease_owner = $2::uuid "
-            "AND status IN ('leased','searching','in_progress') ORDER BY slot_time LIMIT 1",
+            f"AND status IN {HELD_SQL} ORDER BY slot_time LIMIT 1",
             u_id, device_id)
         return await task_payload(conn, task) if task else None
 
@@ -514,6 +519,8 @@ async def set_status(u_id: int, device_id: str, task_id: str, status: str, detai
                 f"UPDATE reachy_task SET status = $2, detail = {new_detail}, "
                 "finished_at = NOW(), lease_until = NULL WHERE task_id = $1::uuid RETURNING *",
                 task_id, status, detail_json)
+            from app.services import family_retry_alert
+            await family_retry_alert.enqueue(conn, task, detail)
             await _queue_retry_due(conn, held, detail)
             if status == "completed":
                 await _queue_meal_retry(conn, task, detail)
@@ -575,7 +582,8 @@ async def _queue_retry_due(conn, held, ended: dict | None) -> None:
         return
     try:
         async with conn.transaction():
-            await enqueue_reachy_task(conn, held["u_id"], held["slot_time"], still_open, "missed_retry", expires_at)
+            await visits.send(conn, held["u_id"], "after_chat", still_open, slot=held["slot_time"], until=expires_at,
+                              detail={"family_said_no": True} if retry.get("family_said_no") else None)
     except schedule.DoseRefused as refused:
         log.info("no robot retry for the %s slot of patient %s after its task ended: dose %s refused (%s)",
                  slot_label(held["slot_time"]), held["u_id"], refused.intk_id, refused.detail)
@@ -584,15 +592,14 @@ async def _queue_retry_due(conn, held, ended: dict | None) -> None:
 async def _queue_meal_retry(conn, task, ended: dict | None) -> None:
     """Quick fix 4: the robot reported the task completed and its outcomes give doses meal_not_eaten (Reachy said
     「等您吃過飯，我再來陪您吃藥。」 and rests). One meal retry is queued for those doses still open, inside the caller's
-    transaction and a savepoint: reason missed_retry (lease and payload treat every dose reason alike; the robot's
-    own fallback opening is then the reminder clip), its slot_time and its stored not_before MEAL_RETRY_MINUTES from
-    now, and it expires like a manual task from that time (manual_expires_at). Its own slot_time keeps it apart from
+    transaction and a savepoint (visits.VISITS, not_eaten: when it goes and how long it stays useful; its reason
+    missed_retry makes the robot's own fallback opening the reminder clip). Its own slot_time keeps it apart from
     the slot's task, so neither the missed-dose job's retries nor _queue_retry_due for the slot's other doses ever
     re-arm it. Left out: a dose another open meal retry already waits for, a dose with MEAL_RETRY_LIMIT meal retries
     already (counted from the stored tasks), and one overdose protection would refuse at that time (one that will
     have expired: the missed-dose job handles it at once). A queued meal retry that already waits for such a dose
     ('Use Reachy' pressed meanwhile, and "not yet" again) comes MEAL_RETRY_MINUTES after this answer instead (review
-    of quick fix 4), with its expiry moved as manual_expires_at would set it from then; its slot_time stays, so two
+    of quick fix 4), with its expiry moved to at least MANUAL_TASK_MIN_MINUTES from then; its slot_time stays, so two
     retries moved at once never meet in the one-open-task-per-slot index. Quick fix 5: all of this only while the
     patient's switch is on at this report ("user".reachy_meal_retry); off, nothing is queued or moved, so nothing
     holds the doses and the missed-dose job handles them as before quick fix 4."""
@@ -613,7 +620,8 @@ async def _queue_meal_retry(conn, task, ended: dict | None) -> None:
         f"{_meal_retry_sql('i', _OPEN_SQL)} AS waiting FROM intake i WHERE i.u_id = $1 AND i.intk_id = ANY($2::int[]) "
         "AND i.intake_stats IN ('pending','missed') ORDER BY i.intk_id", task["u_id"], not_eaten)
         if row["waiting"] or row["meal_retries"] < MEAL_RETRY_LIMIT]
-    not_before = schedule.current_time() + timedelta(minutes=MEAL_RETRY_MINUTES)
+    now = schedule.current_time()
+    not_before = visits.goes_at("not_eaten", now)
     allowed = set(await dose_safety.allowed(conn, task["u_id"], [row["intk_id"] for row in rows], at=not_before)
                   if rows else ())
     waiting = [row["intk_id"] for row in rows if row["waiting"] and row["intk_id"] in allowed]
@@ -631,11 +639,9 @@ async def _queue_meal_retry(conn, task, ended: dict | None) -> None:
         return
     from app.jobs.missed_dose_job import _slot_key   # here, not at the top: that job imports this module
     slot = _slot_key(min(row["intake_time_stamp"] for row in rows))
-    expires_at = await manual_expires_at(conn, task["u_id"], slot, not_before)
     try:
         async with conn.transaction():
-            await enqueue_reachy_task(conn, task["u_id"], not_before, [row["intk_id"] for row in rows],
-                                      "missed_retry", expires_at, at=not_before, not_before=not_before)
+            await visits.send(conn, task["u_id"], "not_eaten", [row["intk_id"] for row in rows], now=now, slot=slot)
     except schedule.DoseRefused as refused:
         log.info("no meal retry for the %s slot of patient %s: dose %s refused (%s)", slot_label(slot), task["u_id"],
                  refused.intk_id, refused.detail)
@@ -658,7 +664,7 @@ async def cancel_meal_retries(conn, u_id: int) -> None:
 async def extend_leases(conn, device_id: str) -> None:
     await conn.execute(
         f"UPDATE reachy_task SET lease_until = NOW() + INTERVAL '{LEASE_SECONDS} seconds' "
-        "WHERE lease_owner = $1::uuid AND status IN ('leased','searching','in_progress')",
+        f"WHERE lease_owner = $1::uuid AND status IN {HELD_SQL}",
         device_id)
 
 
@@ -726,11 +732,14 @@ async def maintenance(now=None) -> None:
         await conn.execute(
             "UPDATE reachy_task SET status = 'aborted', finished_at = $1, lease_until = NULL, "
             "detail = COALESCE(detail, '{}'::jsonb) || jsonb_build_object('reason', 'wake_lease_lost') "
-            "WHERE status IN ('leased','searching','in_progress') AND lease_until < $1 AND detail->>'wake' = 'true'",
+            f"WHERE status IN {HELD_SQL} AND lease_until < $1 AND detail->>'wake' = 'true'",
             now)
         await conn.execute(
-            "UPDATE reachy_task SET status = 'queued', lease_owner = NULL, lease_until = NULL "
-            "WHERE status IN ('leased','searching','in_progress') AND lease_until < $1 "
+            # The next search has its own time (demo_medicine.begin_search): a Wi-Fi drop must not use it up.
+            "UPDATE reachy_task SET status = 'queued', lease_owner = NULL, lease_until = NULL, "
+            "detail = CASE WHEN detail->'demo_search' ? 'active' "
+            "THEN jsonb_set(detail, '{demo_search,active}', 'false') ELSE detail END "
+            f"WHERE status IN {HELD_SQL} AND lease_until < $1 "
             "AND (detail->>'wake') IS DISTINCT FROM 'true'",
             now)
         # A meal retry whose doses were all taken, sent to family or skipped while it waited is cancelled (quick fix
@@ -768,7 +777,7 @@ async def abort_open_tasks(conn, u_id: int, reason: str) -> None:
     await conn.execute(
         "UPDATE reachy_task SET status = 'aborted', finished_at = NOW(), lease_until = NULL, "
         "detail = COALESCE(detail, '{}'::jsonb) || jsonb_build_object('reason', $2::text) "
-        "WHERE u_id = $1 AND status IN ('queued','leased','searching','in_progress')", u_id, reason)
+        f"WHERE u_id = $1 AND status IN {_OPEN_SQL}", u_id, reason)
 
 
 async def revoke_devices(conn, u_id: int, reason: str) -> None:

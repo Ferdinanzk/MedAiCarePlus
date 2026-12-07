@@ -1,6 +1,14 @@
 import { call } from './reachy-api';
 
-export type MemoryKind = 'name' | 'person' | 'like' | 'routine' | 'event';
+export const MEMORY_KINDS = ['name', 'event', 'person', 'like', 'routine'] as const;
+export type MemoryKind = typeof MEMORY_KINDS[number];
+
+export const noteDay = (value?: string | null) => {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+};
 
 export interface MemoryFact {
   kind: MemoryKind;

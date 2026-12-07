@@ -21,11 +21,13 @@ import logging
 
 from app import config
 from app.database import get_pool
-from app.services import consent_service, conversation, memory, outbox
+from app.services import consent_service, conversation, emotion_alert, memory
 
 log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
+UNFINISHED_SQL = ("(after_chat_state = 'pending' OR (after_chat_state = 'failed' "
+                  "AND after_chat_attempts < $1))")
 RETRY_DAYS = 2   # the sweep retries a chat this long after its end; end_stale then ends it
 MIN_PATIENT_TURNS, MIN_PATIENT_CHARS = 2, 15
 ANALYSIS_SCOPES = ("core", "cloud_voice", "conversation_analysis")   # needed for any post-chat model call
@@ -141,24 +143,15 @@ _NOTIFY_INCOMPLETE = "INSERT INTO notification (u_id, category, type, message) V
 
 async def _notify_sad_mood(conn, u_id: int, conversation_id: str, name: str, language: str) -> int:
     """Tell opted-in, verified caregivers when a completed check-in is classified as sad."""
-    enabled = await conn.fetchval(
-        "SELECT notify_family_on_bad_mood FROM notification_settings WHERE u_id = $1", u_id)
-    if enabled is False:
-        return 0
     if language == "zh-TW":
         text = (f"情緒關懷提醒：{name} 在最近一次與 Reachy 的對話後，情緒被標記為難過。請找時間關心一下。\n"
                 f"Mood check-in: {name} was marked as sad after a recent conversation with Reachy. Please check in when you can.")
     else:
         text = (f"Mood check-in: {name} was marked as sad after a recent conversation with Reachy. "
                 "Please check in when you can.")
-    queued = await outbox.enqueue_to_contacts(
-        conn, u_id, kind="emotion_alert", priority=2, messages=[{"type": "text", "text": text}],
-        dedupe_prefix=f"conversation_sad:{conversation_id}", contact_flag="notify_emotion")
-    if queued:
-        await conn.execute(
-            "INSERT INTO notification (u_id, category, type, message) VALUES ($1, 'family', 'emotion_alert', $2)",
-            u_id, f"Sad check-in mood alert queued for {queued} caregiver(s)")
-    return queued
+    return await emotion_alert.send(
+        conn, u_id, text=text, dedupe_prefix=f"conversation_sad:{conversation_id}",
+        notification_text="Sad check-in mood alert queued for {queued} caregiver(s)")
 
 
 async def _close_unfinished(conn, conversation_id: str, u_id: int) -> str | None:
@@ -187,7 +180,7 @@ async def end_stale(conn) -> int:
     async with conn.transaction():
         rows = await conn.fetch(
             f"UPDATE conversation SET {_END_UNFINISHED}, after_chat_attempts = GREATEST(after_chat_attempts, $1) "
-            "WHERE (after_chat_state = 'pending' OR (after_chat_state = 'failed' AND after_chat_attempts < $1)) "
+            f"WHERE {UNFINISHED_SQL} "
             "AND ended_at <= NOW() - make_interval(days => $2) AND NOT (conversation_id::text = ANY($3::text[])) "
             "RETURNING conversation_id, u_id, after_chat_state", MAX_ATTEMPTS, RETRY_DAYS, sorted(_running))
         for row in rows:
@@ -268,7 +261,8 @@ async def _process(conversation_id: str, u_id: int) -> str | None:
             summary, mood, risk, raw, reason = await memory.after_chat_call(history, language, known, today)
         else:
             info: dict = {}
-            summary, mood, risk = await conversation.summarize(history, language, info)
+            summary, mood, risk = await conversation.summarize(
+                history, language, info, memory_off=not _memory_was_on(state, chat["started_at"]))
             reason = info.get("reason") or ("ok" if summary else "empty")
     except Exception:
         log.exception("after-chat model call failed for %s", conversation_id)

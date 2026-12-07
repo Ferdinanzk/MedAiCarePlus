@@ -4,10 +4,10 @@ import { Pill, Smile, TrendingUp, Calendar, Flame, Loader2, ChevronLeft, Chevron
 import DoseEmotionChip from '../components/DoseEmotionChip';
 import TakenDoseDetails from '../components/TakenDoseDetails';
 import type { DoseEmotion } from '../lib/dose-emotion';
+import { getFaceAuthHeaders } from '../lib/face-auth';
 
 function getAuthHeaders(): Record<string, string> {
-  const token = localStorage.getItem('face_auth_token');
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return getFaceAuthHeaders();
 }
 
 type Tab = 'medications' | 'emotions' | 'adherence';

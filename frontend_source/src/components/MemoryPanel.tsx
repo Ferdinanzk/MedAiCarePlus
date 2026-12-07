@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Brain, Loader2, Pencil, Plus, Trash2 } from 'lucide-react';
-import { addMemory, deleteMemoryFact, fetchMemory, updateMemory, type MemoryFact, type MemoryGraphData, type MemoryKind } from '../lib/memory-api';
+import { MEMORY_KINDS, noteDay, addMemory, deleteMemoryFact, fetchMemory, updateMemory, type MemoryFact, type MemoryGraphData, type MemoryKind } from '../lib/memory-api';
 import MemoryGraph from './MemoryGraph';
 
-const ORDER: MemoryKind[] = ['name', 'event', 'person', 'like', 'routine'];
+const ORDER: readonly MemoryKind[] = MEMORY_KINDS;
 const ERRORS: Record<string, string> = { invalid_fact: 'memory.invalid', memory_consent_required: 'memory.consentRequired' };
 
 const localDay = (value?: string | null) => {
@@ -12,13 +12,6 @@ const localDay = (value?: string | null) => {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return null;
   return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-};
-
-const localMonthDay = (value?: string | null) => {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  return `${date.getMonth() + 1}/${date.getDate()}`;
 };
 
 export default function MemoryPanel() {
@@ -119,10 +112,10 @@ export default function MemoryPanel() {
                   <div className="flex-1 min-w-0">
                     <p className="text-base text-gray-900 dark:text-gray-100 break-words">{fact.text}</p>
                     {fact.last_said_at && <p className="text-base text-gray-600 dark:text-gray-300 mt-1">
-                      {t('memory.saidOn', { date: localMonthDay(fact.last_said_at) })}
+                      {t('memory.saidOn', { date: noteDay(fact.last_said_at) })}
                       {fact.mentions && fact.mentions > 1 ? ` · ${t('memory.mentions', { count: fact.mentions })}` : ''}
                       {fact.first_said_at && localDay(fact.first_said_at) !== localDay(fact.last_said_at)
-                        ? ` · ${t('memory.firstSaid', { date: localMonthDay(fact.first_said_at) })}` : ''}
+                        ? ` · ${t('memory.firstSaid', { date: noteDay(fact.first_said_at) })}` : ''}
                     </p>}
                     <p className="text-base text-gray-600 dark:text-gray-300 mt-1">
                       {fact.event_date && <span className="mr-2">{fact.event_date}</span>}

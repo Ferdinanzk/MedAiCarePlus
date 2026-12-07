@@ -37,6 +37,7 @@ import math
 import re
 
 from app.services.conversation import _traditional
+from app.services.phrase_match import compile_english_phrase
 
 AFFECTS = ("sad", "worried", "happy")
 POSTURE = {"sad": "concern", "worried": "concern", "happy": "joy"}
@@ -104,8 +105,7 @@ _LATIN = re.compile(r"[a-z]")
 
 
 def _english(word: str) -> re.Pattern:
-    words = [re.escape(part) for part in re.split(r"[\s\-]+", word.replace("'", ""))]
-    return re.compile(r"(?<![a-z])" + r"[\s\-]*".join(words) + r"(?![a-z])")
+    return compile_english_phrase(word)
 
 
 _CHINESE = {kind: [w for w in words if not _LATIN.search(w)] for kind, words in WORDS.items()}

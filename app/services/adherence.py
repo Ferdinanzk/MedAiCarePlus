@@ -14,11 +14,17 @@ STREAK_LOOKBACK_DAYS = 366
 STATUSES = ("taken", "missed", "skipped", "awaiting", "overdue")
 
 
+def due_dose_sql(alias="i", until="$4", grace_cutoff="$6", *, indent="  ") -> str:
+    """Due-dose filter; arguments are trusted SQL fragments, indent preserves caller formatting."""
+    return (f"AND {alias}.intake_time_stamp <= {until}\n"
+            f"{indent}AND ({alias}.intake_stats <> 'pending' OR {alias}.intake_time_stamp <= {grace_cutoff})")
+
+
 async def daily_counts(conn, u_id: int, start: datetime.datetime, end: datetime.datetime,
                        now: datetime.datetime) -> list[dict]:
     """Per local day in [start, end): counts of due doses by outcome."""
     rows = await conn.fetch(
-        """
+        f"""
         SELECT (i.intake_time_stamp AT TIME ZONE $5)::date AS day,
                COUNT(*) FILTER (WHERE i.intake_stats = 'taken')                AS taken,
                COUNT(*) FILTER (WHERE i.intake_stats = 'missed')               AS missed,
@@ -28,8 +34,7 @@ async def daily_counts(conn, u_id: int, start: datetime.datetime, end: datetime.
         FROM intake i
         WHERE i.u_id = $1
           AND i.intake_time_stamp >= $2 AND i.intake_time_stamp < $3
-          AND i.intake_time_stamp <= $4
-          AND (i.intake_stats <> 'pending' OR i.intake_time_stamp <= $6)
+          {due_dose_sql(indent="          ")}
         GROUP BY day
         ORDER BY day
         """,

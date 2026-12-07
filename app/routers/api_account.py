@@ -12,10 +12,10 @@ from itsdangerous import BadSignature
 from pydantic import BaseModel
 
 from app.database import get_pool
-from app.dependencies import get_current_user, _face_signer
+from app.dependencies import get_current_user
 from app.routers.api_auth import _verify_password
 from app.routers import api_face
-from app.services import deletion_ledger, face_vectors
+from app.services import deletion_ledger, face_vectors, session_tokens
 
 router = APIRouter(prefix="/api/account", tags=["account"])
 logger = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ async def delete_account(payload: DeletePayload, request: Request,
                 authenticated = False
                 if scheme.lower() == "bearer" and token:
                     try:
-                        data = _face_signer.loads(token, max_age=600)
+                        data = session_tokens.load(token, max_age=600)
                         authenticated = isinstance(data, dict) and data.get("u_id") == u_id
                     except BadSignature:
                         pass

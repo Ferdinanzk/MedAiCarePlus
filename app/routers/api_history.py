@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from app.config import MEDCARE_TIMEZONE
-from app.dependencies import get_consented_user
+from app.dependencies import get_consented_user, resolve_u_id as _get_u_id
 from app.database import get_pool
 from app.jobs.taken_confirmation_job import assessment
 from app.services import adherence, dose_emotion, dose_report, insights
@@ -13,17 +13,6 @@ router = APIRouter(prefix="/api/history", tags=["history-api"])
 _TZ = ZoneInfo(MEDCARE_TIMEZONE)
 DEFAULT_SUMMARY_DAYS = 30
 INSIGHT_DAYS = (7, 180)   # the range the Insights area may ask for, in days back from today
-
-
-async def _get_u_id(user: dict) -> int | None:
-    if "u_id" in user:
-        return user["u_id"]
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval(
-            'SELECT u_id FROM "user" WHERE supabase_id = $1 AND user_active = TRUE',
-            user.get("sub"),
-        )
 
 
 def _local_midnight(day: datetime.date) -> datetime.datetime:

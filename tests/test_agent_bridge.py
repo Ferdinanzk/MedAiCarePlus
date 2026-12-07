@@ -431,3 +431,21 @@ def test_a_refused_applause_note_stops_the_tools():
         return c.delegation_rejected
 
     assert asyncio.run(run()) is True
+
+
+@pytest.mark.parametrize("answer", [
+    {"available": True, "notes": [{"text": "Likes tea", "said_on": "11/18"}]},
+    {"available": False, "reason": "memory_off", "tell_patient": "The memory switch is off."},
+])
+def test_get_patient_memory_output_passes_through_unchanged(answer):
+    async def run():
+        socket = FakeSocket(starts_only)
+        expected = {"ok": True, "tool": "get_patient_memory", "result": answer}
+        c = client(socket, Registry({"get_patient_memory": expected}))
+        await c.start()
+        socket.push(call_event("get_patient_memory", '{"query": "tea"}'))
+        await settle(socket, "response.create")
+        await c.close()
+        output = next(e for e in socket.sent if e["type"] == "response.item.create")
+        assert json.loads(output["item"]["output"]) == expected
+    asyncio.run(run())

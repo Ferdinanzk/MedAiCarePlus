@@ -29,12 +29,12 @@ from urllib.parse import parse_qsl
 
 from pydantic import ValidationError
 
-from app.config import APP_LINK_URL, LINE_PHOTO_SESSION_HOURS, OCR_GEMINI_IMAGE_BUDGET, OLLAMA_TIMEOUT, SECRET_KEY
+from app.config import APP_LINK_URL, LINE_PHOTO_SESSION_HOURS, SECRET_KEY
 from app.database import get_pool
 from app.routers.api_medications import MedicationPayload, RenewError, insert_medication, renew_medication
 from app.services import consent_service, memory, outbox, scan_rules
 from app.services.line_service import LineService
-from app.services.ocr_service import OCRService, OCRServiceError
+from app.services.ocr_service import OCRService, OCRServiceError, read_image
 
 log = logging.getLogger(__name__)
 
@@ -413,9 +413,8 @@ async def _process(draft_id: str, u_id: int, sender: str, message_id: str, reply
         return await fail("download_failed", "download_failed", BUSY_TEXT)
 
     svc = OCRService.get_instance()
-    timeout = OCR_GEMINI_IMAGE_BUDGET if svc.gemini_api_key else OLLAMA_TIMEOUT
     try:
-        result = await asyncio.wait_for(asyncio.to_thread(svc.process_image, photo), timeout)
+        result = await read_image(svc, photo)
     except OCRServiceError as exc:
         if exc.code in UNREADABLE_CODES:
             return await fail("unreadable", exc.code, UNREADABLE_TEXT)

@@ -1,4 +1,4 @@
-"""The live relay (live_session.LiveRelay) once GPT-Live has started: the opening, audio both ways, the 0.5 s hold,
+"""The live relay (live_session.LiveRelay) once GPT-Live has started: the opening, audio both ways, the 1.2 s hold,
 turns from the transcripts, the endings and the fallback to today's text chat. A fake GPT-Live plays scripted events,
 a fake robot records what it is sent, a fake clock drives every timer and a fake database keeps the rows. The start
 itself (its checks, GPT-Live's start, the conversation row) is Task 6's and is tested there: _begin replaces
@@ -338,12 +338,13 @@ def test_no_reply_audio_reaches_the_robot_before_the_hold(world):
         await _live(world, _said("今天天氣很好"))         # the patient spoke: GPT-Live's next sound is a reply
         await _live(world, _sound(QUIET), _sound(QUIET))   # GPT-Live's stream starts with silence
         assert world.robot.audio() == []
-        for index in range(4):                         # the onset, then a chunk every 0.125 s
+        for index in range(4):                         # sound continues throughout the hold
             if index:
-                await _step(world, relay, 0.125)
+                await _step(world, relay, live_session.HOLD_SECONDS / 4)
             await _live(world, _sound())
-        assert world.robot.audio() == []               # 0.375 s after the onset
-        await _step(world, relay, 0.125)               # 0.5 s: the tick lets the reply out, in order
+        assert world.robot.audio() == []               # three quarters of the hold elapsed
+        world.clock.now = relay._segment.onset + live_session.HOLD_SECONDS
+        await _step(world, relay)                      # the hold ends: released in order
         chunks = [_pcm(LOUD)] * 4
         assert world.robot.audio() == chunks
         await _live(world, _sound(QUIET))   # after the onset, everything flows as it comes
@@ -366,7 +367,7 @@ def test_after_a_pause_the_same_reply_flows_and_a_reply_to_new_words_is_held_aga
         await _step(world, relay, 1.0)
         await _live(world, _said("嗯"), _sound())     # the patient spoke: the next sound is held
         assert len(world.robot.audio()) == 2
-        await _step(world, relay, 0.5)
+        await _step(world, relay, live_session.HOLD_SECONDS)
         assert len(world.robot.audio()) == 3
         world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(world, running)
@@ -402,15 +403,15 @@ def test_transcripts_become_turns_with_their_live_timings(world):
         await _live(world, _reachy("太好了。"))
         await _step(world, relay, 0.1)
         await _live(world, _sound())                   # 1.7 s after the patient's last words
-        await _step(world, relay, 0.5)
+        await _step(world, relay, live_session.HOLD_SECONDS)
         world.robot.inbox.put_nowait({"type": "playing"})   # the robot reports its first sound
         await _settle()
         await _step(world, relay, 0.3)
         world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(world, running)
         assert world.db.rows()[2:] == [("reachy", "太好了。")]
-        assert world.db.turns[2]["metrics"] == {"live": {"first_audio_ms": 2200, "hold_ms": 500, "cut": False,
-                                                         "robot_playing_ms": 2200}}
+        assert world.db.turns[2]["metrics"] == {"live": {"first_audio_ms": 2900, "hold_ms": 1200, "cut": False,
+                                                         "robot_playing_ms": 2900}}
 
     asyncio.run(scenario())
 
@@ -547,7 +548,7 @@ def test_a_late_fragment_after_the_replys_onset_holds_nothing_more_and_keeps_the
         await _live(world, _said("很好"))                # the patient's last fragment comes after the reply's onset
         await _step(world, relay, 0.25)
         assert world.robot.audio() == []                 # 0.375 s after the onset
-        await _step(world, relay, 0.125)                 # 0.5 s: released
+        await _step(world, relay, live_session.HOLD_SECONDS - 0.375)   # released
         assert world.robot.audio() == [_pcm(LOUD)]
         world.robot.inbox.put_nowait({"type": "playing"})
         await _settle()
@@ -557,8 +558,8 @@ def test_a_late_fragment_after_the_replys_onset_holds_nothing_more_and_keeps_the
         world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(world, running)
         assert world.db.rows() == [("reachy", OPENING), ("patient", "今天天氣很好"), ("reachy", "對啊，出去走走吧。")]
-        assert world.db.turns[2]["metrics"] == {"live": {"first_audio_ms": 750, "hold_ms": 500, "cut": False,
-                                                         "robot_playing_ms": 750}}   # from the patient's 1st words
+        assert world.db.turns[2]["metrics"] == {"live": {"first_audio_ms": 1450, "hold_ms": 1200, "cut": False,
+                                                         "robot_playing_ms": 1450}}   # from the patient's 1st words
 
     asyncio.run(scenario())
 
@@ -569,7 +570,7 @@ def test_a_new_turn_after_a_pause_closes_reachys_reply_and_its_answer_is_held_ag
         await _live(world, _said("今天天氣很好"))
         await _step(world, relay, 0.25)
         await _live(world, _reachy("出去走走吧。"), _sound())
-        await _step(world, relay, 0.5)                   # released after its hold
+        await _step(world, relay, live_session.HOLD_SECONDS)   # released after its hold
         assert len(world.robot.audio()) == 1
         await _step(world, relay, 1.0)                   # the pause closes the patient's turn; the reply stays open
         assert world.db.rows()[1:] == [("patient", "今天天氣很好")]
@@ -578,7 +579,7 @@ def test_a_new_turn_after_a_pause_closes_reachys_reply_and_its_answer_is_held_ag
         await _live(world, _sound())                     # GPT-Live answers them: held again
         await _step(world, relay, 0.375)
         assert len(world.robot.audio()) == 1
-        await _step(world, relay, 0.125)
+        await _step(world, relay, live_session.HOLD_SECONDS - 0.375)
         assert len(world.robot.audio()) == 2
         world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(world, running)
@@ -605,13 +606,13 @@ def test_the_patient_talking_over_the_spoken_opening_leaves_it_whole_as_turn_1(w
                                                          "robot_playing_ms": None}}
         await _live(world, _reachy("你好呀！"), _sound())   # GPT-Live answers the patient's words: held
         assert len(world.robot.audio()) == 3
-        await _step(world, relay, 0.5)
+        await _step(world, relay, live_session.HOLD_SECONDS)
         assert len(world.robot.audio()) == 4
         await _step(world, relay, 0.5)                     # 2.25 s after 你好: the patient's turn is closed
         world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(world, running)
         assert world.db.rows() == [("reachy", "王奶奶，今天感覺怎麼樣？"), ("patient", "你好"), ("reachy", "你好呀！")]
-        assert world.db.turns[2]["metrics"]["live"]["hold_ms"] == 500
+        assert world.db.turns[2]["metrics"]["live"]["hold_ms"] == 1200
 
     asyncio.run(scenario())
 
@@ -626,10 +627,20 @@ def _ended(world, reason):
     assert world.clients[0].closes == 1
 
 
-def test_a_goodbye_ends_the_chat_1_s_after_gpt_lives_answer(world):
+@pytest.mark.parametrize("script", ["zh-tw", "zh-cn"])
+@pytest.mark.parametrize("text", [
+    "好，拜拜", "我累了，下次再聊", "好啦，我要去睡了",
+    "我不聊了", "好，我不聊了", "那我不聊了", "我先走了", "好，我先走了", "那我先這樣", "OK bye",
+    "好啦，拜拜囉", "再見囉", "我去睡覺了", "我要去睡覺了",
+])
+def test_a_goodbye_ends_the_chat_1_s_after_gpt_lives_answer(world, text, script):
+    from zhconv import convert
+
+    text = convert(text, script)
+
     async def scenario():
         relay, running = await _begin(world)
-        await _live(world, _said("好，拜拜"))
+        await _live(world, _said(text))
         await _step(world, relay, 1.6)                 # the goodbye turn is closed
         await _step(world, relay, 0.5)
         await _live(world, _sound())                   # GPT-Live answers
@@ -641,7 +652,31 @@ def test_a_goodbye_ends_the_chat_1_s_after_gpt_lives_answer(world):
         await _step(world, relay, 0.4)                 # 1 s after the end of its sound was seen
         await _over(world, running)
         _ended(world, "goodbye")
-        assert world.db.rows("patient") == [("patient", "好，拜拜")]
+        assert world.db.rows("patient") == [("patient", text)]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("script", ["zh-tw", "zh-cn"])
+@pytest.mark.parametrize("text", [
+    "我明天要去廟裡拜拜", "不用了，你陪我聊天就好",
+    "我先走了之後他才來", "我昨天去睡覺了很早", "我走了很久才到", "那時候我不聊天", "好啦，你繼續說",
+])
+def test_everyday_goodbye_words_do_not_start_live_goodbye_grace(world, text, script):
+    from zhconv import convert
+
+    text = convert(text, script)
+
+    async def scenario():
+        relay, running = await _begin(world)
+        await _live(world, _said(text))
+        await _step(world, relay, 1.6)
+        await _step(world, relay, live_session.GOODBYE_GRACE_SECONDS + 0.1)
+        assert relay._goodbye is False and relay._goodbye_end_at is None
+        assert world.robot.json("end") == []
+        world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
+        await _over(world, running)
+        _ended(world, "stopped")
 
     asyncio.run(scenario())
 

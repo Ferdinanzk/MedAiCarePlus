@@ -6,10 +6,11 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
-from app.dependencies import get_consented_user
+from app.dependencies import get_consented_user, resolve_u_id as _get_u_id
 from app.database import get_pool
 from app.config import MEDCARE_TIMEZONE
 from app.services import dose_confirmation, dose_emotion, dose_safety, scan_rules, schedule
+from app.services.scan_rules import DOSE_FORMS
 
 router = APIRouter(prefix="/api/medications", tags=["medications-api"])
 _MEDCARE_TZ = ZoneInfo(MEDCARE_TIMEZONE)
@@ -55,22 +56,6 @@ async def _clear_future_doses(conn, med_id: int, u_id: int) -> None:
         med_id,
         u_id,
     )
-
-
-async def _get_u_id(user: dict) -> int | None:
-    # Face-auth tokens carry u_id directly
-    if "u_id" in user:
-        return user["u_id"]
-    # Supabase tokens need lookup by supabase_id
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval(
-            'SELECT u_id FROM "user" WHERE supabase_id = $1 AND user_active = TRUE',
-            user.get("sub"),
-        )
-
-
-DOSE_FORMS = ("solid_oral", "liquid", "inhaler", "injection", "topical", "other")
 
 
 class MedicationPayload(BaseModel):

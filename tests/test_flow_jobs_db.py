@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.jobs import emotion_alert_job, missed_dose_job
+from app.services import after_chat, emotion_alert, reachy_tasks
 
 pytestmark = pytest.mark.skipif(os.getenv("RUN_DEMO_DB_TESTS") != "1", reason="isolated PostgreSQL check is opt-in")
 
@@ -125,7 +126,7 @@ def test_absence_waiting_for_name_call_is_silent_at_every_job_phase(monkeypatch,
                 "jsonb_build_object('demo_waiting', true, 'demo_waiting_ids', $3::int[]))",
                 uuid.uuid4(), u_id, [dose])
             robot = AsyncMock()
-            monkeypatch.setattr(missed_dose_job, "enqueue_reachy_task", robot)
+            monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", robot)
             monkeypatch.setattr(missed_dose_job, "_last_run_at", now)
             for _ in range(2):
                 await missed_dose_job.check_missed_doses()
@@ -166,4 +167,82 @@ def test_many_sad_readings_are_one_alert_per_person_in_two_hours(monkeypatch):
             await emotion_alert_job.check_negative_emotions()
             await emotion_alert_job.check_negative_emotions()
             assert await messages(conn, "emotion_alert") == ["U-family", "U-patient"]
+    asyncio.run(scenario())
+
+
+async def sad_reading(conn, u_id):
+    return await conn.fetchval(
+        "INSERT INTO emotion (u_id, emotion_type, emotion_score, time_stamp) "
+        "VALUES ($1, 'Sad', 0.9, NOW()) RETURNING emot_id", u_id)
+
+
+async def sad_chat(conn, u_id):
+    async with conn.transaction():
+        return await after_chat._notify_sad_mood(conn, u_id, str(uuid.uuid4()), "Amy", "en")
+
+
+def test_face_alert_then_sad_chat_shares_the_cooldown(monkeypatch):
+    async def scenario():
+        async with patient(monkeypatch) as (conn, u_id, _):
+            emot_id = await sad_reading(conn, u_id)
+            await emotion_alert_job.check_negative_emotions()
+            rows = await conn.fetch("SELECT dedupe_key FROM notification_outbox WHERE u_id=$1", u_id)
+            assert {r["dedupe_key"] for r in rows} == {
+                f"emotion:{u_id}:{emot_id}:U-family", f"emotion:{u_id}:{emot_id}:U-patient"}
+            await conn.execute("UPDATE notification_outbox SET created_at = NOW() - INTERVAL '10 minutes'")
+            assert await sad_chat(conn, u_id) == 0
+            assert await messages(conn, "emotion_alert") == ["U-family", "U-patient"]
+            assert await conn.fetchval(
+                "SELECT count(*) FROM notification WHERE u_id=$1 AND category='family' AND type='emotion_alert'",
+                u_id) == 1
+    asyncio.run(scenario())
+
+
+def test_sad_chats_share_two_hour_gap_then_can_alert_again(monkeypatch):
+    async def scenario():
+        async with patient(monkeypatch) as (conn, u_id, _):
+            assert await sad_chat(conn, u_id) == 1   # absent settings row defaults to enabled
+            await conn.execute("UPDATE notification_outbox SET created_at = NOW() - INTERVAL '10 minutes'")
+            assert await sad_chat(conn, u_id) == 0
+            await conn.execute("UPDATE notification_outbox SET created_at = NOW() - $1::interval",
+                               emotion_alert.EMOTION_ALERT_GAP + timedelta(seconds=1))
+            assert await sad_chat(conn, u_id) == 1
+            assert await messages(conn, "emotion_alert") == ["U-family", "U-family"]
+            assert await conn.fetchval(
+                "SELECT count(*) FROM notification WHERE u_id=$1 AND type='emotion_alert'", u_id) == 2
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["setting_off", "unverified", "opted_out", "self", "no_line"])
+@pytest.mark.parametrize("source", ["face", "chat"])
+def test_emotion_alert_family_preferences(monkeypatch, reason, source):
+    async def scenario():
+        async with patient(monkeypatch) as (conn, u_id, _):
+            if reason == "setting_off":
+                await conn.execute(
+                    "INSERT INTO notification_settings (u_id, notify_family_on_bad_mood) VALUES ($1, FALSE) "
+                    "ON CONFLICT (u_id) DO UPDATE SET notify_family_on_bad_mood=FALSE", u_id)
+            else:
+                change = {"unverified": "verified=FALSE", "opted_out": "notify_emotion=FALSE",
+                          "self": "relationship='user'", "no_line": "line_id=NULL"}[reason]
+                await conn.execute(f"UPDATE family_contacts SET {change} WHERE u_id=$1", u_id)
+            if source == "face":
+                await sad_reading(conn, u_id)
+                await emotion_alert_job.check_negative_emotions()
+                # The pre-existing patient copy is independent of family preferences.
+                assert await messages(conn, "emotion_alert") == ["U-patient"]
+            else:
+                assert await sad_chat(conn, u_id) == 0
+                assert await messages(conn, "emotion_alert") == []
+            assert await conn.fetchval(
+                "SELECT count(*) FROM notification WHERE u_id=$1 AND category='family'", u_id) == 0
+    asyncio.run(scenario())
+
+
+def test_cancelled_emotion_alert_does_not_start_a_cooldown(monkeypatch):
+    async def scenario():
+        async with patient(monkeypatch) as (conn, u_id, _):
+            assert await sad_chat(conn, u_id) == 1
+            await conn.execute("UPDATE notification_outbox SET status='cancelled' WHERE u_id=$1", u_id)
+            assert await sad_chat(conn, u_id) == 1
     asyncio.run(scenario())

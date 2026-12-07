@@ -247,7 +247,8 @@ def test_a_start_that_passes_every_check_connects_then_stores_the_chat(live):
     assert live.db.turns == [{"turn_id": 1, "conversation_id": cid, "u_id": 7, "role": "reachy", "text": OPENING,
                               "flagged": False, "metrics": None}]
     (client,) = live.world["clients"]
-    assert client.args == {"api_key": KEY, "model": "gpt-live-1", "voice": "marin", "instructions": _instructions(),
+    assert client.args == {"api_key": KEY, "model": "gpt-live-1", "voice": "marin",
+                           "instructions": _instructions(block=memory.OFF_LINE["zh-TW"]),
                            "rate": 16000}
     assert client.timeout == live_session.CONNECT_TIMEOUT == 8.0
     assert client.commentaries == [live_session.OPENING_COMMENTARY["zh-TW"] + json.dumps(OPENING, ensure_ascii=False)]
@@ -368,7 +369,7 @@ def test_without_a_name_and_in_english(live):
     robot = FakeRobot({**START, "language": "en"}, {"type": "end", "reason": "finished"})
     _run(live, robot)
     (client,) = live.world["clients"]
-    assert client.args["instructions"] == _instructions("en", name=None)
+    assert client.args["instructions"] == _instructions("en", name=None, block=memory.OFF_LINE["en"])
     assert client.commentaries == [live_session.OPENING_COMMENTARY["en"]
                                    + json.dumps(conversation.OPENING["en"], ensure_ascii=False)]
     (row,) = live.db.conversations.values()
@@ -502,3 +503,12 @@ def test_one_live_chat_per_patient(live_socket):
         again.send_json(START)
         assert again.receive_json()["type"] == "ready"
     assert len(live_socket.db.conversations) == 2 and api_device._live_chats == {}
+
+
+@pytest.mark.parametrize("language", ["zh-TW", "en"])
+@pytest.mark.parametrize("memory_on", [False, True])
+def test_memory_off_instructions_only_without_consent(live, language, memory_on):
+    live.world["consent"] = dict(MEMORY_ON if memory_on else CHECKIN)
+    _run(live, FakeRobot({**START, "language": language}, {"type": "end", "reason": "finished"}))
+    instructions = live.world["clients"][0].args["instructions"]
+    assert (memory.OFF_LINE[language] in instructions) is not memory_on

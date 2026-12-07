@@ -5,18 +5,16 @@ import numpy as np
 from typing import List
 from fastapi import APIRouter, UploadFile, File, Form, Depends
 from fastapi.responses import JSONResponse
-from itsdangerous import URLSafeTimedSerializer
 from app.dependencies import get_consented_user
-from app.config import SECRET_KEY, FACE_LOGIN_FRAMES
+from app.config import FACE_LOGIN_FRAMES
 from app.database import get_pool
-from app.services import face_vectors
+from app.services import face_vectors, session_tokens
 from app.services.face_login import LoginDecision
 from app.services.face_recognition_service import FaceRecognitionService
 
 router = APIRouter(prefix="/api/face", tags=["face-api"])
 logger = logging.getLogger(__name__)
 
-_face_signer = URLSafeTimedSerializer(SECRET_KEY)
 _enroll_lock = asyncio.Lock()
 
 FACE_ALREADY_REGISTERED = ("This face is already registered to another account. Sign in to that account "
@@ -126,7 +124,7 @@ async def face_login(files: List[UploadFile] = File(...)):
                              "reason": decision.reason, "frames": decision.frames}, status_code=404)
 
     log_login(row["u_id"], decision.reason)
-    token = _face_signer.dumps({"u_id": row["u_id"], "name": row["name"]})
+    token = session_tokens.dump({"u_id": row["u_id"], "name": row["name"]})
     return {**result, "token": token, "u_id": row["u_id"]}
 
 

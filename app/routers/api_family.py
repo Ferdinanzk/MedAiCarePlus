@@ -1,32 +1,13 @@
 import asyncio
-import secrets
-import string
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
-from app.dependencies import get_consented_user
+from app.dependencies import get_consented_user, resolve_u_id as _get_u_id
 from app.database import get_pool
+from app.services.family_verification import generate_code
 from app.services.line_service import LineService
 
 router = APIRouter(prefix="/api/family", tags=["family-api"])
-
-
-def _generate_code(length: int = 8) -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(length))
-
-
-async def _get_u_id(user: dict) -> int | None:
-    # Face-auth tokens carry u_id directly
-    if "u_id" in user:
-        return user["u_id"]
-    # Supabase tokens need lookup by supabase_id
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval(
-            'SELECT u_id FROM "user" WHERE supabase_id = $1 AND user_active = TRUE',
-            user.get("sub"),
-        )
 
 
 class ContactPayload(BaseModel):
@@ -55,7 +36,7 @@ async def create_contact(
             status_code=404,
         )
 
-    code = _generate_code()
+    code = generate_code()
     pool = get_pool()
     async with pool.acquire() as conn:
         try:

@@ -52,7 +52,7 @@ async def run_after_chat_sweep():
         # 'pending' at any attempt count: one whose last attempt never finished is ended by process(), never silently.
         rows = await conn.fetch(
             "SELECT conversation_id, u_id FROM conversation "
-            "WHERE (after_chat_state = 'pending' OR (after_chat_state = 'failed' AND after_chat_attempts < $1)) "
+            f"WHERE {after_chat.UNFINISHED_SQL} "
             "AND (end_reason = 'abandoned' OR ended_at < NOW() - INTERVAL '1 minute') "
             "AND ended_at > NOW() - make_interval(days => $3) "
             "ORDER BY ended_at LIMIT $2", after_chat.MAX_ATTEMPTS, BATCH, after_chat.RETRY_DAYS)

@@ -53,20 +53,29 @@ async def enqueue(conn, *, u_id: int, recipient_line_id: str, kind: str, priorit
 
 
 async def enqueue_to_contacts(conn, u_id: int, *, kind: str, priority: int, messages: list[dict],
-                              dedupe_prefix: str, contact_flag: str | None) -> int:
+                              dedupe_prefix: str, contact_flag: str | None,
+                              dedupe_by_line_id: bool = False, queued_contacts: list | None = None) -> int:
     if contact_flag not in (None, "notify_missed", "notify_emotion", "notify_weekly", "notify_skipped"):
         raise ValueError(f"Unknown contact flag {contact_flag}")
     flag_sql = f" AND {contact_flag} = TRUE" if contact_flag else ""
+    # Callers needing per-contact audit text can collect only the successfully queued contacts.
+    columns = "id, line_id, name" if queued_contacts is not None else "id, line_id"
     contacts = await conn.fetch(
-        "SELECT id, line_id FROM family_contacts WHERE u_id = $1 AND verified = TRUE "
+        f"SELECT {columns} FROM family_contacts WHERE u_id = $1 AND verified = TRUE "
         "AND line_id IS NOT NULL AND relationship IS DISTINCT FROM 'user'" + flag_sql + " ORDER BY id",
         u_id)
     count = 0
     for contact in contacts:
-        count += await enqueue(conn, u_id=u_id, recipient_line_id=contact["line_id"], kind=kind,
+        if dedupe_by_line_id and not contact["line_id"]:
+            continue
+        suffix = contact["line_id"] if dedupe_by_line_id else contact["id"]
+        inserted = await enqueue(conn, u_id=u_id, recipient_line_id=contact["line_id"], kind=kind,
                                priority=priority, messages=messages,
-                               dedupe_key=f"{dedupe_prefix}:{contact['id']}",
+                               dedupe_key=f"{dedupe_prefix}:{suffix}",
                                recipient_contact_id=contact["id"])
+        count += inserted
+        if inserted and queued_contacts is not None:
+            queued_contacts.append(contact)
     return count
 
 

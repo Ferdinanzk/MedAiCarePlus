@@ -102,6 +102,11 @@ class FakeDB:
 
     # ── fetch ──
     async def fetch(self, query, *args):
+        if query.startswith("UPDATE intake SET intake_stats = 'taken'"):
+            # Use the time family was asked, and allow another taken report.
+            assert "actual_intake_time = $3" in query and "taken_notified = FALSE" in query
+        if (changed := dose_facts.move(query, args, self.intakes)) is not None:
+            return changed
         if dose_facts.is_facts(query):
             return dose_facts.rows(args, self.intakes, self.meds, protection=self.protection, language=self.language,
                                    confirmations=self.confirmations)
@@ -142,6 +147,8 @@ class FakeDB:
         raise AssertionError(f"unexpected fetch: {query}")
 
     async def fetchrow(self, query, *args):
+        if "FROM notification_settings" in query:
+            return None
         if "UPDATE medication SET pills_remaining=pills_remaining-units_per_dose" in query:
             med_id, u_id = args
             med = self.meds[med_id]
@@ -164,6 +171,11 @@ class FakeDB:
         raise AssertionError(f"unexpected fetchrow: {query}")
 
     async def fetchval(self, query, *args):
+        if "SELECT MIN(intake_time_stamp) FROM intake" in query:
+            u_id, ids = args
+            return min(r["intake_time_stamp"] for i, r in self.intakes.items() if i in ids and r["u_id"] == u_id)
+        if "SELECT device_id FROM reachy_device" in query:
+            return None   # confirmation-only tests have no paired robot
         if "INSERT INTO notification_outbox" in query:
             dedupe_key, u_id, contact_id, line_id, kind, priority, payload = args
             if any(row["dedupe_key"] == dedupe_key for row in self.outbox):
@@ -171,7 +183,7 @@ class FakeDB:
             self.outbox.append({"outbox_id": len(self.outbox) + 1, "dedupe_key": dedupe_key, "u_id": u_id,
                                 "recipient_contact_id": contact_id, "recipient_line_id": line_id, "kind": kind,
                                 "priority": priority, "payload": json.loads(payload),
-                                "created_at": schedule.current_time()})
+                                "created_at": schedule.current_time(), "status": "queued", "last_error": None})
             return len(self.outbox)
         if "FROM notification_outbox" in query and "kind = 'double_dose_alert'" in query:
             # dose_safety.alert_family: an alert for this dose within the last hour (dedupe_key LIKE 'prefix%').
@@ -195,31 +207,25 @@ class FakeDB:
             # Recording paths lock the medicines' rows first (a dose waiting for family counts as taken).
             self.locks.append(args)
             return "SELECT"
-        if "SET intake_stats='pending_confirmation'" in query:
-            for intk_id in args[0]:
-                self.intakes[intk_id]["intake_stats"] = "pending_confirmation"
-            return "UPDATE"
         if "INSERT INTO dose_confirmation" in query:
-            confirmation_id, u_id, task_id, intk_ids, previous, source, evidence = args
+            confirmation_id, u_id, task_id, intk_ids, previous, source, evidence, created_at, started_at = args
             self.confirmations[confirmation_id] = {
                 "confirmation_id": confirmation_id, "u_id": u_id, "task_id": task_id, "intk_ids": list(intk_ids),
                 "previous_status": json.loads(previous), "source": source,
                 "evidence": json.loads(evidence) if evidence else None,
-                "created_at": schedule.current_time(), "reminded_at": None, "resolved_at": None,
+                "created_at": created_at, "started_at": started_at, "reminded_at": None, "resolved_at": None,
                 "resolution": None, "resolved_by": None}
             return "INSERT"
-        if "SET intake_stats='taken'" in query:
-            # Stored as taken when the patient was asked (the confirmation's created_at), not when family answered.
-            assert "actual_intake_time=$3" in query and "taken_notified=FALSE" in query
-            row = self.intakes[args[0]]
-            row.update(intake_stats="taken", actual_intake_time=args[2], detection_method="caregiver_confirmed")
-            return "UPDATE"
         if "INSERT INTO notification (" in query:
             self.notifications.append({"u_id": args[0], "query": query, "args": args})
             return "INSERT"
-        if "UPDATE intake SET intake_stats=$1" in query:
-            status, intk_id = args
-            self.intakes[intk_id]["intake_stats"] = status
+        if "UPDATE notification_outbox SET status='cancelled'" in query:
+            assert self.snapshots
+            for row in self.outbox:
+                parts = row["dedupe_key"].split(":")
+                if (row["kind"] == "dose_confirm" and row["status"] in ("queued", "failed")
+                        and parts[0] in ("dose_confirm", "dose_confirm_reminder") and parts[1] == args[0]):
+                    row.update(status="cancelled", last_error="confirmation_closed")
             return "UPDATE"
         if "UPDATE dose_confirmation SET resolution" in query:
             confirmation_id, resolution, resolved_by, *rest = args
@@ -666,3 +672,74 @@ def test_request_gives_the_ai_estimate_even_when_unsure():
     text = dose_confirmation._request_messages({"patient": "Aisha", "meds": "allegra", "slot": "10/02 22:00"},
                                                "patient_claim", str(uuid.uuid4()), 34, evidence=claim)[0]["text"]
     assert "無法判斷（鏡頭沒有看到服藥動作）" in text and "本人有說「吃完了」" in text and "看不到藥丸本身" not in text
+
+
+@pytest.mark.parametrize("started", [None, SLOT - datetime.timedelta(seconds=30)])
+def test_create_and_resolve_use_the_same_safety_time_inputs(monkeypatch, started):
+    """dose_safety.evaluate owns the timing rule; both paths must pass it the saved inputs."""
+    from app.services import dose_safety
+    db = FakeDB()
+    calls = []
+    evaluate = dose_safety.evaluate
+
+    def judged(row, at, *, started_at=None):
+        calls.append((at, started_at))
+        return evaluate(row, at, started_at=started_at)
+
+    monkeypatch.setattr(dose_safety, "evaluate", judged)
+    monkeypatch.setattr(schedule, "current_time", lambda: SLOT)
+    request = run(dose_confirmation.create(db, u_id=7, task_id=None, intk_ids=[100],
+                                          source="patient_claim", evidence=None, started_at=started))
+    assert db.confirmations[request]["created_at"] == SLOT
+    assert db.confirmations[request]["started_at"] == started
+    monkeypatch.setattr(schedule, "current_time", lambda: SLOT + datetime.timedelta(hours=1))
+    result = run(dose_confirmation.resolve(db, request, 1, "taken"))
+    assert result["intk_ids"] == [100]
+    assert calls == [(SLOT, started), (SLOT, started)]
+
+
+def test_confirmation_resolution_has_one_owner():
+    """Scan SQL literals, including concatenated strings, aliases and reordered SET columns."""
+    import ast
+    import re
+    from pathlib import Path
+
+    app = Path(__file__).resolve().parents[1] / "app"
+    writers = []
+    pattern = re.compile(r'\bUPDATE\s+(?:public\.)?"?dose_confirmation\b"?'
+                         r'(?:\s+(?:AS\s+)?\w+)?\s+SET\s+(.*?)'
+                         r'(?=\bWHERE\b|\bRETURNING\b|;|$)', re.I | re.S)
+    for path in app.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            if not any(re.search(r'\bresolution"?\s*=', match[1], re.I)
+                       for match in pattern.finditer(node.value)):
+                continue
+            owner = node
+            while owner in parents and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                owner = parents[owner]
+            writers.append((path.relative_to(app).as_posix(), getattr(owner, "name", None)))
+    assert writers == [("services/dose_confirmation.py", "_close")], writers
+
+
+def test_failed_cancellation_rolls_back_resolution_and_doses(monkeypatch):
+    db = FakeDB()
+    monkeypatch.setattr(schedule, "current_time", lambda: SLOT)
+    request = create(db)
+    for row in db.outbox:
+        row.update(status="failed", last_error="offline")
+    before = copy.deepcopy(db.state())
+    execute = db.execute
+
+    async def fail_cancel(query, *args):
+        if "UPDATE notification_outbox SET status='cancelled'" in query:
+            raise RuntimeError("cancel failed")
+        return await execute(query, *args)
+
+    monkeypatch.setattr(db, "execute", fail_cancel)
+    with pytest.raises(RuntimeError, match="cancel failed"):
+        run(dose_confirmation.resolve(db, request, 1, "taken"))
+    assert db.state() == before

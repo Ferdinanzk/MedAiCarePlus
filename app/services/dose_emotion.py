@@ -651,7 +651,7 @@ async def flush(state, timeout: float = 1.0) -> None:
 
 
 def _consent_scopes(state) -> tuple[str, ...]:
-    return ("core", "robot_camera") if getattr(state, "client_type", None) == "reachy" else ("core",)
+    return consent_service.ROBOT_SCOPES if getattr(state, "client_type", None) == "reachy" else ("core",)
 
 
 async def finalize(state, reason: str) -> bool:

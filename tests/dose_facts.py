@@ -2,14 +2,46 @@
 
 The same meaning as the SQL: the same patient's and medicine's previous dose time as of the moment judged (an ad-hoc
 dose made after it left out) and next scheduled dose time (ad-hoc doses left out), the other dose nearest to the
-moment judged that was taken or waits for a caregiver's answer (at the time the robot asked), and the other such
-doses scheduled on the row's local day.
+moment judged that was taken, waits for family, or expired unanswered after the answer window (at the time
+the robot asked), and the other such doses scheduled on the row's local day.
 """
 
 import datetime
+import re
 from zoneinfo import ZoneInfo
 
-from app.services import dose_safety
+from app.services import dose_safety, schedule
+
+
+def move(query, args, intakes) -> list[dict] | None:
+    """dose_state.move's UPDATE answered from {intk_id: row}; None for any other statement. Its `only_if` is not
+    modelled: a fake leaves out the rows that do not meet it."""
+    match = re.fullmatch(
+        r"UPDATE intake SET (.+) WHERE intk_id = ANY\(\$1::int\[\]\) AND u_id = \$2 "
+        r"AND intake_stats IN \(([^)]+)\) AND \(.+\) RETURNING intk_id", query)
+    if match is None:
+        return None
+    assignments, statuses = match.groups()
+    values = {}
+    for assignment in assignments.split(", "):
+        column, value = assignment.split(" = ", 1)
+        if value.startswith("$"):
+            value = args[int(value[1:]) - 1]
+        elif value.startswith("'") and value.endswith("'"):
+            value = value[1:-1].replace("''", "'")
+        elif value == "NOW()":
+            value = schedule.current_time()
+        else:
+            assert value in ("NULL", "FALSE"), value
+            value = None if value == "NULL" else False
+        values[column] = value
+    allowed = re.findall(r"'([^']+)'", statuses)
+    changed = []
+    for intk_id, row in intakes.items():
+        if intk_id in args[0] and row["u_id"] == args[1] and row["intake_stats"] in allowed:
+            row.update(values)
+            changed.append({"intk_id": intk_id})
+    return changed
 
 
 def is_facts(query: str) -> bool:
@@ -45,24 +77,26 @@ def rows(args, intakes: dict, meds: dict, *, protection=True, language=None, con
                 if other.get("u_id", u_id) == owner and other["med_id"] == row["med_id"]}
 
         def claimed(other_id, other):
-            """When the robot asked about this waiting dose, at or before the moment judged; None otherwise."""
-            if other["intake_stats"] != "pending_confirmation":
-                return None
-            asked = [claim["created_at"] for claim in claims
-                     if claim.get("u_id", owner) == owner and other_id in claim["intk_ids"]
-                     and claim.get("resolution") is None and claim["created_at"] <= at]
-            return min(asked, default=None)
+            """All qualifying request times, matching _possibly_taken_sql (including unanswered expiry)."""
+            return [claim["created_at"] for claim in claims
+                    if claim.get("u_id", owner) == owner and other_id in claim["intk_ids"]
+                    and claim["created_at"] <= at
+                    and ((other["intake_stats"] == "pending_confirmation" and claim.get("resolution") is None)
+                         or (other["intake_stats"] in ("pending", "missed") and claim.get("resolution") == "expired"
+                             and claim.get("resolved_by") is None and claim.get("resolved_at") is not None
+                             and claim["resolved_at"] >= claim["created_at"] + dose_safety.MIN_ANSWER_WINDOW))]
 
-        doses = []      # (time it went down, waiting for family?, scheduled time)
+        doses, counted = [], []
         for other_id, other in same.items():
             if other_id == intk_id:
                 continue
-            if other["intake_stats"] == "taken" and isinstance(other.get("actual_intake_time"), datetime.datetime):
+            taken = other["intake_stats"] == "taken"
+            asked = claimed(other_id, other)
+            if taken or asked:
+                counted.append(other)
+            if taken and isinstance(other.get("actual_intake_time"), datetime.datetime):
                 doses.append((other["actual_intake_time"], False, other["intake_time_stamp"]))
-            elif (asked := claimed(other_id, other)) is not None:
-                doses.append((asked, True, other["intake_time_stamp"]))
-        counted = [other for other_id, other in same.items() if other_id != intk_id
-                   and (other["intake_stats"] == "taken" or claimed(other_id, other) is not None)]
+            doses.extend((when, True, other["intake_time_stamp"]) for when in asked)
         nearest = min(doses, key=lambda d: (abs((d[0] - at).total_seconds()), -d[0].timestamp()), default=None)
         day = stamp.astimezone(zone).date()
         med = meds.get(row["med_id"], {})

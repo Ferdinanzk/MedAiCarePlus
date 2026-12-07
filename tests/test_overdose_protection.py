@@ -444,8 +444,8 @@ def _asked(db, intk_ids, created_at, source="patient_claim"):
     db.confirmations[confirmation_id] = {
         "confirmation_id": confirmation_id, "u_id": 7, "task_id": None, "intk_ids": list(intk_ids),
         "previous_status": {str(i): "pending" for i in intk_ids}, "source": source, "evidence": None,
-        "created_at": created_at.astimezone(UTC), "reminded_at": None, "resolved_at": None, "resolution": None,
-        "resolved_by": None}
+        "created_at": created_at.astimezone(UTC), "started_at": None, "reminded_at": None, "resolved_at": None,
+        "resolution": None, "resolved_by": None}   # started_at None: judged at created_at, as a request before M3
     return confirmation_id
 
 
@@ -709,16 +709,52 @@ def test_the_sql_forms_are_the_same_rules():
     for column in ("previous_time", "next_time", "protection", "language", "last_taken_at", "last_taken_pending",
                    "taken_that_day"):
         assert f"AS {column}" in dose_safety.FACTS_SQL
-    assert "t.intake_stats = 'taken' AND t.actual_intake_time IS NOT NULL" in dose_safety.FACTS_SQL
+    assert "doses.taken_at IS NOT NULL" in dose_safety.FACTS_SQL
     # A dose waiting for family counts, at the time the robot asked, when asked at or before the moment judged.
     assert "t.intake_stats = 'pending_confirmation'" in dose_safety.FACTS_SQL
-    assert "claim.resolution IS NULL AND claim.created_at <= $3::timestamptz" in dose_safety.FACTS_SQL
+    assert "claim.created_at <= $3::timestamptz" in dose_safety.FACTS_SQL
     # The previous dose as of the moment judged: an ad-hoc dose made later did not exist then.
     assert "AND prev_dose.intake_time_stamp > $3::timestamptz" in dose_safety.FACTS_SQL
     # The lock is a statement of its own, before the read: FOR UPDATE in the reading statement would leave it
     # reading the snapshot from before it waited (READ COMMITTED), missing a dose committed meanwhile.
     assert "FOR UPDATE" not in dose_safety.FACTS_SQL
     assert dose_safety.LOCK_SQL.endswith("ORDER BY m.med_id FOR UPDATE")
+
+
+def _assert_shared_possible_intakes(sql):
+    daily, gap = sql.split("LEFT JOIN LATERAL", 1)
+    assert f"AND EXISTS ({dose_safety._possibly_taken_sql('d')})" in daily
+    assert f"CROSS JOIN LATERAL ({dose_safety._possibly_taken_sql('t')}) doses" in gap
+
+
+def test_gap_and_daily_count_share_possible_intakes():
+    _assert_shared_possible_intakes(dose_safety.FACTS_SQL)
+    assert dose_confirmation.MIN_ANSWER_WINDOW is dose_safety.MIN_ANSWER_WINDOW
+
+
+def test_possible_intakes_guard_rejects_an_independent_daily_count():
+    # Deliberately put the old two-category daily rule back; the ownership guard must fail.
+    mutant = dose_safety.FACTS_SQL.replace(
+        f"AND EXISTS ({dose_safety._possibly_taken_sql('d')})",
+        "AND (d.intake_stats = 'taken' OR d.intake_stats = 'pending_confirmation')", 1)
+    assert mutant != dose_safety.FACTS_SQL
+    with pytest.raises(AssertionError):
+        _assert_shared_possible_intakes(mutant)
+
+
+@pytest.mark.parametrize("status", ["pending", "missed"])
+@pytest.mark.parametrize("elapsed, counts", [
+    (dose_safety.MIN_ANSWER_WINDOW, True),
+    (dose_safety.MIN_ANSWER_WINDOW + HOUR, True),
+    (dose_safety.MIN_ANSWER_WINDOW - datetime.timedelta(seconds=1), False),
+])
+def test_unanswered_expiry_counts_for_the_daily_maximum(status, elapsed, counts):
+    intakes = {1: dose(3, 8, status=status), 2: dose(3, 16)}
+    claim = {**_claim([1], taipei(3, 8), "expired"), "resolved_at": taipei(3, 8) + elapsed,
+             "resolved_by": None}
+    refused = judge(intakes, 2, taipei(3, 16), schedule_time={}, max_daily_doses=1,
+                    min_interval_minutes=60, confirmations=[claim])
+    assert isinstance(refused, dose_safety.DailyMaxReached) if counts else refused is None
 
 
 def test_the_schema_adds_the_switch_and_the_limits():
@@ -881,6 +917,9 @@ def test_a_dose_recorded_again_is_reported_to_family_again():
     assert 'dedupe_key=f"taken:{u_id}:{min(intk_ids)}:{recorded}:{contact[\'id\']}"' in source
     # Nor does a dose recorded by the camera borrow an old (test) confirmation's "confirmed by" and evidence.
     assert "AND i.detection_method = 'caregiver_confirmed'" in source
-    for function in (intake_repository._commit_monitored, intake_repository.transition_intake,
-                     dose_confirmation.resolve):
-        assert "taken_notified=FALSE" in inspect.getsource(function)
+    from app.services import dose_state
+    for function, reason in ((intake_repository._commit_monitored, "camera_saw_it"),
+                             (intake_repository.transition_intake, "by_hand_taken"),
+                             (dose_confirmation.resolve, "family_said_taken")):
+        assert f'"{reason}"' in inspect.getsource(function)
+        assert "taken_notified = FALSE" in dose_state.MOVES[reason][2]

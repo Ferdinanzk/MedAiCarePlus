@@ -34,6 +34,7 @@ import requests
 from app import config
 from app.database import get_pool
 from app.services import consent_service
+from app.services.recording_rules import RECORDING_WINDOW_SECONDS
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ BUFFER_SECONDS = 20.0           # the notice promises at most the last 20 s are 
 BUFFER_MAX_FPS = 10.0           # frames closer together than this are not kept
 BUFFER_MAX_BYTES = 24_000_000
 PRE_ROLL_SECONDS = 2.0          # a detected event: the clip starts this long before its approach began
-EVENT_MAX_SECONDS = 15.0
+EVENT_MAX_SECONDS = RECORDING_WINDOW_SECONDS
 MIN_CLIP_SECONDS = 6.0
 CLAIM_SECONDS = 20.0            # no detected event (the patient's claim, a caregiver check): the last 20 s
 MIN_FRAMES = 5

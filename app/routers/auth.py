@@ -5,26 +5,25 @@ from fastapi.templating import Jinja2Templates
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 from app.config import SECRET_KEY
 from app.database import get_pool
+from app.services import session_tokens
+from app.services.session_tokens import SESSION_COOKIE, SESSION_MAX_AGE
 from app.routers.api_face import FrameUploadError, log_login, login_answer, read_login_frames, run_login
 
 router = APIRouter()
 templates = Jinja2Templates(directory="app/templates")
-_signer = URLSafeTimedSerializer(SECRET_KEY)
 # /auth/face-frame hands this to the page when a face is identified; /auth/confirm-login takes only it.
 _ticket_signer = URLSafeTimedSerializer(SECRET_KEY, salt="face-login-ticket")
 
-SESSION_COOKIE = "medai_session"
-SESSION_MAX_AGE = 60 * 60 * 8  # 8 hours
 TICKET_MAX_AGE = 60  # seconds
 
 
 def _sign(data: dict) -> str:
-    return _signer.dumps(data)
+    return session_tokens.dump(data)
 
 
 def _unsign(token: str) -> dict | None:
     try:
-        return _signer.loads(token, max_age=SESSION_MAX_AGE)
+        return session_tokens.load(token)
     except BadSignature:
         return None
 

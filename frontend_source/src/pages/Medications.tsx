@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { getFaceToken } from '../lib/face-auth';
+import { getFaceAuthHeaders } from '../lib/face-auth';
 import { getExpiryStatus } from '../lib/expiry';
 import { blockLabel, forgetRefusals, medBlock } from '../lib/doses';
 import { useNow } from '../hooks/useNow';
@@ -175,8 +175,7 @@ const PERIOD_CONFIG = {
 };
 
 function getAuthHeaders(): Record<string, string> {
-  const token = getFaceToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return getFaceAuthHeaders();
 }
 
 /** 30 -> "30", 29.5 -> "29.5" */

@@ -47,7 +47,7 @@ from app import config, database
 from app.jobs import missed_dose_job
 from app.routers import api_device, api_medications, api_reachy
 from app.services import (ai_settings, consent_service, demo_medicine, dose_confirmation,
-                          legal_service, med_clips, monitor_service, side_talk, voice_lines)
+                          legal_service, med_clips, monitor_service, side_talk, voice_lines, wake)
 from app.services.device_auth import hash_token, issue_token
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services.line_service import LineService
@@ -467,7 +467,7 @@ async def patient_is_absent_then_calls_xiaoci(flow):
             await flow.lease()
     absent = await flow.snapshot()
     absent_lines = list(flow.heard)
-    answer = await flow.client.wake(b"\x00\x00" * 16000, "zh-TW", "小慈", str(uuid.uuid4()))
+    answer = await flow.client.wake(b"\x00\x00" * int(wake.RATE * wake.MAX_SECONDS), "zh-TW", "小慈", str(uuid.uuid4()))
     assert answer.status == 200, answer
     await flow.lease()
     assert flow.slot.task.get("medicine_wake") is True, flow.slot.task
@@ -527,4 +527,276 @@ def test_whole_medicine_flow(monkeypatch, tmp_path, story):
         absent = story is patient_is_absent_then_calls_xiaoci
         async with WholeFlow(monkeypatch, tmp_path, wake=absent, retries=3) as flow:
             await story(flow)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["playback", "start_rollback"])
+def test_reminder_opening_delivery(monkeypatch, tmp_path, rollback):
+    """R8: the real text opening reports playback; a rolled-back start still falls back to LINE."""
+    from app.services import reminders
+
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path, wake=True) as flow:
+            await flow.medicine_time()
+            reminder_id = str(uuid.uuid4())
+            async with flow.pool.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO reminder (reminder_id, u_id, text, due_at, fired_at, status, task_id) "
+                    "VALUES ($1::uuid, $2, 'A reminder: call your daughter.', NOW(), NOW(), "
+                    "'queued_robot', $3::uuid)", reminder_id, flow.patient, flow.slot.task_id)
+                await conn.execute(
+                    "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || $2::jsonb "
+                    "WHERE task_id = $1::uuid", flow.slot.task_id,
+                    json.dumps({"reminder": {"reminder_id": reminder_id}}))
+
+            async def status():
+                async with flow.pool.acquire() as conn:
+                    row = await conn.fetchrow(
+                        "SELECT status, delivered_via FROM reminder WHERE reminder_id = $1::uuid", reminder_id)
+                    return tuple(row)
+
+            if rollback:
+                add_turn = api_device._add_turn
+
+                async def fail_after_insert(*args, **kwargs):
+                    await add_turn(*args, **kwargs)
+                    raise RuntimeError("opening insert failed")
+
+                monkeypatch.setattr(api_device, "_add_turn", fail_after_insert)
+                with pytest.raises(RuntimeError, match="opening insert failed"):
+                    await flow.client.conversation_start(flow.slot.task_id, "zh-TW", companion=True)
+                assert await status() == ("queued_robot", None)
+                async with flow.pool.acquire() as conn:
+                    assert await conn.fetchval("SELECT count(*) FROM conversation") == 0
+                    assert await conn.fetchval("SELECT count(*) FROM conversation_turn") == 0
+                    await conn.execute(
+                        "UPDATE reminder SET fired_at = NOW() - $2 * INTERVAL '1 second' "
+                        "WHERE reminder_id = $1::uuid", reminder_id, reminders.ROBOT_WAIT_SECONDS + 1)
+                await reminders.sweep()
+                assert await status() == ("fired", "line")
+                async with flow.pool.acquire() as conn:
+                    assert await conn.fetchval(
+                        "SELECT count(*) FROM notification_outbox WHERE dedupe_key = $1",
+                        f"reminder:{reminder_id}") == 1
+            else:
+                report = flow.client.conversation_turn_metrics
+                receipts = []
+
+                async def playback(cid, turn_id, metrics):
+                    assert await status() == ("queued_robot", None)
+                    receipts.append((cid, turn_id))
+                    await report(cid, turn_id, metrics)
+                    await report(cid, turn_id, metrics)   # a retried receipt is harmless
+                    assert await status() == ("fired", "robot_text")
+                    return True
+
+                monkeypatch.setattr(flow.client, "conversation_turn_metrics", playback)
+                await flow.slot._open_chat()
+                assert len(receipts) == 1
+                async with flow.pool.acquire() as conn:
+                    server = await conn.fetchval(
+                        "SELECT metrics->'server' FROM conversation_turn WHERE turn_id = $1", receipts[0][1])
+                    server = json.loads(server) if isinstance(server, str) else server
+                    assert server["reminder_id"] == reminder_id and server["reminder_said"] is True
+    asyncio.run(scenario())
+
+
+def test_face_alert_and_robot_checkin_share_emotion_cooldown(monkeypatch, tmp_path):
+    from app.jobs import emotion_alert_job
+    from app.services import after_chat
+
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path, wake=True) as flow:
+            await flow.medicine_time()
+            await flow.slot._open_chat()
+            async with flow.pool.acquire() as conn:
+                await conn.execute("UPDATE family_contacts SET verified=TRUE, notify_emotion=TRUE WHERE u_id=$1",
+                                   flow.patient)
+                await conn.execute(
+                    "INSERT INTO emotion (u_id, emotion_type, emotion_score, time_stamp) "
+                    "VALUES ($1, 'Sad', 0.9, NOW())", flow.patient)
+            await emotion_alert_job.check_negative_emotions()
+            async with flow.pool.acquire() as conn, conn.transaction():
+                before = await conn.fetchval(
+                    "SELECT count(*) FROM notification_outbox WHERE u_id=$1 AND kind='emotion_alert'", flow.patient)
+                assert before > 0
+                await conn.execute(
+                    "UPDATE notification_outbox SET created_at=NOW() - INTERVAL '10 minutes' "
+                    "WHERE u_id=$1 AND kind='emotion_alert'", flow.patient)
+                cid = await conn.fetchval("SELECT conversation_id::text FROM conversation WHERE u_id=$1",
+                                          flow.patient)
+                assert await after_chat._notify_sad_mood(conn, flow.patient, cid, "Amy", "en") == 0
+                assert await conn.fetchval(
+                    "SELECT count(*) FROM notification_outbox WHERE u_id=$1 AND kind='emotion_alert'",
+                    flow.patient) == before
+    asyncio.run(scenario())
+
+
+def test_checkin_lookup_for_another_day_does_not_share_backstop_answer(monkeypatch, tmp_path):
+    from app.services.tool_registry import INTENT_SHARE_SECONDS, ServerCareBackend, ToolRegistry
+
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path, wake=True) as flow:
+            await flow.medicine_time()
+            await flow.slot._open_chat()
+            async with flow.pool.acquire() as conn:
+                cid = await conn.fetchval("SELECT conversation_id::text FROM conversation WHERE u_id=$1",
+                                          flow.patient)
+            backend = ServerCareBackend(flow.patient, cid, None, "en", pool=lambda: flow.pool)
+            now = [100.0]
+            registry = ToolRegistry(flow.robot, backend, clock=lambda: now[0])
+            today = await registry.run_intent("get_medication_schedule", {"time_scope": "today"})
+            now[0] += INTENT_SHARE_SECONDS / 2
+            tomorrow = await registry.execute("get_medication_schedule", {"time_scope": "tomorrow"})
+            assert today["ok"] and tomorrow["ok"]
+            assert today["result"]["time_scope"] == "today"
+            assert tomorrow["result"]["time_scope"] == "tomorrow"
+            assert today["result"]["date"] != tomorrow["result"]["date"]
+            assert await registry.execute("get_medication_schedule", {"time_scope": " TODAY "}) is today
+    asyncio.run(scenario())
+
+
+def test_family_hears_when_robot_reports_retry_limit(monkeypatch, tmp_path):
+    from medcare_reachy.bridge.session import FAMILY_RETRY_LIMIT
+    from app.services import line_pause
+
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path) as flow:
+            await flow.medicine_time()
+            await flow.find_patient()
+            await flow.pill_seen()
+            for _ in range(FAMILY_RETRY_LIMIT):
+                await flow.family_says("not_taken")
+                await flow.find_patient()
+                await flow.pill_seen()
+            monkeypatch.setitem(line_pause._state, "paused", True)
+            await flow.family_says("not_taken")
+            await flow.until("SLEEP")
+            data = await flow.check(status="pending")
+            assert "retry_limit" in flow.heard
+            alerts = [row for row in data["outbox"] if row["kind"] == "missed_alert"]
+            assert len(alerts) == 1 and alerts[0]["recipient_line_id"] == "U-family"
+            text = json.loads(alerts[0]["payload"])["messages"][0]["text"]
+            assert "家人回覆還沒吃" in text and "請您協助阿美吃藥" in text
+            task = next(row for row in data["tasks"] if str(row["task_id"]) == flow.slot.task_id)
+            detail = json.loads(task["detail"]) if isinstance(task["detail"], str) else task["detail"]
+            from app.services import reachy_tasks
+            await reachy_tasks.set_status(flow.patient, flow.device, flow.slot.task_id, "completed", detail)
+            again = await flow.snapshot()
+            assert len([row for row in again["outbox"] if row["kind"] == "missed_alert"]) == 1
+    asyncio.run(scenario())
+
+
+
+def test_pill_watch_text_chat_starts_silently_and_ends(monkeypatch, tmp_path):
+    """The new robot's watch request uses the existing authenticated text-chat routes."""
+    from app.services import conversation
+
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path, wake=True) as flow:   # check-in consent
+            await flow.medicine_time()
+            calls = []
+
+            async def no_opening(*args, **kwargs):
+                calls.append((args, kwargs))
+                raise AssertionError("watch start must not call the opening model")
+
+            monkeypatch.setattr(conversation, "open_dose_status", no_opening)
+            opened = await flow.client._request("POST", "/api/device/conversations", json={
+                "task_id": flow.slot.task_id, "language": "en", "watch": True})
+            cid = opened["conversation_id"]
+            assert opened == {"conversation_id": cid, "reply": "", "speech_text": "",
+                              "reply_turn_id": None, "end": False, "risk": False}
+            await flow.settle()
+            async with flow.pool.acquire() as conn:
+                row = await conn.fetchrow("SELECT watch, companion FROM conversation WHERE conversation_id=$1::uuid", cid)
+                assert row["watch"] and not row["companion"]
+                assert await conn.fetchval(
+                    "SELECT count(*) FROM conversation_turn WHERE conversation_id=$1::uuid", cid) == 0
+            assert calls == []
+            answer = await flow.client.conversation_turn(cid, "我累了，下次再聊")
+            assert answer["end"] and not answer["risk"]
+            await flow.client.conversation_end(cid, "goodbye")
+            async with flow.pool.acquire() as conn:
+                assert await conn.fetchval(
+                    "SELECT ended_at IS NOT NULL FROM conversation WHERE conversation_id=$1::uuid", cid)
+                assert await conn.fetchval(
+                    "SELECT count(*) FROM conversation_turn WHERE conversation_id=$1::uuid", cid) == 2
+
+    asyncio.run(scenario())
+
+def test_patient_talks_during_the_pill_watch_and_gets_a_short_reply(monkeypatch, tmp_path):
+    """The owner's decision of 6 Dec 2026: words other than "I'm done" during the watch get a short reply through the
+    text chat started with watch=True; the dose flow goes on as before, and the watch chat ends with the watch."""
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path, wake=True) as flow:   # check-in consent
+            await flow.medicine_time()
+            await flow.find_patient()
+            flow.voice.watch_words = "今天的藥好苦喔"
+            await flow.tick()
+            await flow.wait(3)
+            async with flow.pool.acquire() as conn:
+                chat = await conn.fetchrow(
+                    "SELECT conversation_id FROM conversation WHERE u_id = $1 AND watch", flow.patient)
+                assert chat is not None, "the robot started no watch chat"
+                turns = await conn.fetch(
+                    "SELECT role, text FROM conversation_turn WHERE conversation_id = $1 ORDER BY created_at",
+                    chat["conversation_id"])
+            assert [turn["role"] for turn in turns] == ["patient", "reachy"], turns
+            assert turns[0]["text"] == "今天的藥好苦喔" and turns[1]["text"]
+            await flow.pill_seen()
+            await flow.family_says("taken")
+            await flow.until("CHECKIN")   # with check-in consent the after-dose chat follows
+            async with flow.pool.acquire() as conn:
+                ended = await conn.fetchval(
+                    "SELECT end_reason FROM conversation WHERE conversation_id = $1", chat["conversation_id"])
+            assert ended == "finished"
+            await flow.check(status="taken")
+
+    asyncio.run(scenario())
+
+
+
+def test_live_pause_drops_unheard_reply_and_stores_cut_turn(monkeypatch, tmp_path):
+    """A robot-started conversation keeps the dropped live reply out of playback and marks its stored turn."""
+    from app.services import live_session
+    from tests.test_live_relay_chat import FakeRobot as LiveRobot, _pcm
+
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path, wake=True) as flow:
+            await flow.medicine_time()
+            opened = await flow.client._request("POST", "/api/device/conversations", json={
+                "task_id": flow.slot.task_id, "language": "en", "watch": True})
+            cid = opened["conversation_id"]
+            robot = LiveRobot()
+            now = [1000.0]
+            relay = live_session.LiveRelay(robot, {"device_id": "test", "u_id": flow.patient}, clock=lambda: now[0])
+            relay.conversation_id, relay.language = cid, "en"
+            relay._armed = True
+            relay._reply_due_at = now[0]
+            relay._patient = live_session._Group(first=now[0], last=now[0], text="Let me tell you")
+            relay._reachy = live_session._Group(first=now[0], last=now[0], text="Go ahead.")
+
+            async def no_face(*args):
+                pass
+
+            monkeypatch.setattr(relay, "_mood_from_face", no_face)
+            monkeypatch.setattr(relay, "_judge_later", lambda *args: None)
+            monkeypatch.setattr(config, "LIVE_ENERGY_GATE", "shadow")
+            monkeypatch.setattr(live_session.live_reply_hold, "_hold", True)
+            await relay._on_audio(_pcm(3000))
+            patient = relay._patient
+            now[0] += 0.4
+            await relay._on_speech()
+            await relay._on_audio(_pcm(3000))   # the rest of the premature reply
+            assert robot.audio() == [] and relay._patient is patient and relay._armed
+            await relay._store_groups()
+            async with flow.pool.acquire() as conn:
+                stored = await conn.fetchval(
+                    "SELECT metrics FROM conversation_turn WHERE conversation_id=$1::uuid AND role='reachy'", cid)
+                stored = json.loads(stored) if isinstance(stored, str) else stored
+                assert stored["live"]["cut"] and stored["live"]["suppressed"]
+            assert relay._live_summary(None)["held_dropped"] == 1
+            await flow.client.conversation_end(cid, "stopped")
+
     asyncio.run(scenario())

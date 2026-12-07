@@ -223,7 +223,8 @@ def env(monkeypatch):
     async def get_state(u_id):
         return CONSENT
 
-    async def enqueue_reachy_task(c, u_id, slot_time, intk_ids, reason, expires_at, at=None):
+    async def enqueue_reachy_task(c, u_id, slot_time, intk_ids, reason, expires_at, at=None,
+                                  not_before=None, detail=None):
         enqueued.append((u_id, slot_time, intk_ids, reason, expires_at, c.depth))
         return TASK_ID
 

@@ -234,10 +234,8 @@ def test_send_exception_is_recorded_as_failure(db, monkeypatch):
     assert "socket closed" in db.rows[row]["last_error"]
 
 
-def test_crash_between_commit_and_send_resends_once_with_same_retry_key(db, monkeypatch):
-    """Review focus 5: the row was committed as 'sending' but the process died before the
-    result was recorded. On restart it goes back to 'queued' and is sent exactly once more
-    with the same X-Line-Retry-Key, so LINE can de-duplicate."""
+def test_interrupted_send_resends_once_with_same_retry_key(db, monkeypatch):
+    """An interrupted attempt returns immediately with the same retry key for LINE de-duplication."""
     row = db.add(priority=0)
 
     class Crash(BaseException):
@@ -247,20 +245,144 @@ def test_crash_between_commit_and_send_resends_once_with_same_retry_key(db, monk
     _use_line(monkeypatch, first)
     with pytest.raises(Crash):
         asyncio.run(outbox_dispatcher.dispatch_once(now=NOW))
-    assert db.rows[row]["status"] == "sending"
+    assert db.rows[row]["status"] == "queued"
     assert [call[2] for call in first.calls] == [_key(row)]
 
-    # Nothing is picked up while the row is stuck in 'sending' …
     second = FakeLine([{"status": "duplicate", "http_status": 409, "request_id": "orig", "error": None}])
     _use_line(monkeypatch, second)
-    assert asyncio.run(outbox_dispatcher.dispatch_once(now=NOW)) == 0
-    # … until the restart recovery runs.
-    assert asyncio.run(outbox_dispatcher.recover_stuck()) == 1
-    assert db.rows[row]["status"] == "queued"
     assert asyncio.run(outbox_dispatcher.dispatch_once(now=NOW)) == 1
     assert asyncio.run(outbox_dispatcher.dispatch_once(now=NOW)) == 0
     assert [call[2] for call in second.calls] == [_key(row)]
     assert db.rows[row]["status"] == "accepted"
+
+
+def test_recover_stuck_after_process_crash(db, monkeypatch):
+    row = db.add(status="sending")  # A real process crash cannot run the finally block.
+    _use_line(monkeypatch, FakeLine())
+    assert asyncio.run(outbox_dispatcher.dispatch_once(now=NOW)) == 0
+    assert asyncio.run(outbox_dispatcher.recover_stuck()) == 1
+    assert db.rows[row]["status"] == "queued"
+    assert asyncio.run(outbox_dispatcher.dispatch_once(now=NOW)) == 1
+    assert db.rows[row]["status"] == "accepted"
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_outcome_write_error_releases_batch_and_propagates(db, monkeypatch, capsys, cleanup_fails):
+    first, second, third = [db.add() for _ in range(3)]
+    unrelated = db.add(status="sending")
+    execute = db.execute
+    cleanup_queries = []
+    error = RuntimeError("outcome write failed")
+
+    async def failing_execute(query, *args):
+        if "SET status='accepted'" in query and args[0] == second:
+            raise error
+        if "SET status='queued'" in query:
+            cleanup_queries.append((query, args))
+            if cleanup_fails:
+                raise RuntimeError("database gone")
+        return await execute(query, *args)
+
+    monkeypatch.setattr(db, "execute", failing_execute)
+    fake = FakeLine()
+    _use_line(monkeypatch, fake)
+    with pytest.raises(RuntimeError) as raised:
+        asyncio.run(outbox_dispatcher.dispatch_once(now=NOW))
+    assert raised.value is error
+    assert db.rows[first]["status"] == "accepted"
+    assert db.rows[first]["attempts"] == 1
+    assert db.rows[first]["line_request_id"] == "req-1"
+    assert db.rows[second]["status"] == ("sending" if cleanup_fails else "queued")
+    assert db.rows[third]["status"] == ("sending" if cleanup_fails else "queued")
+    assert db.rows[unrelated]["status"] == "sending"
+    assert [call[2] for call in fake.calls] == [_key(first), _key(second)]
+    assert len(cleanup_queries) == 1
+    query, args = cleanup_queries[0]
+    assert "WHERE outbox_id = ANY($1::bigint[]) AND status='sending'" in query
+    assert args == ([first, second, third],)
+    if cleanup_fails:
+        assert "[Outbox] Batch re-queue failed: database gone" in capsys.readouterr().out
+        monkeypatch.setattr(db, "execute", execute)
+        assert asyncio.run(outbox_dispatcher.recover_stuck()) == 3
+
+
+def test_run_logs_outcome_error_and_dispatches_again(db, monkeypatch, capsys):
+    first, second, third = [db.add() for _ in range(3)]
+    execute = db.execute
+    failed = False
+    wakes = []
+
+    async def failing_once(query, *args):
+        nonlocal failed
+        if "SET status='accepted'" in query and args[0] == second and not failed:
+            failed = True
+            raise RuntimeError("outcome write failed")
+        return await execute(query, *args)
+
+    async def wait_for_wake(*, timeout):
+        wakes.append(timeout)
+        if len(wakes) == 1:
+            assert [db.rows[i]["status"] for i in (first, second, third)] == ["accepted", "queued", "queued"]
+        else:
+            outbox_dispatcher._stopping = True
+
+    monkeypatch.setattr(db, "execute", failing_once)
+    monkeypatch.setattr(outbox, "wait_for_wake", wait_for_wake)
+    monkeypatch.setattr(outbox_dispatcher, "_stopping", False)
+    fake = FakeLine()
+    _use_line(monkeypatch, fake)
+    asyncio.run(outbox_dispatcher._run())
+    assert "[Outbox] Dispatch failed: outcome write failed" in capsys.readouterr().out
+    assert len(wakes) == 2
+    assert [call[2] for call in fake.calls] == [_key(first), _key(second), _key(second), _key(third)]
+    assert all(db.rows[i]["status"] == "accepted" for i in (first, second, third))
+
+
+def test_cancellation_releases_unfinished_claimed_rows(db, monkeypatch):
+    first, second, third = [db.add() for _ in range(3)]
+    unrelated = db.add(status="sending")
+    sent = []
+
+    async def scenario():
+        sending_second = asyncio.Event()
+
+        async def send(row, now):
+            sent.append(row["outbox_id"])
+            if row["outbox_id"] == second:
+                sending_second.set()
+                await asyncio.Future()
+            return {"status": "accepted", "request_id": "req-1"}
+
+        monkeypatch.setattr(outbox_dispatcher, "_send", send)
+        task = asyncio.create_task(outbox_dispatcher.dispatch_once(now=NOW))
+        try:
+            await asyncio.wait_for(sending_second.wait(), timeout=1)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert task.cancelled()
+
+    asyncio.run(scenario())
+    assert sent == [first, second]
+    assert db.rows[first]["status"] == "accepted"
+    assert db.rows[second]["status"] == "queued"
+    assert db.rows[third]["status"] == "queued"
+    assert db.rows[unrelated]["status"] == "sending"
+
+
+def test_claimed_row_cleanup_has_one_owner():
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(outbox_dispatcher.dispatch_once))
+    cleanups = [node for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and "SET status='queued'" in node.value]
+    assert len(cleanups) == 1
+    assert any(cleanups[0] in list(ast.walk(statement))
+               for node in ast.walk(tree) if isinstance(node, ast.Try)
+               for statement in node.finalbody)
 
 
 def test_stop_request_releases_unsent_claimed_rows(db, monkeypatch):

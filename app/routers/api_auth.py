@@ -1,17 +1,17 @@
 from typing import List
 from fastapi import APIRouter, UploadFile, File, Request, Response, Depends
 from fastapi.responses import JSONResponse
-from itsdangerous import URLSafeTimedSerializer, BadSignature
+from itsdangerous import BadSignature
 import bcrypt as _bcrypt
-from app.config import SECRET_KEY
 from app.database import get_pool
+from app.services import session_tokens
+from app.services.session_tokens import SESSION_COOKIE, SESSION_MAX_AGE
 from app.dependencies import get_current_user, get_consented_user
 from app.routers.api_face import FrameUploadError, log_login, read_login_frames, run_login
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services import consent_service
 
 router = APIRouter(prefix="/api/auth", tags=["auth-api"])
-_signer = URLSafeTimedSerializer(SECRET_KEY)
 
 
 def _hash_password(password: str) -> str:
@@ -24,17 +24,14 @@ def _verify_password(password: str, hashed: str) -> bool:
     except Exception:
         return False
 
-SESSION_COOKIE = "medai_session"
-SESSION_MAX_AGE = 60 * 60 * 8  # 8 hours
-
 
 def _sign(data: dict) -> str:
-    return _signer.dumps(data)
+    return session_tokens.dump(data)
 
 
 def _unsign(token: str) -> dict | None:
     try:
-        return _signer.loads(token, max_age=SESSION_MAX_AGE)
+        return session_tokens.load(token)
     except BadSignature:
         return None
 

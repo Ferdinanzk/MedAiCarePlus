@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { getFaceToken } from '../lib/face-auth';
+import { getFaceAuthHeaders } from '../lib/face-auth';
 import { blockLabel, blockOf } from '../lib/doses';
 import { useNow } from '../hooks/useNow';
 import { useOverdoseProtection } from '../hooks/useOverdoseProtection';
@@ -40,8 +40,7 @@ interface RawScheduleItem {
 }
 
 function getAuthHeaders(): Record<string, string> {
-  const token = getFaceToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return getFaceAuthHeaders();
 }
 
 function getLocalDateString(d: Date): string {

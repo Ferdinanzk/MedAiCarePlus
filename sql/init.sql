@@ -439,7 +439,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_patient_memory_patient
 CREATE INDEX IF NOT EXISTS idx_patient_memory_recall
     ON patient_memory(u_id, kind, subject, created_at DESC);
 
--- Subjects the patient deleted recently, so post-chat work that runs later cannot re-learn them.
+-- Subjects deleted since a chat started cannot be re-learned by its live or post-chat work.
 CREATE TABLE IF NOT EXISTS patient_memory_deleted (
     u_id       INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,
     kind       VARCHAR(10) NOT NULL,
@@ -469,6 +469,8 @@ CREATE TABLE IF NOT EXISTS dose_confirmation (
     resolution  VARCHAR(10) CHECK (resolution IN ('confirmed','denied','expired')),
     resolved_by INTEGER REFERENCES family_contacts(id) ON DELETE SET NULL
 );
+-- Camera session start: dose_safety uses it for due/expiry at creation and family answer; old requests keep NULL.
+ALTER TABLE dose_confirmation ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
 -- The robot polls family's answer every few seconds (GET /api/device/tasks/{task_id}/confirmation).
 CREATE INDEX IF NOT EXISTS dose_confirmation_task_idx ON dose_confirmation (task_id, created_at DESC);
 
@@ -670,6 +672,8 @@ ALTER TABLE conversation ADD COLUMN IF NOT EXISTS live JSONB;
 -- a goodbye, a risk or the robot ends it (rest, medicine, a stop). A live one runs GPT-Live in stretches, and its
 -- live JSON adds stretches (how many times GPT-Live was started; usage_seconds is their sum).
 ALTER TABLE conversation ADD COLUMN IF NOT EXISTS companion BOOLEAN NOT NULL DEFAULT FALSE;
+-- Short text replies during a dose task's pill watch; older robots keep the ordinary opening.
+ALTER TABLE conversation ADD COLUMN IF NOT EXISTS watch BOOLEAN NOT NULL DEFAULT FALSE;
 -- E2: the live model on the AI connections card. One row (id is always TRUE): an OpenAI connection, the model id,
 -- the voice and the last Check. No ON DELETE: a connection this row uses cannot be deleted (409 in_use).
 CREATE TABLE IF NOT EXISTS ai_live (

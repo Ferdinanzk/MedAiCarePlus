@@ -44,6 +44,8 @@ _TZ = ZoneInfo(MEDCARE_TIMEZONE)
 DAY = datetime.timedelta(days=1)
 # A medicine without dose times (as needed) keeps 4 hours between doses unless its own minimum is set.
 UNSCHEDULED_GAP = datetime.timedelta(minutes=240)
+# Minimum time family gets to answer; shared with dose_confirmation maintenance.
+MIN_ANSWER_WINDOW = datetime.timedelta(minutes=120)
 # Caregivers' confirmation requests say when the medicine was last recorded (within a day) and how early the dose is.
 LAST_NOTE_WITHIN = DAY
 EARLY_NOTE_AFTER = datetime.timedelta(minutes=30)
@@ -145,12 +147,19 @@ def startable_sql(alias: str = "i", now_sql: str = "NOW()") -> str:
             f"AND NOT {expired_sql(alias, now_sql)}))")
 
 
-def _claimed_sql(alias: str) -> str:
-    """Dose `alias` waits for a caregiver's answer on a request made at or before the moment judged ($3). Of two such
-    requests for one medicine, the earlier one counts against the later one, not the other way round."""
-    return (f"EXISTS (SELECT 1 FROM dose_confirmation claim WHERE claim.u_id = {alias}.u_id "
-            f"AND {alias}.intk_id = ANY(claim.intk_ids) AND claim.resolution IS NULL "
-            "AND claim.created_at <= $3::timestamptz)")
+def _possibly_taken_sql(alias: str) -> str:
+    """R2/R3's one set of possible intake times for a dose. Unanswered requests count only if made by $3;
+    expired ones must have waited the full answer window (a quick demo reset does not count). A taken dose
+    without an actual time still counts for R3; R2 cannot measure a gap from its NULL time."""
+    return (f"SELECT {alias}.actual_intake_time AS taken_at, FALSE AS awaiting "
+            f"WHERE {alias}.intake_stats = 'taken' UNION ALL "
+            "SELECT claim.created_at, TRUE FROM dose_confirmation claim "
+            f"WHERE claim.u_id = {alias}.u_id AND {alias}.intk_id = ANY(claim.intk_ids) "
+            "AND claim.created_at <= $3::timestamptz "
+            f"AND (({alias}.intake_stats = 'pending_confirmation' AND claim.resolution IS NULL) "
+            f"OR ({alias}.intake_stats IN ('pending','missed') AND claim.resolution = 'expired' "
+            "AND claim.resolved_by IS NULL AND claim.resolved_at >= claim.created_at "
+            f"+ INTERVAL '1 second' * {MIN_ANSWER_WINDOW.total_seconds()}))")
 
 
 def _previous_then_sql(alias: str) -> str:
@@ -163,10 +172,10 @@ def _previous_then_sql(alias: str) -> str:
 
 # Everything the rules need about intake rows $2 of patient $1, judged at $3, with $4 the patient's time zone.
 # previous_time and next_time are the medicine's neighbouring doses as of $3 (next_sql: scheduled ones only).
-# last_taken_at is the other taken dose of the medicine nearest to $3 (a caregiver's answer is judged at an earlier
-# moment, so a dose taken after it counts too), or a dose waiting for a caregiver's answer, at the time the robot
-# asked (last_taken_pending); taken_that_day counts the other doses, taken or waiting so, scheduled on the row's
-# local day. language is that of the patient's latest check-in (the robot's setting), for the patient's sentence.
+# R2 and R3 use _possibly_taken_sql: taken, waiting for family, or expired unanswered after the answer window.
+# last_taken_at is the possible intake nearest to $3 (even a recorded intake after it): actual_intake_time for
+# taken doses, the request's created_at otherwise (last_taken_pending). taken_that_day counts each qualifying
+# other dose once on its scheduled local day. language is the patient's latest check-in language.
 FACTS_SQL = (
     "SELECT i.intk_id, i.u_id, i.med_id, i.intake_stats, i.intake_time_stamp, "
     f"{_previous_then_sql('i')} AS previous_time, {next_sql('i')} AS next_time, "
@@ -175,20 +184,15 @@ FACTS_SQL = (
     "(SELECT c.language FROM conversation c WHERE c.u_id = i.u_id ORDER BY c.started_at DESC LIMIT 1) AS language, "
     "recent.taken_at AS last_taken_at, COALESCE(recent.awaiting, FALSE) AS last_taken_pending, "
     "(SELECT COUNT(*) FROM intake d WHERE d.u_id = i.u_id AND d.med_id = i.med_id AND d.intk_id <> i.intk_id "
-    f"AND (d.intake_stats = 'taken' OR (d.intake_stats = 'pending_confirmation' AND {_claimed_sql('d')})) "
+    f"AND EXISTS ({_possibly_taken_sql('d')}) "
     "AND (d.intake_time_stamp AT TIME ZONE $4::text)::date = (i.intake_time_stamp AT TIME ZONE $4::text)::date) "
     "AS taken_that_day "
     "FROM intake i JOIN medication m ON m.med_id = i.med_id "
-    "LEFT JOIN LATERAL (SELECT doses.taken_at, doses.awaiting FROM ("
-    "SELECT t.actual_intake_time AS taken_at, FALSE AS awaiting FROM intake t WHERE t.u_id = i.u_id "
-    "AND t.med_id = i.med_id AND t.intk_id <> i.intk_id "
-    "AND t.intake_stats = 'taken' AND t.actual_intake_time IS NOT NULL "
-    "UNION ALL "
-    "SELECT claim.created_at, TRUE FROM intake t JOIN dose_confirmation claim ON claim.u_id = t.u_id "
-    "AND t.intk_id = ANY(claim.intk_ids) AND claim.resolution IS NULL AND claim.created_at <= $3::timestamptz "
+    "LEFT JOIN LATERAL (SELECT doses.taken_at, doses.awaiting FROM intake t "
+    f"CROSS JOIN LATERAL ({_possibly_taken_sql('t')}) doses "
     "WHERE t.u_id = i.u_id AND t.med_id = i.med_id AND t.intk_id <> i.intk_id "
-    "AND t.intake_stats = 'pending_confirmation'"
-    ") doses ORDER BY ABS(EXTRACT(EPOCH FROM (doses.taken_at - $3::timestamptz))), doses.taken_at DESC "
+    "AND doses.taken_at IS NOT NULL "
+    "ORDER BY ABS(EXTRACT(EPOCH FROM (doses.taken_at - $3::timestamptz))), doses.taken_at DESC "
     "LIMIT 1) recent ON TRUE "
     "WHERE i.u_id = $1 AND i.intk_id = ANY($2::int[]) ORDER BY i.intake_time_stamp, i.intk_id"
 )

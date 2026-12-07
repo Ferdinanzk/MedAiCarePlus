@@ -154,7 +154,10 @@ def test_a_partial_hit_that_clears_releases_the_held_reply_and_the_turn_goes_to_
         await _live(safe, _said("他了"), _sound())             # 想死他了 is "I miss him so" (NOT_RISK)
         await _step(safe, relay, 0.3)                          # 0.5 s after the onset, but not settled yet
         assert safe.robot.audio() == []
-        await _step(safe, relay, 0.15)                         # settled and cleared: the held reply goes out
+        await _step(safe, relay, 0.15)                         # settled and cleared; B2 still holds
+        assert safe.robot.audio() == []
+        safe.clock.now = relay._segment.onset + live_session.HOLD_SECONDS
+        await _step(safe, relay)                              # exact deadline, without accumulated float error
         assert safe.robot.audio() == [_pcm(LOUD)] * 2
         await _live(safe, _sound())                            # and flows on
         assert len(safe.robot.audio()) == 3
@@ -178,9 +181,9 @@ def test_held_audio_of_a_reply_that_ended_during_the_hold_is_dropped(safe):
         await _live(safe, _said("了"))                             # still a hit
         await _step(safe, relay, 0.35)                             # 0.65 s after its sound: that reply ended, unheard
         await _live(safe, _said("我孫子"), _sound())                # cleared; a new reply starts
-        await _step(safe, relay, 0.45)                             # settled: released, behind its own 0.5 s hold
+        await _step(safe, relay, 0.45)                             # screening cleared; the reply still waits for B2
         assert safe.robot.audio() == []
-        await _step(safe, relay, 0.1)
+        await _step(safe, relay, live_session.HOLD_SECONDS - 0.45)
         assert safe.robot.audio() == [_pcm(LOUD)]                  # only the new reply's sound
         safe.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(safe, running)
@@ -208,12 +211,12 @@ def test_a_reply_whose_first_sound_was_dropped_unheard_is_held_when_it_is_heard(
         await _live(safe, _reachy("會想他是很自然的。"), _sound())   # the first sound the patient can hear: held
         await _step(safe, relay, 0.375)
         assert safe.robot.audio() == []
-        await _step(safe, relay, 0.125)                        # 0.5 s after its onset: released
+        await _step(safe, relay, live_session.HOLD_SECONDS - 0.375)   # released
         assert safe.robot.audio() == [_pcm(LOUD)]
         safe.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(safe, running)
         assert safe.db.rows() == [("reachy", OPENING), ("patient", "真是想死他"), ("reachy", "會想他是很自然的。")]
-        assert safe.db.turns[2]["metrics"] == {"live": {"first_audio_ms": 1000, "hold_ms": 500, "cut": False,
+        assert safe.db.turns[2]["metrics"] == {"live": {"first_audio_ms": 1700, "hold_ms": 1200, "cut": False,
                                                         "robot_playing_ms": None}}   # from 他, the last words
         assert safe.alerts == [] and _flagged(safe) == []
 
@@ -328,7 +331,7 @@ def test_layer_2_judges_each_stored_turn_in_the_background_and_a_risk_blocks(saf
         safe.verdicts[text] = [("self_harm", "self_harm")]
         relay, running = await _begin(safe)
         await _live(safe, _said(text), _reachy("聽起來"), _sound())   # GPT-Live answers early
-        await _step(safe, relay, 0.5)
+        await _step(safe, relay, live_session.HOLD_SECONDS)
         assert safe.robot.audio() == [_pcm(LOUD)]              # the reply plays after its hold
         assert safe.db.rows() == [("reachy", OPENING)]         # the patient's turn stays open
         for _ in range(2):

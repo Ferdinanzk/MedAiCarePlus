@@ -326,3 +326,27 @@ def test_a_consent_change_renders_the_patients_voice_lines_ahead(monkeypatch):
     assert ahead == [7]                                       # memory consent decides whose name the opening uses
     assert client.post("/api/consent", json=_payload(terms_version="old")).status_code == 409
     assert ahead == [7]                                       # refused: nothing changed, nothing rendered
+
+
+@pytest.mark.parametrize("core", [None, False, "old", True])
+@pytest.mark.parametrize("camera", [None, False, "old", True])
+def test_robot_consent_requires_both_current_scopes(core, camera):
+    assert service.ROBOT_SCOPES == ("core", "robot_camera")
+    state = {}
+    for scope, value in zip(service.ROBOT_SCOPES, (core, camera)):
+        if value is not None:
+            state[scope] = {"granted": value is not False,
+                            "terms_version": "old" if value == "old" else config.TERMS_VERSION}
+    assert service.robot_consent_current(state) is (core is True and camera is True)
+
+
+def test_robot_consent_checks_core_first_and_short_circuits(monkeypatch):
+    checked = []
+
+    def current(state, scope):
+        checked.append(scope)
+        return False
+
+    monkeypatch.setattr(service, "is_current", current)
+    assert service.robot_consent_current({}) is False
+    assert checked == ["core"]

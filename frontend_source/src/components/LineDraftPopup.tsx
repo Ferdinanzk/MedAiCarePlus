@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { MessageCircle } from 'lucide-react';
-import { getFaceToken } from '../lib/face-auth';
+import { getFaceAuthHeaders } from '../lib/face-auth';
 import { useNow } from '../hooks/useNow';
 import {
   forgetWantedLineDraft, lineDraftRows, timeLeft, wantedLineDraft, type LineDraftRow,
@@ -29,8 +29,7 @@ export default function LineDraftPopup() {
 
   useEffect(() => {
     let alive = true;
-    const token = getFaceToken();
-    lineDraftRows(token ? { Authorization: `Bearer ${token}` } : {}).then((rows) => {
+    lineDraftRows(getFaceAuthHeaders()).then((rows) => {
       const later = laterIds();
       const wanted = wantedLineDraft();
       // The list LINE's "Open the app" button asked for (even one put off before), else the newest not put off.

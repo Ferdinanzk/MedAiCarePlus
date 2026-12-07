@@ -141,7 +141,7 @@ def test_a_note_while_gpt_live_speaks_is_held_until_its_sound_ends(world, notes)
         assert notes == [] and relay._mood_held["kind"] == "sad"  # held, not sent mid-answer
         await _live(world, _sound())
         assert notes == []
-        await _step(world, relay, live_session.TAIL_SECONDS + 0.1)   # its sound ends
+        await _step(world, relay, max(live_session.HOLD_SECONDS, live_session.TAIL_SECONDS) + 0.1)   # its sound ends
         assert relay._segment is None and _texts(notes) == [SAD_WORDS] and relay._mood_held is None
         assert relay._mood_sent == "sad"
         await _end(world, running)
@@ -161,7 +161,7 @@ def test_only_the_latest_held_note_goes_and_a_lower_reading_never_replaces_the_w
         assert relay._mood_held["kind"] == "sad"
         await relay._tell_mood("worried", world.clock.now, "words")   # newer words: they replace the held note
         assert relay._mood_held["kind"] == "worried" and notes == []
-        await _step(world, relay, live_session.QUIET_SECONDS + 0.1)
+        await _step(world, relay, max(live_session.HOLD_SECONDS, live_session.QUIET_SECONDS) + 0.1)
         assert _texts(notes) == [live_session.mood_note("zh-TW", "worried", "words")]
         await _end(world, running)
 

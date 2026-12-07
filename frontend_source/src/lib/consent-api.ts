@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { downloadBlob } from './download';
 import { faceLogout, getFaceAuthHeaders } from './face-auth';
 
 export type LegalKind = 'core' | 'robot' | 'memory' | 'video';
@@ -93,14 +94,7 @@ export async function postConsent(input: ConsentInput): Promise<ConsentStatus> {
 export async function exportAccount(): Promise<void> {
   const response = await fetch('/api/account/export', { headers: getFaceAuthHeaders(), cache: 'no-store' });
   const blob = await (await checkResponse(response)).blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'medaicareplus-account.zip';
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(blob, 'medaicareplus-account.zip');
 }
 
 export async function deleteAccount(password?: string): Promise<{ deleted: boolean }> {

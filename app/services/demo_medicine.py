@@ -7,11 +7,13 @@ in the queue. Deadlines and progress live on reachy_task for restart recovery.
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from app import config
 from app.database import get_pool
-from app.services import consent_service, line_pause, outbox, robot_timings
+from app.services.dose_medicine import dose_medicine_names
+from app.services.reminder_settings import REMINDER_DEFAULTS, reminder_sql
+from app.services import consent_service, dose_state, line_pause, outbox, robot_timings, visits
 
 log = logging.getLogger(__name__)
 _worker = None
@@ -43,12 +45,9 @@ async def _notice(conn, task, stage, *, dose_ids=None):
     if not consent_service.is_current(state, "core"):
         return
     head = await conn.fetchrow('SELECT name, line_id FROM "user" WHERE u_id = $1', task["u_id"])
-    meds = await conn.fetch(
-        "SELECT m.med_name FROM intake i JOIN medication m ON m.med_id = i.med_id "
-        "WHERE i.u_id = $1 AND i.intk_id = ANY($2::int[]) ORDER BY i.intk_id",
-        task["u_id"], list(dose_ids if dose_ids is not None else task["intk_ids"]))
+    names = await dose_medicine_names(
+        conn, task["u_id"], dose_ids if dose_ids is not None else task["intk_ids"])
     name = (head["name"] if head else None) or "您"
-    names = "、".join(row["med_name"] for row in meds)
     if stage == SEARCH_SECONDS:
         search = detail(task).get("demo_search") or {}
         # Found and then lost from view is not "not found" (retry_stopped, patient_found).
@@ -121,8 +120,9 @@ async def begin_search(conn, task, now=None):
         fields["demo_search"].setdefault("retry_seconds", timings["medicine_retry_seconds"])
         if "demo_rounds" not in fields["demo_search"]:
             retries = await conn.fetchval(
-                "SELECT COALESCE(remind_after_retries, 3) FROM notification_settings WHERE u_id = $1", task["u_id"])
-            fields["demo_search"]["demo_rounds"] = max(1, retries if retries is not None else 3)
+                f"SELECT {reminder_sql('remind_after_retries')} FROM notification_settings WHERE u_id = $1", task["u_id"])
+            fields["demo_search"]["demo_rounds"] = max(
+                1, retries if retries is not None else REMINDER_DEFAULTS["remind_after_retries"])
     await _put(conn, task["task_id"], fields)
     await _notice(conn, task, 0)
     return {**dict(task), "detail": {**meta, **fields}}
@@ -143,15 +143,15 @@ async def _retry(conn, task, search, now):
     # so the minute job could never retry them. Keep them open for the name call.
     # Nest the counter in demo_search: device status already preserves this server
     # field, including on the deployed server without the separate chat-handoff change.
-    from app.services import dose_safety, reachy_tasks, schedule
+    from app.services import dose_safety, schedule
     if search.get("retry_stopped"):
         return False
     round_no = search.get("demo_round", 1)
     rounds = search.get("demo_rounds")
     if rounds is None:
         retries = await conn.fetchval(
-            "SELECT COALESCE(remind_after_retries, 3) FROM notification_settings WHERE u_id = $1", task["u_id"])
-        rounds = max(1, retries if retries is not None else 3)
+            f"SELECT {reminder_sql('remind_after_retries')} FROM notification_settings WHERE u_id = $1", task["u_id"])
+        rounds = max(1, retries if retries is not None else REMINDER_DEFAULTS["remind_after_retries"])
     retry_seconds = search.get("retry_seconds")
     if retry_seconds is None:
         retry_seconds = (await robot_timings.read(conn, task["u_id"]))["medicine_retry_seconds"]
@@ -166,12 +166,10 @@ async def _retry(conn, task, search, now):
     ids = [row["intk_id"] for row in rows]
     if not ids:
         return False
-    not_before = now + timedelta(seconds=retry_seconds)
+    not_before = visits.goes_at("nobody_found", now, retry_seconds)
     ids = await dose_safety.allowed(conn, task["u_id"], ids, at=not_before)
     if not ids:
         return False
-    expires_at = max(task.get("expires_at") or not_before,
-                     not_before + timedelta(minutes=reachy_tasks.MANUAL_TASK_MIN_MINUTES))
     try:
         async with conn.transaction():
             # Free the same slot inside this transaction; its unique open-slot index
@@ -179,9 +177,9 @@ async def _retry(conn, task, search, now):
             await conn.execute(
                 "UPDATE reachy_task SET status = 'not_found', finished_at = $2, lease_until = NULL "
                 "WHERE task_id = $1::uuid", str(task["task_id"]), now)
-            successor = await reachy_tasks.enqueue_reachy_task(
-                conn, task["u_id"], task["slot_time"], ids, "upcoming", expires_at,
-                at=not_before, not_before=not_before,
+            successor = await visits.send(
+                conn, task["u_id"], "nobody_found", ids, now=now, slot=task["slot_time"], seconds=retry_seconds,
+                until=task.get("expires_at"),
                 detail={"demo_search": {"started_at": not_before.isoformat(), "active": False,
                                         "reminded": False, "demo_retry": True,
                                         "demo_round": round_no + 1, "demo_rounds": rounds,
@@ -263,7 +261,7 @@ async def resume(conn, u_id, request_id, now=None):
     Restoring pending and the native safety checks share the wake transaction: a refusal
     rolls everything back. No face verification is waived by a medicine wake.
     """
-    from app.services import dose_safety, reachy_tasks
+    from app.services import dose_safety
     task = await conn.fetchrow(
         "SELECT * FROM reachy_task WHERE u_id = $1 AND status = 'not_found' "
         "AND detail->>'demo_waiting' = 'true' ORDER BY finished_at DESC LIMIT 1 FOR UPDATE", u_id)
@@ -271,19 +269,17 @@ async def resume(conn, u_id, request_id, now=None):
         return None
     meta = detail(task)
     ids = meta.get("demo_waiting_ids", meta.get("demo_skipped_ids", []))
-    rows = await conn.fetch(
-        "UPDATE intake i SET intake_stats = 'pending' FROM medication m "
-        "WHERE i.med_id = m.med_id AND i.u_id = $1 AND i.intk_id = ANY($2::int[]) "
-        "AND i.intake_stats IN ('pending','missed','skipped') AND m.is_active = TRUE RETURNING i.intk_id", u_id, ids)
-    ids = [row["intk_id"] for row in rows]
+    ids = await dose_state.move(conn, u_id, ids, "name_call", only_if=(
+        "EXISTS (SELECT 1 FROM medication m WHERE m.med_id = intake.med_id AND m.is_active = TRUE)"))
     if not ids:
         await _put(conn, task["task_id"], {"demo_waiting": False})
         return None
     now = now or datetime.now(timezone.utc)
     await dose_safety.check(conn, u_id, ids, at=now)
-    task_id = await reachy_tasks.enqueue_reachy_task(
-        conn, u_id, now, ids, "manual", now + timedelta(minutes=15), at=now,
-        detail={"demo_resume": True, "demo_wake_request_id": request_id})
+    said_no = "family_denied" in (meta.get("outcomes") or {}).values()
+    task_id = await visits.send(conn, u_id, "name_call", ids, now=now,
+                                detail={"demo_resume": True, "demo_wake_request_id": request_id,
+                                        **({"family_said_no": True} if said_no else {})})
     if task_id is None:
         raise ValueError("robot_consent_required")
     await _put(conn, task["task_id"], {"demo_waiting": False, "demo_resumed_task": task_id})

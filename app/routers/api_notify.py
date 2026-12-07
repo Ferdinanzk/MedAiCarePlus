@@ -5,15 +5,15 @@ import hashlib
 import hmac
 import json
 import logging
-import secrets
-import string
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from app.config import LINE_CHANNEL_SECRET
 from app.dependencies import get_consented_user
 from app.services.line_service import LineService, verification_success_text
+from app.services.reminder_settings import REMINDER_DEFAULTS
 from app.services import dose_confirmation, dose_safety, dose_video, line_pause, line_photo, outbox
 from app.database import get_pool
+from app.services.family_verification import generate_code
 from app.services import robot_timings
 from pydantic import BaseModel, Field, StrictInt
 from typing import Optional
@@ -50,11 +50,6 @@ def _usable_reply_token(event: dict) -> str | None:
     return event.get("replyToken")
 
 
-def _generate_code(length: int = 8) -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(length))
-
-
 class GenerateCodePayload(BaseModel):
     contact_id: int
 
@@ -65,7 +60,7 @@ async def generate_verification_code(
     user: dict = Depends(get_consented_user),
 ):
     """Generate a verification code for one of the user's family contacts (JSON body: {"contact_id": n})."""
-    code = _generate_code()
+    code = generate_code()
     pool = get_pool()
     async with pool.acquire() as conn:
         updated = await conn.fetchval(
@@ -338,9 +333,7 @@ async def get_notification_settings(user: dict = Depends(get_consented_user)):
                 user["u_id"]
             )
             row = {
-                "remind_before_minutes": 5,
-                "remind_after_minutes": 10,
-                "remind_after_retries": 3,
+                **REMINDER_DEFAULTS,
                 "notify_family_on_missed": True,
                 "notify_family_on_bad_mood": True,
                 "notify_family_on_taken": True,

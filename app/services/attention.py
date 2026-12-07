@@ -25,8 +25,8 @@ speech is for 小慈, in this order (HRI: addressee detection; Google's Look and
    patient has turned away while someone else is there;
 5. follow-up: inside FOLLOW_UP_SECONDS after 小慈 stopped speaking (FOLLOW_UP_QUESTION_SECONDS after a question),
    unless the patient has turned away (Google's Continued Conversation ends "if you start talking to someone else");
-6. alone: no second face for OTHERS_RECENT_SECONDS and the patient not turned away, so a patient alone (also one with
-   dementia who never looks at the robot) is answered as before;
+6. alone: no second face for OTHERS_RECENT_SECONDS, so a patient alone (also one with dementia who never looks at
+   the robot) is answered whichever way they look;
 7. otherwise: side talk.
 
 The mouth (config.LIVE_MOUTH_GATE): look_at also measures how much the patient's lips moved in the landmark packets of
@@ -380,7 +380,7 @@ class AttentionGate:
         elif self.reply_ended_at is not None and not averted and now - self.reply_ended_at <= (
                 FOLLOW_UP_QUESTION_SECONDS if self.reply_question else FOLLOW_UP_SECONDS):
             decision = (ENGAGED, "followup")
-        elif alone and not averted:
+        elif alone:
             decision = (ENGAGED, "alone")
         else:
             decision = (SIDE, "averted" if averted else "others")

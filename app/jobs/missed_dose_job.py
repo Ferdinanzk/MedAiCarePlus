@@ -4,9 +4,10 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services import dose_safety, line_pause, outbox, schedule
+from app.services.reminder_settings import reminder_sql
+from app.services import dose_safety, dose_state, line_pause, outbox, schedule, visits
 from app.services.line_service import missed_dose_alert_text
-from app.services.reachy_tasks import enqueue_reachy_task, meal_retry_waiting_sql
+from app.services.reachy_tasks import HELD_SQL, meal_retry_waiting_sql
 
 log = logging.getLogger(__name__)
 _TZ = ZoneInfo(MEDCARE_TIMEZONE)
@@ -14,7 +15,7 @@ _TZ = ZoneInfo(MEDCARE_TIMEZONE)
 # Group size for intake time-slot bucketing. Intakes whose intake_time_stamp
 # falls within the same 5-minute window for the same user are treated as one
 # "slot" and a single LINE message is sent for the whole slot (per phase).
-SLOT_WINDOW_MINUTES = 5
+SLOT_WINDOW_MINUTES = schedule.SLOT_MINUTES
 # A slot first seen more than this past its last retry was missed while the system was offline: the job runs every
 # minute, so in normal operation it reaches each retry within a run or two.
 OFFLINE_GRACE_SECONDS = 120
@@ -55,7 +56,7 @@ def _reminder_text(head: str, intro: str, closing: str, names: list[str], held: 
 def active_visit_sql(dose: str) -> str:
     """A robot currently holds this dose; a lapsed lease holds nothing."""
     return (f"EXISTS (SELECT 1 FROM reachy_task visit WHERE visit.u_id = {dose}.u_id "
-            "AND visit.status IN ('leased','searching','in_progress') AND visit.lease_until > NOW() "
+            f"AND visit.status IN {HELD_SQL} AND visit.lease_until > NOW() "
             f"AND {dose}.intk_id = ANY(visit.intk_ids))")
 
 
@@ -87,9 +88,9 @@ async def check_missed_doses():
                    i.reminder_sent,
                    i.missed_reminders_sent, m.med_id, m.med_name,
                    u.name AS patient_name, u.line_id AS patient_line_id,
-                   COALESCE(ns.remind_before_minutes, 5) AS remind_before_minutes,
-                   COALESCE(ns.remind_after_minutes, 10) AS remind_after_minutes,
-                   COALESCE(ns.remind_after_retries, 3) AS remind_after_retries,
+                   {reminder_sql('remind_before_minutes', 'ns')} AS remind_before_minutes,
+                   {reminder_sql('remind_after_minutes', 'ns')} AS remind_after_minutes,
+                   {reminder_sql('remind_after_retries', 'ns')} AS remind_after_retries,
                    COALESCE(ns.notify_family_on_missed, TRUE) AS notify_family_on_missed,
                    {meal_retry_waiting_sql('i')} AS meal_retry_waiting,
                    {active_visit_sql('i')} AS active_visit,
@@ -170,8 +171,6 @@ async def check_missed_doses():
             missed_offline = (group_retry_count == 0 and
                               time_since_slot >= remind_after_retries * remind_after_secs + OFFLINE_GRACE_SECONDS and
                               (previous_run is None or previous_run < first_due))
-            # A Reachy task for this slot stays useful until the missed window ends.
-            task_expires_at = slot_time + timedelta(minutes=remind_after_minutes * (remind_after_retries + 1))
             # Overdose protection, judged on this run's clock when a reminder goes out: the robot is sent for the
             # slot's doses it allows (the others' medicines don't keep it from the rest), and the patient's LINE
             # reminder asks only for those, saying why for each one held back. A remind-before longer than
@@ -195,7 +194,9 @@ async def check_missed_doses():
                     return
                 try:
                     async with conn.transaction():
-                        await enqueue_reachy_task(conn, u_id, slot_time, allowed, reason, task_expires_at, at=now)
+                        await visits.send(conn, u_id, reason, allowed, now=now, slot=slot_time,
+                                          until=visits.last_reminder_over(slot_time, remind_after_minutes,
+                                                                         remind_after_retries))
                 except schedule.DoseRefused as refused:
                     log.info("no robot for the %s slot of patient %s: dose %s refused (%s)", slot_label, u_id,
                              refused.intk_id, refused.detail)
@@ -226,7 +227,7 @@ async def check_missed_doses():
                         "UPDATE intake SET reminder_sent = TRUE WHERE intk_id = ANY($1::int[])",
                         intk_ids,
                     )
-                    await send_robot(allowed, "upcoming")
+                    await send_robot(allowed, "dose_soon")
 
             # --- 2. Missed Warnings (one message per retry tick per slot) ---
             if time_since_slot > 0:
@@ -255,31 +256,25 @@ async def check_missed_doses():
                             "WHERE intk_id = ANY($1::int[])",
                             intk_ids,
                         )
-                        await send_robot(allowed, "missed_retry")
+                        await send_robot(allowed, "dose_late")
 
                 # --- 3. Final Missed Alert (one per slot per recipient) ---
                 waiting_ids = [r["id"] for r in group_rows if r["waiting_visit"]]
                 if time_since_slot >= remind_after_retries * remind_after_secs and waiting_ids:
                     # Absence already notified family. Recheck the wait at write time;
                     # the dose can become missed at its normal time without another alert.
-                    await conn.execute(
-                        "UPDATE intake SET intake_stats = 'missed' "
-                        "WHERE intk_id = ANY($1::int[]) AND intake_stats = 'pending' "
-                        f"AND {waiting_visit_sql('intake')} "
+                    await dose_state.move(conn, u_id, waiting_ids, "missed_silently", only_if=(
+                        f"{waiting_visit_sql('intake')} "
                         f"AND NOT {active_visit_sql('intake')} "
-                        f"AND NOT {meal_retry_waiting_sql('intake')}", waiting_ids)
+                        f"AND NOT {meal_retry_waiting_sql('intake')}"))
                 if time_since_slot >= remind_after_retries * remind_after_secs and due_rows:
                     async with conn.transaction():
                         # The hold is read again as the doses are marked (review of quick fix 4): a meal retry that a robot
                         # report queued since this run's first query keeps its dose, which gets no missed mark or alert.
-                        missed = {row["intk_id"] for row in await conn.fetch(
-                            "UPDATE intake SET intake_stats = 'missed', notify_stats = 'sent' "
-                            "WHERE intk_id = ANY($1::int[]) AND intake_stats = 'pending' "
-                            f"AND NOT {active_visit_sql('intake')} "
+                        missed = set(await dose_state.move(conn, u_id, due_ids, "missed", only_if=(
+                            f"NOT {active_visit_sql('intake')} "
                             f"AND NOT {waiting_visit_sql('intake')} "
-                            f"AND NOT {meal_retry_waiting_sql('intake')} RETURNING intk_id",
-                            due_ids,
-                        )}
+                            f"AND NOT {meal_retry_waiting_sql('intake')}")))
                         if not missed:
                             continue
                         med_names = [r["med_name"] for r in due_rows if r["id"] in missed]

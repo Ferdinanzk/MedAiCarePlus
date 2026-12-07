@@ -33,10 +33,7 @@ class DashboardDB(FakeDB):
                 assert self.intakes[intk_id]["intake_stats"] == "taken"
                 self.intakes[intk_id]["taken_notified"] = True
             return "UPDATE"
-        result = await super().execute(query, *args)
-        if "SET intake_stats='taken'" in query:
-            self.intakes[args[0]]["taken_notified"] = False
-        return result
+        return await super().execute(query, *args)
 
 
 @pytest.fixture
@@ -70,7 +67,7 @@ def test_taken_records_all_request_doses_and_suppresses_line(db, monkeypatch):
     assert db.meds[40]["pills_remaining"] == 4
     assert db.meds[41]["pills_remaining"] == 0
     assert db.confirmations[confirmation_id]["resolved_by"] is None
-    assert db.outbox == queued
+    assert db.outbox == [{**row, "status": "cancelled", "last_error": "confirmation_closed"} for row in queued]
 
 
 def test_not_taken_restores_previous_status_without_line(db, monkeypatch):
@@ -89,7 +86,7 @@ def test_not_taken_restores_previous_status_without_line(db, monkeypatch):
     assert not db.intakes[100].get("taken_notified")
     assert not db.intakes[101].get("taken_notified")
     assert db.meds[40]["pills_remaining"] == 5
-    assert db.outbox == queued
+    assert db.outbox == [{**row, "status": "cancelled", "last_error": "confirmation_closed"} for row in queued]
 
 
 def test_no_open_request(db):

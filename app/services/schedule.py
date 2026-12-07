@@ -18,7 +18,23 @@ PRESET_LABELS = {"morning": "早上", "noon": "中午", "night": "晚上", "bedt
 ALL_WEEKDAYS = (1, 2, 3, 4, 5, 6, 7)
 MAX_TIMES_PER_DAY = 8
 HORIZON_DAYS = 30
+# Shared length only: fixed buckets and anchor-relative windows keep their own grouping.
+SLOT_MINUTES = 5
 _TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def same_local_day_sql(dose_alias: str, moment_param: str, tz_param: str) -> str:
+    """A scheduled dose and a moment fall on the patient's same local day.
+
+    Arguments are trusted SQL aliases/placeholders, never patient input.
+    """
+    return (f"({dose_alias}.intake_time_stamp AT TIME ZONE {tz_param}::text)::date = "
+            f"({moment_param}::timestamptz AT TIME ZONE {tz_param}::text)::date")
+
+
+def active_medicine_sql(alias: str) -> str:
+    """Active-medicine predicate (legacy NULL means active); alias is trusted SQL."""
+    return f"COALESCE({alias}.is_active, TRUE)"
 
 
 def load(schedule_time) -> dict:

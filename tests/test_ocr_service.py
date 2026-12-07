@@ -856,7 +856,7 @@ def test_api_ocr_route_times_out_with_a_code(monkeypatch):
             return {}
 
     monkeypatch.setattr(OCRService, "get_instance", lambda: SlowService())
-    monkeypatch.setattr(api_ocr, "OCR_GEMINI_IMAGE_BUDGET", 0.05)
+    monkeypatch.setattr("app.services.ocr_service.OCR_GEMINI_IMAGE_BUDGET", 0.05)
     response = asyncio.run(api_ocr.parse_prescription(file=FakeUpload(), user={"u_id": 1}))
     assert response.status_code == 504
     assert json.loads(response.body)["code"] == "ocr_provider_timeout"

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import dose_facts  # noqa: E402
 
 from app import config  # noqa: E402
-from app.services import conversation, dose_safety, dose_status, schedule  # noqa: E402
+from app.services import conversation, dose_safety, dose_status, memory, schedule  # noqa: E402
 from tests.test_conversation import _eventually, _fake_http_session, _openrouter, _start, _turn, robot  # noqa: E402,F401
 
 TZ = ZoneInfo("Asia/Taipei")
@@ -298,8 +298,10 @@ def test_the_opening_record_is_kept_and_every_reply_gets_it(robot, monkeypatch):
     assert _turn(robot, cid, "我今天去公園散步").status_code == 200
     (reply,) = [request for request in sent if request["kind"] == "reply"]
     roles = [message["role"] for message in reply["messages"]]
-    assert roles[:4] == ["system", "assistant", "tool", "assistant"] and roles[-1] == "user"
-    assert reply["messages"][1]["tool_calls"][0]["id"] == "call_1" and reply["tools"] == [dose_status.TOOL]
+    # The robot fixture has no memory consent: the memory-off line takes the memory block's place.
+    assert roles[:5] == ["system", "system", "assistant", "tool", "assistant"] and roles[-1] == "user"
+    assert reply["messages"][1]["content"] == memory.OFF_LINE["zh-TW"]
+    assert reply["messages"][2]["tool_calls"][0]["id"] == "call_1" and reply["tools"] == [dose_status.TOOL]
     assert "dose_tool" not in robot.db.turns[-1]["metrics"]["server"]
 
 

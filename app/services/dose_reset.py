@@ -6,6 +6,7 @@ medication_supply records deliveries, not doses. Legacy total_intake/medication'
 actual_intake_time have no per-dose provenance and are not used by dose safety;
 leave those legacy display counters rather than guess which route wrote them.
 Emotion, dose_emotion, videos and delivered notifications remain historical evidence.
+Request closure uses dose_confirmation._close to cancel undelivered buttons.
 """
 
 import logging
@@ -18,8 +19,9 @@ from fastapi import HTTPException
 from app import config
 from app.database import get_pool
 from app.jobs.missed_dose_job import _slot_key
-from app.services import schedule
-from app.services.reachy_tasks import meal_retry_waiting_sql
+from app.services.reminder_settings import reminder_sql
+from app.services import dose_confirmation, dose_state, schedule
+from app.services.reachy_tasks import _OPEN_SQL, meal_retry_waiting_sql
 
 log = logging.getLogger(__name__)
 STATUSES = ("taken", "pending_confirmation", "skipped", "missed")
@@ -30,8 +32,8 @@ SCOPE_SQL = (
 )
 DOSES_SQL = (
     "SELECT i.intk_id, i.med_id, i.intake_stats, i.units_taken, i.intake_time_stamp, "
-    "COALESCE(ns.remind_after_minutes, 10) AS remind_after_minutes, "
-    "COALESCE(ns.remind_after_retries, 3) AS remind_after_retries, "
+    f"{reminder_sql('remind_after_minutes', 'ns')} AS remind_after_minutes, "
+    f"{reminder_sql('remind_after_retries', 'ns')} AS remind_after_retries, "
     f"{meal_retry_waiting_sql('i')} AS meal_retry_waiting "
     "FROM intake i JOIN medication m ON m.med_id = i.med_id "
     "LEFT JOIN notification_settings ns ON ns.u_id = i.u_id WHERE " + SCOPE_SQL
@@ -45,7 +47,7 @@ CONFIRMATIONS_SQL = (
 )
 TASKS_SQL = (
     "SELECT task_id FROM reachy_task WHERE u_id = $1 "
-    "AND status IN ('queued','leased','searching','in_progress') "
+    f"AND status IN {_OPEN_SQL} "
     "AND cardinality(intk_ids) > 0 FOR UPDATE NOWAIT"
 )
 
@@ -134,9 +136,7 @@ async def reset_today(u_id: int) -> dict:
                         "UPDATE medication SET pills_remaining = pills_remaining + COALESCE($3::numeric, 1) "
                         "WHERE med_id = $2 AND u_id = $1", u_id, row["med_id"], row["units_taken"])
             for row in confirmations:
-                await conn.execute(
-                    "UPDATE dose_confirmation SET resolution = 'expired', resolved_at = $3, resolved_by = NULL "
-                    "WHERE confirmation_id = $2 AND u_id = $1", u_id, row["confirmation_id"], now)
+                await dose_confirmation._close(conn, row["confirmation_id"], "expired", None, now)
                 closed += 1
             if ids:
                 await conn.execute(
@@ -145,11 +145,7 @@ async def reset_today(u_id: int) -> dict:
                 # Preserve notification status and both reminder counters: resetting a
                 # demo must not replay sent reminders or suppress normal missed alerts.
                 # Past-window rows and already-pending rows are never changed.
-                await conn.execute(
-                    "UPDATE intake SET intake_stats = 'pending', actual_intake_time = NULL, units_taken = NULL, "
-                    "detection_confidence = NULL, detection_method = NULL, emot_id = NULL, taken_notified = FALSE "
-                    "WHERE u_id = $1 AND intk_id = ANY($2::int[])",
-                    u_id, ids)
+                await dose_state.move(conn, u_id, ids, "demo_reset")
             require_idle(u_id)
     except Exception as exc:
         if getattr(exc, "sqlstate", None) in ("55P03", "40P01"):

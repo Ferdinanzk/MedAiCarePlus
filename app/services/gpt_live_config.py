@@ -447,16 +447,18 @@ TOOLS_SCHEMA: list[dict] = [
           {"preset": {"type": "string", "enum": list(EMOTE_PRESETS)}}, ["preset"]),
     _tool("remember",
           "Store a stable preference, routine, event or person in the patient's long-term memory (needs memory "
-          "consent; health, medicine and care facts are refused).",
+          "consent; health, medicine and care facts are refused). If memory is off, say tell_patient plainly.",
           {"fact": {"type": "string", "minLength": 1, "maxLength": 1000},
            "category": {"type": "string", "enum": list(MEMORY_CATEGORIES)}},
           ["fact", "category"]),
-    _tool("get_patient_memory", "Search the patient's long-term memory for context relevant to a query.",
+    _tool("get_patient_memory",
+          "Search usable long-term memory, returning up to five dated notes, just like recall_memory. "
+          "If memory is off, say tell_patient plainly.",
           {"query": {"type": "string", "minLength": 1, "maxLength": 500}}, ["query"]),
     _tool("recall_memory",
           "Look up dated notes from this patient's memory. Call when they ask about a person, plan or event they may "
           "have mentioned before, such as 'will my daughter come?', 'what did I tell you about...', or 'do you "
-          "remember...'. Do not use for medical topics.",
+          "remember...'. Do not use for medical topics. If memory is off, say tell_patient plainly.",
           {"query": {"type": "string", "minLength": 1, "maxLength": 500,
                       "description": "The person, plan or topic in the patient's own words."}}, ["query"]),
     _tool("notify_family",

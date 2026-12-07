@@ -50,8 +50,7 @@ LEFT JOIN LATERAL (
     LIMIT 1) best ON TRUE
 WHERE i.u_id = $1
   AND i.intake_time_stamp >= $2 AND i.intake_time_stamp < $3
-  AND i.intake_time_stamp <= $4
-  AND (i.intake_stats <> 'pending' OR i.intake_time_stamp <= $6)
+  {adherence.due_dose_sql()}
 ORDER BY i.intake_time_stamp
 """
 STATUS = {"taken": "taken", "missed": "missed", "skipped": "skipped", "pending_confirmation": "awaiting",

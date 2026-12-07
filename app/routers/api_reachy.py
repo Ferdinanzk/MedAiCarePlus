@@ -16,7 +16,7 @@ from app.dependencies import get_consented_user
 from app.jobs.missed_dose_job import _slot_key
 from app.routers import api_device
 from app.services import (after_chat, consent_service, dose_confirmation, dose_safety, live_session, memory,
-                          reachy_tasks, robot_control, schedule, voice_lines)
+                          reachy_tasks, robot_control, schedule, visits, voice_lines)
 from app.services.device_auth import hash_token, issue_token
 from app.services.live_session import _in_background
 
@@ -268,8 +268,7 @@ async def checkin_task(user: dict = Depends(get_consented_user)):
             "SELECT device_id FROM reachy_device WHERE u_id = $1 AND revoked_at IS NULL", u_id)
         if device is None:
             raise HTTPException(409, "robot_not_paired")
-        task_id = await reachy_tasks.enqueue_reachy_task(
-            conn, u_id, now, [], "checkin", now + timedelta(minutes=reachy_tasks.MANUAL_TASK_MIN_MINUTES))
+        task_id = await visits.send(conn, u_id, "talk_now", now=now)
         if task_id is None:
             raise HTTPException(403, "robot_consent_required")
     return {"task_id": task_id, "status": "queued", "slot_time": _iso(now)}
@@ -338,7 +337,7 @@ async def manual_task(payload: TaskPayload, user: dict = Depends(get_consented_u
         if device is None:
             raise HTTPException(409, "robot_not_paired")
         slot_time = _slot_key(dose["intake_time_stamp"])
-        slot_end = slot_time + timedelta(minutes=5)
+        slot_end = slot_time + timedelta(minutes=schedule.SLOT_MINUTES)
         rows = await conn.fetch(
             "SELECT i.intk_id FROM intake i JOIN medication m ON m.med_id = i.med_id "
             "WHERE i.u_id = $1 AND i.intake_stats IN ('pending','missed') "
@@ -349,9 +348,7 @@ async def manual_task(payload: TaskPayload, user: dict = Depends(get_consented_u
         allowed = set(await dose_safety.allowed(conn, u_id, [row["intk_id"] for row in rows], at=now))
         intk_ids = [row["intk_id"] for row in rows if row["intk_id"] in allowed or row["intk_id"] == payload.intk_id]
         intk_ids = intk_ids or [payload.intk_id]
-        expires_at = await reachy_tasks.manual_expires_at(conn, u_id, slot_time, datetime.now(timezone.utc))
-        task_id = await reachy_tasks.enqueue_reachy_task(conn, u_id, slot_time, intk_ids, "manual", expires_at,
-                                                         at=now)
+        task_id = await visits.send(conn, u_id, "use_reachy", intk_ids, now=now, slot=slot_time)
         if task_id is None:
             raise HTTPException(403, "robot_consent_required")
         task = await conn.fetchrow(
@@ -377,13 +374,13 @@ async def _clear_demo_doses(conn, u_id: int, intk_ids: list[int]) -> None:
     await conn.execute(
         "UPDATE reachy_task SET status = 'aborted', finished_at = NOW(), lease_until = NULL, "
         "detail = COALESCE(detail, '{}'::jsonb) || jsonb_build_object('reason', 'demo_reset') "
-        "WHERE u_id = $1 AND status IN ('queued','leased','searching','in_progress') AND intk_ids && $2::int[] "
+        f"WHERE u_id = $1 AND status IN {reachy_tasks._OPEN_SQL} AND intk_ids && $2::int[] "
         "AND intk_ids <@ $2::int[]",
         u_id, intk_ids)
     await conn.execute(
         "UPDATE reachy_task SET intk_ids = ARRAY(SELECT intk_id "
         "FROM unnest(intk_ids) WITH ORDINALITY AS kept(intk_id, n) WHERE intk_id <> ALL($2::int[]) "
-        "ORDER BY n) WHERE u_id = $1 AND status IN ('queued','leased','searching','in_progress') "
+        f"ORDER BY n) WHERE u_id = $1 AND status IN {reachy_tasks._OPEN_SQL} "
         "AND intk_ids && $2::int[] AND NOT intk_ids <@ $2::int[]",
         u_id, intk_ids)
     now = datetime.now(timezone.utc)
@@ -460,7 +457,7 @@ async def _demo_dose(u_id: int) -> dict:
         if (now.second, now.microsecond) == (0, 0):
             now += timedelta(microseconds=1)
         slot_time = _slot_key(now)
-        slot_end = slot_time + timedelta(minutes=5)
+        slot_end = slot_time + timedelta(minutes=schedule.SLOT_MINUTES)
         open_dose = await conn.fetchval(
             "SELECT intk_id FROM intake WHERE u_id = $1 "
             "AND intake_stats IN ('pending','missed','pending_confirmation') "
@@ -472,9 +469,7 @@ async def _demo_dose(u_id: int) -> dict:
             "INSERT INTO intake (u_id, med_id, intake_time_stamp, intake_stats, notify_stats, reminder_sent) "
             "VALUES ($1, $2, $3, 'pending', 'pending', TRUE) RETURNING intk_id", u_id, med_id, now)
         await dose_safety.check(conn, u_id, [intk_id], at=now)
-        expires_at = await reachy_tasks.manual_expires_at(conn, u_id, slot_time, now)
-        task_id = await reachy_tasks.enqueue_reachy_task(conn, u_id, slot_time, [intk_id], "manual", expires_at,
-                                                         at=now)
+        task_id = await visits.send(conn, u_id, "demo_dose", [intk_id], now=now, slot=slot_time)
         if task_id is None:
             raise HTTPException(403, "robot_consent_required")
         task = await conn.fetchrow(

@@ -12,8 +12,8 @@ camera's view.
 - reachy_tasks: the wake task's detail, the payload's wake, the robot's status details never dropping or setting it, a
   lapsed wake lease aborted, the wake call leased first among check-ins;
 - the heartbeat's wake_call, also on stop_all;
-- the live relay: a wake chat opens with wake_ack and starts at once from the words said with the name, camera first
-  and the face rule waived only until the camera's first sighting, the chat's first pause or WAKE_WAIVER_SECONDS
+- the live relay: a wake chat opens with ack for a request, otherwise wake_ack, and starts from the kept words;
+  camera first and the face rule waived only until the camera's first sighting, the chat's first pause or WAKE_WAIVER_SECONDS
   without a stretch, case A only on a confirmed name (said twice too) and only while the switch is on, every safety
   layer still on (risky wake words start no stretch; words a failed start never sent are stored and judged);
 - the text chat's opening for a wake task, and the words said with the name in it.
@@ -409,6 +409,13 @@ def test_confirmed_name_resumes_waiting_medicine_without_creating_a_conversation
     assert resume.await_count == 1
 
 
+def test_the_wake_route_accepts_fifteen_seconds_and_refuses_one_more_sample(w):
+    assert wake.MAX_SECONDS == 15.0   # the owner's limit, 6 Dec 2026
+    _refused(w.post(body=_utterance(wake.MAX_SECONDS) + b"\x00\x00"), 413, "audio_too_long")
+    answer = w.post(seconds=wake.MAX_SECONDS)
+    assert answer.status_code == 200 and answer.json() == {"task_id": WAKE_TASK}
+
+
 def test_the_wake_route_checks_in_order_and_names_each_refusal(w, monkeypatch):
     """Everything wrong at once; putting one right at a time shows the next check, in the order of the contract."""
     monkeypatch.setattr(config, "LIVE_VOICE_TEST", False)
@@ -425,7 +432,7 @@ def test_the_wake_route_checks_in_order_and_names_each_refusal(w, monkeypatch):
     _refused(w.post(), 403, "checkin_consent_required")
     w.consent = dict(CHECKIN)
     _refused(w.post(seconds=0.2), 422, "audio_too_short")
-    _refused(w.post(seconds=8.5), 413, "audio_too_long")
+    _refused(w.post(seconds=wake.MAX_SECONDS + 0.5), 413, "audio_too_long")
     _refused(w.post(body=_utterance(1.0) + b"\x00"), 422, "audio_not_pcm16")
     _refused(w.post(), 409, "wake_off")                                 # the patient's switch
     w.conn.switch, w.models.words = True, False
@@ -855,19 +862,20 @@ async def _end(w, running):
     await _over(w, running)
 
 
-def test_a_wake_chat_opens_with_wake_ack_and_starts_at_once_from_the_words_said_with_the_name(woke):
+def test_a_wake_chat_opens_with_ack_and_starts_at_once_from_the_words_said_with_the_name(woke):
     async def scenario():
         words = [_pcm(level, 100) for level in range(1, 21)]           # 「小慈，我跌倒了」: 2 s the server kept
-        wake.keep(TASK_ID, 7, b"".join(words))
+        wake.keep(TASK_ID, 7, b"".join(words), "小慈，我跌倒了")
+        ack = voice_lines.line_text("ack", "zh-TW")
         relay, running = await _start(woke)
         ready = woke.robot.json("ready")[0]
-        assert ready["speech_text"] == conversation.speech_text(ACK, "zh-TW") == "我在，有什么事吗？"
-        assert ready["clip"] == {"id": "wake_ack", "key": voice_lines.key_for("wake_ack", ACK, "zh-TW", "marin")}
-        assert woke.db.rows() == [("reachy", ACK)]                       # the opening turn
+        assert ready["speech_text"] == conversation.speech_text(ack, "zh-TW") == "嗯"
+        assert ready["clip"] == {"id": "ack", "key": voice_lines.key_for("ack", ack, "zh-TW", "marin")}
+        assert woke.db.rows() == [("reachy", ack)]                       # the opening turn
         await relay._starting                                            # no speech signal, no sighting needed
         (client,) = woke.clients
         assert client.audio[:20] == words                               # the request said with the name goes first
-        assert ACK in client.args[3]                                     # GPT-Live knows 小慈 already answered
+        assert ack in client.args[3]                                     # GPT-Live knows 小慈 already answered
         assert relay._phase == "running" and (relay._gate.state, relay._gate.reason) == (ENGAGED, "name")
         assert wake.take(TASK_ID, 7) is None                             # taken once
         assert NOT_SEEN not in woke.robot.json()
@@ -875,6 +883,36 @@ def test_a_wake_chat_opens_with_wake_ack_and_starts_at_once_from_the_words_said_
         assert woke.db.chat()["live"]["wake"] == {"case": "idle", "verified_at_seconds": None}
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("text", [None, "", "小慈", "Reachy, are you there?"])
+def test_a_name_alone_or_no_kept_transcript_opens_with_wake_ack(woke, text):
+    async def scenario():
+        if text is not None:
+            wake.keep(TASK_ID, 7, _pcm(300, 2000), text)
+        relay, running = await _start(woke)
+        ready = woke.robot.json("ready")[0]
+        assert ready["speech_text"] == conversation.speech_text(ACK, "zh-TW")
+        assert ready["speech_text"]
+        assert ready["clip"] == {"id": "wake_ack", "key": voice_lines.key_for("wake_ack", ACK, "zh-TW", "marin")}
+        assert woke.db.rows() == [("reachy", ACK)]
+        if relay._starting is not None:
+            await relay._starting
+        await _end(woke, running)
+
+    asyncio.run(scenario())
+
+
+def test_live_wake_takes_the_utterance_once_and_uses_the_request_owner():
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(live_session))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+             and node.func.value.id == "wake"]
+    assert sum(node.func.attr == "take" for node in calls) == 1
+    assert sum(node.func.attr == "has_request" for node in calls) == 1
 
 
 def test_camera_first_and_the_face_rule_are_waived_only_until_the_camera_first_sees_the_patient(woke):
@@ -912,7 +950,7 @@ def test_camera_first_and_the_face_rule_are_waived_only_until_the_camera_first_s
 
 def test_a_wake_chat_without_the_gate_still_starts_unseen(woke):
     async def scenario():
-        woke.switch = False                                              # the attention switch off: no gate
+        woke.switch = woke.db.attention = False                          # the attention switch off: no gate
         relay, running = await _start(woke)
         assert relay._gate is None and relay._waived
         await _speak(woke)
@@ -996,7 +1034,7 @@ def test_the_waiver_ends_at_the_wake_chats_first_pause_when_nobody_ever_comes_in
 
 def test_without_the_gate_the_waiver_also_ends_at_the_first_pause(woke):
     async def scenario():
-        woke.switch = False                                              # the attention switch off: no gate
+        woke.switch = woke.db.attention = False                          # the attention switch off: no gate
         wake.keep(TASK_ID, 7, b"".join(_wake_words()))
         relay, running = await _start(woke)
         await relay._starting
@@ -1099,7 +1137,7 @@ def test_words_said_with_the_name_are_stored_and_judged_when_the_first_stretch_c
 
 def test_a_slow_start_never_drops_the_words_said_with_the_name(woke):
     async def scenario():
-        utterance = b"".join(_wake_words(8.0))                           # 8 s: the longest the route takes
+        utterance = b"".join(_wake_words(wake.MAX_SECONDS))              # the longest the route takes
         wake.keep(TASK_ID, 7, utterance)
         woke.start_gate = asyncio.Event()
         relay, running = await _start(woke)

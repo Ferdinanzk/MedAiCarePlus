@@ -448,7 +448,7 @@ test('turning check-ins off withdraws memory too and deletes the notes when conf
     ['robot', { cloud_voice: false, conversation_analysis: false, safety_alerts: false }],
     ['memory', { conversation_memory: false }],
   ]);
-  expect(dialogs).toEqual([expect.stringMatching(DELETE_ALL)]);
+  expect(dialogs).toEqual(['確定要關閉每日關心嗎？記憶功能（記住聊天內容）也會一起關閉。', expect.stringMatching(DELETE_ALL)]);
   await expect(checkinSwitch(page)).not.toBeChecked();
   await expect(memorySwitch(page)).toHaveCount(0);
 });
@@ -463,8 +463,86 @@ test('turning the Reachy camera off withdraws memory too', async ({ page }) => {
   await clickCentred(page.getByRole('button', { name: /Turn off the Reachy camera|關閉 Reachy 鏡頭/ }));
   await expect.poll(() => api.memoryDeletes).toEqual(['/api/memory?confirm=all']);
   expect(kindsAndScopes(api.consentPosts)).toEqual([['robot', { robot_camera: false }], ['memory', { conversation_memory: false }]]);
-  expect(dialogs).toEqual([expect.stringMatching(/Turn off the Reachy camera\?|確定要關閉 Reachy 鏡頭嗎/),
+  expect(dialogs).toEqual(['確定要關閉 Reachy 鏡頭嗎？機器人將被取消配對。記憶功能（記住聊天內容）也會一起關閉。',
                            expect.stringMatching(DELETE_ALL)]);
+});
+
+for (const english of [false, true]) {
+  for (const memory of [false, true]) {
+    test(`camera withdrawal names memory only when on (${english ? 'en' : 'zh-TW'}, memory ${memory})`, async ({ page }) => {
+      await seedSession(page);
+      const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true, memory });
+      await page.goto('/settings');
+      await expect(memorySwitch(page)).toBeVisible();
+      if (english) await page.getByRole('button', { name: '中文' }).first().click();
+      const dialogs: string[] = [];
+      page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
+      await clickCentred(page.getByRole('button', { name: /Turn off the Reachy camera|關閉 Reachy 鏡頭/ }));
+      const base = english ? 'Turn off the Reachy camera? The robot will be unpaired.' : '確定要關閉 Reachy 鏡頭嗎？機器人將被取消配對。';
+      const extra = english ? " Memory ('Remember our chats') will be turned off too." : '記憶功能（記住聊天內容）也會一起關閉。';
+      expect(dialogs).toEqual([base + (memory ? extra : '')]);
+      expect(api.consentPosts).toEqual([]);
+      expect(api.paired).toBe(true);
+      expect(api.memoryDeletes).toEqual([]);
+    });
+  }
+
+  test(`re-pairing offers memory through its notice (${english ? 'en' : 'zh-TW'})`, async ({ page }) => {
+    await seedSession(page);
+    const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true });
+    await page.goto('/settings');
+    if (english) await page.getByRole('button', { name: '中文' }).first().click();
+    const reminder = reachyCard(page).getByRole('status').filter({ hasText: /Memory is off:|記憶功能目前關閉：/ });
+    await expect(memorySwitch(page)).not.toBeChecked();
+    await expect(reminder).toHaveCount(0);
+    page.once('dialog', dialog => void dialog.accept());
+    await clickCentred(page.getByRole('button', { name: /Turn off the Reachy camera|關閉 Reachy 鏡頭/ }));
+    await clickCentred(page.getByRole('button', { name: /Read the Reachy notice|閱讀 Reachy 聲明/ }));
+    await clickCentred(page.getByRole('button', { name: /Allow the Reachy camera|允許小慈於服藥時間開啟鏡頭/ }));
+    await expect(reminder).toHaveText(english ? "Memory is off: 小慈 won't remember your chats." : '記憶功能目前關閉：小慈不會記得你們的聊天。');
+    // The reminder works even before the separate pairing button is pressed.
+    await clickCentred(reachyCard(page).getByRole('button', { name: /^(Turn on memory|開啟記憶功能)$/ }));
+    await expect(page.getByText('Family contacts never see your memory notes.')).toBeVisible();
+    expect(kindsAndScopes(api.consentPosts)).toEqual([['robot', { robot_camera: false }], ['robot', { robot_camera: true }]]);
+    expect(api.scopes.conversation_memory).toBe(false);
+    await clickCentred(page.getByRole('button', { name: /Pair a Reachy robot|配對 Reachy 機器人/ }));
+    await expect(memorySwitch(page)).not.toBeChecked();
+    await expect(reminder).toBeVisible();
+    await clickCentred(page.getByRole('button', { name: /Accept and turn on memory|同意並開啟記憶功能/ }));
+    await expect(memorySwitch(page)).toBeChecked();
+    await expect(reminder).toHaveCount(0);
+  });
+}
+
+test('cancelling check-ins withdrawal leaves check-ins and memory on', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true, memory: true });
+  await page.goto('/settings');
+  const dialogs: string[] = [];
+  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
+  await clickCentred(checkinSwitch(page));
+  expect(dialogs).toEqual(['確定要關閉每日關心嗎？記憶功能（記住聊天內容）也會一起關閉。']);
+  await expect(checkinSwitch(page)).toBeChecked();
+  await expect(memorySwitch(page)).toBeChecked();
+  expect(api.consentPosts).toEqual([]);
+  expect(api.memoryDeletes).toEqual([]);
+});
+
+test('the memory-off reminder can be dismissed without granting memory', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page);
+  await page.goto('/settings');
+  await clickCentred(page.getByRole('button', { name: /Read the Reachy notice|閱讀 Reachy 聲明/ }));
+  await clickCentred(page.getByRole('button', { name: /Allow the Reachy camera|允許小慈於服藥時間開啟鏡頭/ }));
+  const reminder = reachyCard(page).getByRole('status').filter({ hasText: '記憶功能目前關閉：' });
+  await expect(reminder).toBeVisible();
+  await clickCentred(reminder.locator('..').getByRole('button', { name: /Cancel|取消/ }));
+  await expect(reminder).toHaveCount(0);
+  await clickCentred(page.getByRole('button', { name: /Pair a Reachy robot|配對 Reachy 機器人/ }));
+  await expect(page.getByText('rdv1.secret-token')).toBeVisible();
+  await expect(reminder).toHaveCount(0);
+  expect(kindsAndScopes(api.consentPosts)).toEqual([['robot', { robot_camera: true }]]);
+  expect(api.scopes.conversation_memory).toBe(false);
 });
 
 test('the conversations page lists what Reachy remembers and deletes one note', async ({ page }) => {

@@ -496,7 +496,7 @@ def test_the_line_waits_out_a_screening_hold(world):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("enabled, expected", [(True, 0.5), (False, 0.0)])
+@pytest.mark.parametrize("enabled, expected", [(True, live_session.HOLD_SECONDS), (False, 0.0)])
 def test_reply_captures_configured_safety_pause_when_audio_starts(world, monkeypatch, enabled, expected):
     async def scenario():
         monkeypatch.setattr(live_session.live_reply_hold, "_hold", enabled)
@@ -1966,3 +1966,13 @@ def test_the_backends_completion_flow_records_before_it_applauds():
     assert "the status is refused" not in words
     assert "refused_not_due" in unrecorded and "refused_expired" in unrecorded and "no dose" in unrecorded
     assert "refused_too_soon" not in unrecorded and "refused_max_reached" not in unrecorded
+
+
+@pytest.mark.parametrize("language", ["zh-TW", "en"])
+def test_memory_off_backstop_explains_the_switch(language):
+    from app.services import memory
+    relay = types.SimpleNamespace(language=language)
+    answer = {"available": False, "reason": "memory_off", "tell_patient": memory.OFF_TELL_PATIENT[language]}
+    assert live_session.LiveRelay._intent_line(relay, "memory", {"ok": True, "result": answer}) == answer["tell_patient"]
+    assert live_session.LiveRelay._intent_line(relay, "memory", {
+        "ok": True, "result": {"available": True, "notes": []}}) == live_session.INTENT_LINES["memory_empty"][language]

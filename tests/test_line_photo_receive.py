@@ -419,7 +419,7 @@ def test_unreadable_photo_codes(env, code):
 ])
 def test_reader_errors_and_timeout_are_busy(env, monkeypatch, error, code):
     if error is None:
-        monkeypatch.setattr(line_photo, "OCR_GEMINI_IMAGE_BUDGET", 0.05)
+        monkeypatch.setattr("app.services.ocr_service.OCR_GEMINI_IMAGE_BUDGET", 0.05)
         env.ocr = FakeOCR(result=_result(_med("PANADOL")), delay=0.3)
     else:
         env.ocr = FakeOCR(error=error)

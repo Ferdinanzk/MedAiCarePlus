@@ -65,6 +65,8 @@ export default function ReachyCard() {
   const [listening, setListening] = useState(false);
   const [checkins, setCheckins] = useState(false);
   const [memory, setMemory] = useState(false);
+  const [memoryOffNotice, setMemoryOffNotice] = useState(false);
+  const [memoryNoticeTop, setMemoryNoticeTop] = useState(false);
   const [notice, setNotice] = useState<LegalResponse | null>(null);
   const [memoryNotice, setMemoryNotice] = useState<LegalResponse | null>(null);
   const [token, setToken] = useState('');
@@ -112,7 +114,9 @@ export default function ReachyCard() {
     setListening(next.listening);
     setCheckins(next.checkins);
     setMemory(next.memory);
+    if (next.memory) setMemoryOffNotice(false);
     showStatus(next.robot);
+    return next;
   }, [load, showStatus]);
 
   useEffect(() => {
@@ -213,7 +217,8 @@ export default function ReachyCard() {
       document_sha256: notice.sha256, scopes: { robot_camera: true }, source: 'pairing',
     });
     setNotice(null);
-    await refresh();
+    const next = await refresh();
+    setMemoryOffNotice(!next.memory);
   });
 
   const pair = () => run(async () => {
@@ -258,7 +263,7 @@ export default function ReachyCard() {
   });
 
   const withdraw = () => run(async () => {
-    if (!confirm(t('reachy.withdrawConfirm'))) return;
+    if (!confirm(t(memory ? 'reachy.withdrawConfirmMemory' : 'reachy.withdrawConfirm'))) return;
     const legal = await fetchLegal('robot', i18n.language);
     if (status?.paired) await unpairReachy();
     await postConsent({
@@ -310,6 +315,7 @@ export default function ReachyCard() {
   });
 
   const toggleCheckins = (value: boolean) => run(async () => {
+    if (!value && memory && !confirm(t('reachy.checkinsOffConfirmMemory'))) return;
     const legal = await fetchLegal('robot', i18n.language);
     // On: everything a check-in needs (the notice: check-ins only with safety alerts). Off: the conversation
     // scopes only; the microphone stays as the "I finished" switch has it.
@@ -438,6 +444,18 @@ export default function ReachyCard() {
   const cameraRate = !camera || camera.state === 'idle' ? null
     : cameraProblem ? '—' : camera.fps != null ? `${camera.fps.toFixed(1)} fps` : null;
 
+  // The memory notice opens next to what asked for it: the reminder after pairing again (shown before the memory
+  // switch exists, which needs a paired robot), or the switch.
+  const memoryNoticeView = memoryNotice && (
+    <div className="space-y-4">
+      <div className="max-h-96 overflow-y-auto rounded-xl border border-gray-100 p-4"><LegalDocument document={memoryNotice.document} /></div>
+      <div className="flex flex-col sm:flex-row gap-3">
+        <button onClick={acceptMemory} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('memory.acceptNotice')}</button>
+        <button onClick={() => setMemoryNotice(null)} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium">{t('common.cancel')}</button>
+      </div>
+    </div>
+  );
+
   return (
     <section className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm space-y-4" aria-labelledby="reachy-title">
       <div className="flex items-center gap-3">
@@ -469,6 +487,18 @@ export default function ReachyCard() {
       {status && consented && !status.paired && (
         <button onClick={pair} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('reachy.pair')}</button>
       )}
+
+      {memoryOffNotice && !memory && (
+        <div className="rounded-xl bg-blue-50 p-4 space-y-3 text-blue-900">
+          <p role="status" className="text-sm">{t('reachy.memoryOffNotice')}</p>
+          <div className="flex flex-col sm:flex-row gap-3">
+            <button onClick={() => { setMemoryNoticeTop(true); void toggleMemory(true); }} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('reachy.turnOnMemory')}</button>
+            <button onClick={() => setMemoryOffNotice(false)} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium">{t('common.cancel')}</button>
+          </div>
+        </div>
+      )}
+
+      {memoryNoticeTop && memoryNoticeView}
 
       {token && (
         <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 space-y-2">
@@ -607,22 +637,14 @@ export default function ReachyCard() {
           {(checkins || memory) && (
             <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
               <input type="checkbox" className="mt-1 w-5 h-5" checked={memory} disabled={busy}
-                onChange={event => void toggleMemory(event.target.checked)} />
+                onChange={event => { setMemoryNoticeTop(false); void toggleMemory(event.target.checked); }} />
               <span>
                 <span className="block text-sm font-medium text-gray-900">{t('memory.switch')}</span>
                 <span className="block text-xs text-gray-500 mt-1">{t('memory.switchHelp')}</span>
               </span>
             </label>
           )}
-          {memoryNotice && (
-            <div className="space-y-4">
-              <div className="max-h-96 overflow-y-auto rounded-xl border border-gray-100 p-4"><LegalDocument document={memoryNotice.document} /></div>
-              <div className="flex flex-col sm:flex-row gap-3">
-                <button onClick={acceptMemory} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('memory.acceptNotice')}</button>
-                <button onClick={() => setMemoryNotice(null)} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium">{t('common.cancel')}</button>
-              </div>
-            </div>
-          )}
+          {!memoryNoticeTop && memoryNoticeView}
           {checkins && status.alert_contacts === 0 && (
             <p role="alert" className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">
               {t('reachy.noAlertContacts')}

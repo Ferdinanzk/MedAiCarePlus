@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { downloadBlob } from '../lib/download';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle, AudioLines, Bot, ChevronDown, ChevronUp, Clock, Download, Loader2, MessageCircle, Trash2, User } from 'lucide-react';
 import {
@@ -168,14 +169,7 @@ function timingsCsv(items: ConversationMetricTurn[]): string {
 
 function saveFile(name: string, text: string) {
   // The byte-order mark makes Excel read the file as UTF-8.
-  const url = URL.createObjectURL(new Blob(['﻿', text], { type: 'text/csv;charset=utf-8' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(new Blob(['﻿', text], { type: 'text/csv;charset=utf-8' }), name);
 }
 
 function TimingsPanel({ summary, stages, onError }: {

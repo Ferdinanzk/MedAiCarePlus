@@ -1,6 +1,6 @@
 """Landmark packets in exactly the shape the browser worker posts (monitorWorker.ts)."""
 
-# Must equal FACE_INDICES / HAND_INDICES in app/services/monitor_service.py (checked by a test).
+# Wire-format indices shared by packet builders and the monitor.
 FACE_INDICES = (1, 10, 13, 14, 33, 61, 152, 263, 291)
 HAND_INDICES = (0, 4, 5, 6, 8, 9, 10, 12, 14, 16, 17, 18, 20)
 MAX_FACES, MAX_HANDS, MAX_POSES = 4, 8, 4   # model options, and the server's payload limits

@@ -39,7 +39,7 @@ from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
 from app.services import (affect, ai_settings, consent_service, conversation, current_time, dose_confirmation,
                           dose_emotion, dose_event, dose_safety, dose_status, dose_video, memory, monitor_service,
-                          outbox, reminders, schedule, weather_lookup, web_search)
+                          outbox, reminders, schedule, visits, weather_lookup, web_search)
 from app.services.gpt_live_config import (DANCES, DEFAULT_DANCE_REPEAT, EMOTE_PRESETS, EMOTION_MOVES, MAX_DANCE_REPEAT,
                                           MEMORY_CATEGORIES, POSTURES, SEVERITIES, TIME_SCOPES, TOOL_NAMES, URGENCIES)
 
@@ -86,6 +86,19 @@ TIMEOUTS = {"camera": 6.0, "identify_medicine": OCR_SECONDS + 6.0, "verify_medic
             "dance": 12.0, "stop_dance": 6.0, "play_emotion": 12.0,
             "get_current_time": 3.0, "search_web": web_search.TIMEOUT + 4.0,   # measured 6-12 s (14 Oct 2026)
             "set_reminder": 10.0, "cancel_reminder": 6.0}
+# One sharing classification: cheap, pure data lookups need matching arguments so a different question
+# gets its own answer. Camera / label reads share by name: another look is costly and may move the robot.
+SHARE_BY_ARGUMENTS = frozenset({
+    "get_patient_memory", "recall_memory", "get_weather", "search_web",
+    "get_medication_schedule", "check_medication_due", "get_current_time", "get_emotion_history",
+    "get_current_emotion", "get_pill_intake_result",
+})
+# Explicit complement: a new schema tool must be classified deliberately. record_medication_taken is keyed by dose.
+SHARE_BY_NAME = frozenset({
+    "camera", "describe_view", "identify_medicine", "verify_medication", "verify_prescription",
+    "start_pill_intake_detection", "record_medication_taken", "trigger_antenna_emote", "remember",
+    "notify_family", "emergency_alert", "set_reminder", "cancel_reminder", "dance", "stop_dance", "play_emotion",
+})
 # Closing GPT-Live (an ending, a companion pause) never cuts these short: a dose request, a note to family or an alert
 # GPT-Live asked for runs to its end within its TIMEOUTS entry (agent_bridge.AgentLiveClient.close), while the other
 # tools are cancelled. The companion's quiet pause waits while one runs (ToolRegistry.finishing) and for GPT-Live's
@@ -106,8 +119,8 @@ NOTE_LIMIT = 3                   # notify_family messages one conversation may s
 RESULTS = ("taken", "not_taken", "still_monitoring", "uncertain")   # get_pill_intake_result's results
 SCHEDULE_SQL = ("SELECT i.intk_id, i.med_id, m.med_name, i.intake_stats, i.intake_time_stamp, i.actual_intake_time "
                 "FROM intake i JOIN medication m ON m.med_id = i.med_id WHERE i.u_id = $1 "
-                "AND COALESCE(m.is_active, TRUE) "
-                "AND (i.intake_time_stamp AT TIME ZONE $3::text)::date = ($2::timestamptz AT TIME ZONE $3::text)::date "
+                f"AND {schedule.active_medicine_sql('m')} "
+                f"AND {schedule.same_local_day_sql('i', '$2', '$3')} "
                 "ORDER BY i.intake_time_stamp, i.intk_id")
 DOSES_SQL = ("SELECT i.intk_id, i.med_id, m.med_name, i.intake_stats, i.intake_time_stamp, i.actual_intake_time "
              "FROM intake i JOIN medication m ON m.med_id = i.med_id "
@@ -208,11 +221,10 @@ class ServerCareBackend:
     `monotonic`; `ocr` is the OCR service, found on first use."""
 
     def __init__(self, u_id: int, conversation_id: str, task_id: str | None, language: str, *, pool=get_pool,
-                 clock=time.time, monotonic=time.monotonic, ocr=None, memory_enabled: bool = True,
+                 clock=time.time, monotonic=time.monotonic, ocr=None,
                  native_medication_visit: bool = False):
         self.u_id, self.conversation_id, self.task_id, self.language = u_id, conversation_id, task_id, language
         self._pool, self.clock, self.monotonic, self._ocr = pool, clock, monotonic, ocr
-        self.memory_enabled = memory_enabled
         self.native_medication_visit = native_medication_visit
         self.medicine_names: set[str] = set()
         self._medicine_names_task: asyncio.Task | None = None
@@ -658,22 +670,21 @@ class ServerCareBackend:
                             "note": "The dose changed while starting. Respect its current state; do not repeat it."}
                 now = schedule.current_time()
                 slot = _slot_key(locked[0]["intake_time_stamp"])
-                expires = await reachy_tasks.manual_expires_at(conn, self.u_id, slot, now)
-                task_id = await reachy_tasks.enqueue_reachy_task(
-                    conn, self.u_id, slot, intk_ids, "manual", expires, at=now)
+                task_id = await visits.send(conn, self.u_id, "agreed_in_chat", intk_ids, now=now, slot=slot)
                 if task_id is None:
                     raise ToolError("robot_not_available_or_consent_required")
                 task = await conn.fetchrow(
                     "SELECT intk_ids, status, not_before FROM reachy_task WHERE task_id = $1::uuid FOR UPDATE", task_id)
                 if task is None or not set(intk_ids).issubset(task["intk_ids"]):
                     raise ToolError("medicine_slot_busy")
-                if task["not_before"] is not None and task["not_before"] > now:
-                    raise ToolError("medicine_visit_not_ready")
+                if task["status"] == "queued" and task["not_before"] is not None:
+                    await conn.execute("UPDATE reachy_task SET not_before = NULL WHERE task_id = $1::uuid", task_id)
                 if task["status"] != "queued":
                     if str(task_id) != str(self.task_id) or task["status"] != "in_progress":
                         raise ToolError("medicine_slot_busy")
                     # This chat holds the dose task itself. The existing retry handoff ends
                     # the chat, releases its slot, then rechecks and queues these open doses.
+                    expires = await visits.useful_until(conn, self.u_id, "agreed_in_chat", now, slot)
                     await conn.execute(
                         "UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || "
                         "jsonb_build_object('retry_due', jsonb_build_object('intk_ids', $2::int[], "
@@ -1114,11 +1125,12 @@ class ServerCareBackend:
         return memory.consent_current(await consent_service.get_state(self.u_id))
 
     async def remember(self, fact: str, category: str) -> dict:
+        if not await self._memory_on():
+            return {"stored": False, "reason": "memory_off",
+                    "tell_patient": memory.OFF_TELL_PATIENT.get(self.language, memory.OFF_TELL_PATIENT["zh-TW"])}
         kind = MEMORY_KIND.get(category)
         if kind is None:
             return {"stored": False, "reason": "category_not_stored"}   # care notes and the like: never memory
-        if not await self._memory_on():
-            return {"stored": False, "reason": "memory_consent_off"}
         clean = memory.validate_fact({"kind": kind, "text": fact[:memory.TEXT_MAX]}, today=memory.local_today(),
                                      source="chat")
         if clean is None:
@@ -1132,21 +1144,12 @@ class ServerCareBackend:
                 "reason": None if stored else "not_stored"}
 
     async def get_patient_memory(self, query: str) -> dict:
-        if not await self._memory_on():
-            return {"available": False, "reason": "memory_consent_off", "facts": []}
-        facts = await self._db(lambda conn: memory.current_facts(conn, self.u_id))
-        needle = memory._fold(query)
-        words = [w for w in needle.replace("_", " ").split() if len(w) >= 2]
-        found = [f for f in facts if needle in memory._fold(f["subject"]) or needle in memory._fold(f["text"])
-                 or any(w in memory._fold(f["text"]) for w in words)]
-        return {"available": True, "total_facts": len(facts),
-                "facts": [{"kind": f["kind"], "subject": f["subject"], "text": f["text"],
-                           "event_date": f["event_date"].isoformat() if f.get("event_date") else None}
-                          for f in found[:10]]}
+        return await self.recall_memory(query)
 
     async def recall_memory(self, query: str) -> dict:
-        if not self.memory_enabled or not await self._memory_on():
-            return {"available": False, "reason": "memory_off"}
+        if not await self._memory_on():
+            return {"available": False, "reason": "memory_off",
+                    "tell_patient": memory.OFF_TELL_PATIENT.get(self.language, memory.OFF_TELL_PATIENT["zh-TW"])}
         from app.services import memory_graph
 
         try:
@@ -1316,9 +1319,10 @@ class ToolRegistry:
 
     async def run_intent(self, name: str, args: dict) -> dict:
         """Run a tool for the relay's backstop (live_session, services/tool_intents.py): GPT-Live did not ask for it.
-        A call GPT-Live makes for the same tool within INTENT_SHARE_SECONDS gets this run's answer instead of a
-        second run (a second dance, a second camera look); for record_medication_taken, only a call for the same dose
-        (_shared_as). A FINISH_ON_CLOSE run (a claim's record) is held as it starts, so the chat's end waits for every
+        A call GPT-Live makes within INTENT_SHARE_SECONDS shares this run as decided by _shared_as: actions and
+        camera / label reads by name (avoiding a second dance or camera look; record_medication_taken by dose),
+        cheap data lookups only with the same normalised arguments.
+        A FINISH_ON_CLOSE run (a claim's record) is held as it starts, so the chat's end waits for every
         record of a claim (finish_wait)."""
         run = asyncio.ensure_future(self._run(name, args))
         self._intent_runs[self._shared_as(name, args)] = (self.clock(), run)
@@ -1328,10 +1332,24 @@ class ToolRegistry:
 
     @staticmethod
     def _shared_as(name: str, args) -> str | tuple:
-        """Which backstop run a call shares: the tool's, except record_medication_taken, which the claim of a slot
-        runs once per dose, so a call shares only the run of the same dose argument (round 3 of 17 Oct 2026:
-        GPT-Live's call for one dose got another dose's answer and was never filed). A call with no matching run
-        executes normally."""
+        """The sole sharing key: actions and camera / label reads by name, record_medication_taken by dose,
+        cheap data lookups by all arguments.
+        Lookup strings reuse memory's Chinese fold, case-fold and collapse whitespace; null object arguments are
+        omitted as in _call. For argument-shared tools, no semantic rephrasing: a different question executes
+        normally, never gets the answer to the backstop's question. Argument types and names remain distinct."""
+        if name in SHARE_BY_ARGUMENTS:
+            def normalise(value):
+                if isinstance(value, str):
+                    return " ".join(memory._fold(value).casefold().split())
+                if isinstance(value, dict):
+                    return {key: normalise(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [normalise(item) for item in value]
+                return value
+
+            if isinstance(args, dict):
+                args = {key: value for key, value in args.items() if value is not None}
+            return name, json.dumps(normalise(args), sort_keys=True, ensure_ascii=False)
         if name != "record_medication_taken":
             return name
         dose = args.get("medication_id") if isinstance(args, dict) else None

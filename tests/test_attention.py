@@ -91,15 +91,22 @@ def test_the_follow_up_window_is_longer_after_a_question_and_ends_when_they_turn
     assert gate.decide(105.0, TURNED) == (SIDE, "averted")
 
 
-def test_a_patient_alone_is_answered_as_before_unless_turned_away():
+def test_a_patient_alone_is_answered_whichever_way_they_look():
     gate = AttentionGate(0.0)
     assert gate.decide(100.0, ALONE) == (ENGAGED, "alone")
     gate = AttentionGate(0.0)
-    assert gate.decide(100.0, ALONE._replace(yaw=0.6)) == (SIDE, "averted")   # on the phone, turned away
+    assert gate.decide(100.0, ALONE._replace(yaw=0.6)) == (ENGAGED, "alone")   # alone, turned away
     gate = AttentionGate(0.0)
     gate.observe(SIDEWAYS, 100.0)                                 # a second face 59 s ago: not alone yet
     assert gate.decide(159.0, ALONE) == (SIDE, "others")
     assert gate.decide(161.0 + attention.STICKY_VOICE_SECONDS, ALONE) == (ENGAGED, "alone")
+
+
+def test_an_averted_patient_is_side_talk_when_another_face_was_seen_recently():
+    gate = AttentionGate(0.0)
+    gate.observe(SIDEWAYS, 100.0)                                 # the other face has since left the frame
+    now = 100.0 + attention.OTHERS_RECENT_SECONDS - 1.0
+    assert gate.decide(now, ALONE._replace(yaw=0.6)) == (SIDE, "averted")
 
 
 NOBODY = Look(faces=0, patient=False, yaw=None, width=None, age=0.2)

@@ -97,6 +97,78 @@ def test_a_line_waits_while_the_robot_still_plays_and_gives_up_after_speak_wait_
     asyncio.run(scenario())
 
 
+def test_a_reminder_waits_for_patient_speech_then_plays(world):
+    async def scenario():
+        relay, running = await _begin(world)
+        relay._speech_at = world.clock.now
+        before = len(_chunks(world))
+        waits = []
+
+        async def sleep(seconds):
+            assert len(_chunks(world)) == before
+            waits.append(seconds)
+            world.clock.now += seconds
+            await asyncio.sleep(0)
+
+        relay.sleep = sleep
+        assert await relay.speak("x", PCM)
+        assert waits and world.clock.now - relay._speech_at >= live_session.WEB_END_SPEECH_GAP_SECONDS
+        assert b"".join(_chunks(world)[before:]) == PCM
+        assert relay._talk_held is None                         # polling is not a web press
+        world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
+        await _over(world, running)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kept_audio", [False, True])
+def test_a_reminder_gives_up_while_patient_words_stay_busy_even_after_the_web_cap(world, kept_audio):
+    async def scenario():
+        relay, running = await _begin(world)
+        started = world.clock.now
+        relay._speech_waiting = kept_audio
+        relay._speech_at = started
+        held = (started - live_session.WEB_END_TALK_MAX_SECONDS, started)
+        relay._talk_held = held
+        if not kept_audio:
+            assert relay.patient_speaking() is False             # the web press may end now
+        before = len(_chunks(world))
+
+        async def sleep(seconds):
+            world.clock.now += seconds
+            relay._speech_at = world.clock.now                 # the patient keeps talking
+            await asyncio.sleep(0)
+
+        relay.sleep = sleep
+        assert not await relay.speak("x", PCM)
+        assert world.clock.now - started >= live_session.SPEAK_WAIT_SECONDS
+        assert len(_chunks(world)) == before
+        assert ("reachy", "x") not in world.db.rows()
+        assert relay._talk_held == held                         # polling never extends the web wait
+        relay._speech_waiting = False
+        world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
+        await _over(world, running)
+
+    asyncio.run(scenario())
+
+
+def test_reminder_patient_speech_check_calls_the_shared_owner():
+    import ast
+    from pathlib import Path
+
+    source = Path(live_session.__file__).read_text(encoding="utf-8-sig")
+    tree = ast.parse(source)
+    speak = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "speak")
+    busy = next(node for node in ast.walk(speak) if isinstance(node, ast.FunctionDef) and node.name == "busy")
+    calls = [node for node in ast.walk(busy) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr == "patient_speaking"]
+    assert len(calls) == 1
+    assert any(arg.arg == "for_web" and isinstance(arg.value, ast.Constant) and arg.value.value is False
+               for arg in calls[0].keywords)
+    assert not {"_patient", "_speech_at", "_side", "_speech_waiting", "_pause_began", "_talk_held"} & {
+        node.attr for node in ast.walk(busy) if isinstance(node, ast.Attribute)}
+
+
 def test_a_paused_companion_chat_plays_the_line_and_keeps_no_echo_as_pre_roll(companion):
     async def scenario():
         relay, running = await companion_chat._start(companion)
@@ -183,3 +255,15 @@ def test_a_task_without_a_reminder_opens_as_before(companion):
 ])
 def test_the_reminder_of_a_task_is_read_from_its_detail(task, expected):
     assert live_session._reminder_of(task) == expected
+
+
+@pytest.mark.parametrize("heard, stored", [
+    ("[suck teeth] 要吃藥了嗎?我看看喔。", "要吃藥了嗎?我看看喔。"),             # stored on 5 Dec 2026
+    ("好, [sigh] 我來看看喔。", "好,我來看看喔。"),                              # stored on 5 Dec 2026
+    ("好[laughs]我來看看喔。", "好我來看看喔。"),
+    ("Okay [sigh] let me see.", "Okay let me see."),
+    ("[chuckles]", ""),
+    ("您的藥是 [B] 還是 【飯後】?", "您的藥是 [B] 還是 【飯後】?"),   # a capital or one letter, Chinese brackets: words
+])
+def test_sound_labels_never_reach_reachys_stored_line(heard, stored):
+    assert live_session.without_sound_labels(heard) == stored

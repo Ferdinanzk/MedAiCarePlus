@@ -40,13 +40,13 @@ import numpy as np
 
 from app import config
 from app.database import get_pool
-from app.services import ai_settings, attention, conversation, reachy_names, side_talk
+from app.services import ai_settings, attention, conversation, reachy_names, side_talk, visits
 
 log = logging.getLogger(__name__)
 
 RATE = side_talk.RATE
 MIN_SECONDS = 0.3                  # the utterance the robot posts: at least this long ...
-MAX_SECONDS = 8.0                  # ... and at most this long (a name and the request said with it)
+MAX_SECONDS = 15.0                 # ... and at most this long (a name and the request said with it)
 MIN_BYTES = int(MIN_SECONDS * RATE) * 2   # PCM16: two bytes a sample
 MAX_BYTES = int(MAX_SECONDS * RATE) * 2
 WAKE_MIN_GAP_SECONDS = 30.0        # after a wake, no other for this long (the patient's; both cases)
@@ -54,7 +54,7 @@ WAKE_MAX_PER_HOUR = 10             # tries that reached the name check in the la
 HOUR_SECONDS = 3600.0
 TRUSTED_SPOTTER_WORDS = ("小慈",)  # 30 Nov 2026: the robot's spotter hearing these confirms without the transcript
 KEEP_SECONDS = 60.0                # the confirmed utterance waits this long for its chat (take); an answer for retries
-TASK_SECONDS = 120                 # a wake task not leased by then expires: the robot never wakes for a stale call
+TASK_SECONDS = visits.VISITS["wake_call"].useful * 60   # then it expires: the robot never wakes for a stale call
 SWITCH_SQL = 'SELECT reachy_wake FROM "user" WHERE u_id = $1'   # the Reachy card's 「叫名字喚醒小慈」
 # The spotter's words the robot may report (side_talk.KEYWORDS, after the @, each once: 小慈 has a line per tone):
 # logged as they are, anything else as "?"

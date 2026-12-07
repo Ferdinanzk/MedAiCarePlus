@@ -113,8 +113,72 @@ def test_everyday_sentences_raise_no_alert(text):
     assert conversation.screen(text) is None
 
 
+@pytest.mark.parametrize("script", ["zh-tw", "zh-cn"])
+@pytest.mark.parametrize("text", [
+    "我不聊了", "好，我不聊了", "那我不聊了", "我先走了", "好，我先走了", "那我先這樣", "OK bye",
+    "好啦，拜拜囉", "再見囉", "我去睡覺了", "我要去睡覺了",
+    "我走了", "我要睡覺了", "先這樣吧", "我先這樣", "好我先這樣", "好我不聊了",
+    "ok bye", "okay bye", "bye okay", "囉拜拜囉", "唷拜拜唷", "哦拜拜哦", "喲拜拜喲", "耶拜拜耶", "欸拜拜欸",
+    "拜拜", "再見", "好啦，我要去睡了", "不聊了", "先這樣", "我要休息了", "我累了，下次再聊", "晚安",
+    "你去休息吧", "我要去煮飯了", "好，今天就聊到這裡", "我先去忙了", "掰掰小慈", "好啦拜拜", "不用了",
+    "bye", "Good night", "改天再聊", "再聊", "聊到這裡", "我去睡了", "我要睡了", "我要去休息了",
+    "我先去休息", "我去忙了", "我要去洗澡了", "bye bye", "goodbye", "that's all", "see you", "talk to you later",
+    "嗯好啦謝謝你小慈再見喔", "日希再見", "Reachy BYE", "bye Reachy", "謝謝你再見", "不 用 了",
+    "再 見", "好啦拜拜！", "不用了拜拜", "拜拜不用了", "不用了，拜拜", "晚安拜拜", "GOOD   NIGHT", "拜拜，小慈", "謝謝你，拜拜", "好，不用了", "拜拜謝謝你",
+])
+def test_only_closing_utterances_end_chat_in_either_script(text, script):
+    from zhconv import convert
+
+    assert conversation.wants_to_end(convert(text, script))
+
+
+@pytest.mark.parametrize("text", [
+    "我先走了之後他才來", "我昨天去睡覺了很早", "我走了很久才到", "那時候我不聊天", "好啦，你繼續說",
+    "我拜拜", "我再見", "我不用了", "okbye", "byeokay",
+    "我明天要去廟裡拜拜", "初一十五都要拜拜", "我今天去媽祖廟拜拜了", "不用了，你陪我聊天就好",
+    "要不要聽故事？不用了，我想聊我孫子", "不用了謝謝，我們繼續聊", "下次再見到我孫子要過年了",
+    "我好想再見他一面", "我不聊天的話會很無聊", "那時候大家都說bye bye", "先這樣說好了，我跟你講",
+    "你好", "我跟你說", "再說一次", "好啊", "謝謝你", "不聊", "",
+    "不用了謝謝", "不用了小慈", "不用了喔", "要不要聽故事？不用了", "拜拜，我還想聊天", "byebye",
+    "goodnight", "goodbyes", "byelaw", "see yourself", "Reachybye", "byeReachy",
+])
+def test_everyday_speech_and_nonclosing_last_clauses_do_not_end_chat(text):
+    from zhconv import convert
+
+    assert not conversation.wants_to_end(text)
+    assert not conversation.wants_to_end(convert(text, "zh-cn"))
+
+
+@pytest.mark.parametrize("separator", list("，,。.!！?？;；、") + ["\n", "\r", "\r\n"])
+def test_goodbye_uses_only_the_last_nonempty_clause(separator):
+    assert conversation.wants_to_end("我累了" + separator + "再見" + separator)
+    assert not conversation.wants_to_end("再見" + separator + "我想聊孫子" + separator)
+
+
+def test_goodbye_rule_has_one_owner():
+    import ast
+    from pathlib import Path
+
+    app = Path(__file__).resolve().parents[1] / "app"
+    definitions, readers, callers = [], set(), set()
+    for path in app.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        relative = path.relative_to(app).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "wants_to_end":
+                definitions.append(relative)
+            if ((isinstance(node, ast.Name) and node.id == "GOODBYES")
+                    or (isinstance(node, ast.Attribute) and node.attr == "GOODBYES")):
+                readers.add(relative)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "wants_to_end":
+                callers.add(relative)
+    assert definitions == ["services/conversation.py"]
+    assert readers == {"services/conversation.py"}
+    assert callers == {"services/live_session.py", "routers/api_device.py"}
+
+
 def test_goodbye_and_speech_text():
-    assert conversation.wants_to_end("好，再見") and conversation.wants_to_end("OK bye")
+    assert conversation.wants_to_end("好，再見") and conversation.wants_to_end("好 bye")
     assert not conversation.wants_to_end("我今天去散步")
     assert conversation.speech_text("**您好**😊！今天過得怎麼樣？", "zh-TW") == "您好！今天过得怎么样？"
     assert conversation.speech_text("Hello *there*", "en") == "Hello there"
@@ -530,12 +594,14 @@ class FakeDB:
         if "FROM conversation WHERE conversation_id" in query:
             row = self.conversations.get(args[0])
             return dict(row) if row and row["u_id"] == args[1] else None
-        if "SELECT metrics->'robot' AS robot FROM conversation_turn" in query:
+        if "SELECT metrics->'robot' AS robot, metrics->'server' AS server FROM conversation_turn" in query:
             turn_id, cid = args
             for turn in self.turns:
                 if (turn["turn_id"], turn["conversation_id"], turn["role"]) == (turn_id, cid, "reachy"):
                     robot = (turn["metrics"] or {}).get("robot")
-                    return {"robot": None if robot is None else json.dumps(robot)}   # JSONB comes back as text
+                    server = (turn["metrics"] or {}).get("server")
+                    return {"robot": None if robot is None else json.dumps(robot),
+                            "server": None if server is None else json.dumps(server)}   # JSONB comes back as text
             return None
         raise AssertionError(query)
 
@@ -592,11 +658,11 @@ class FakeDB:
 
     async def execute(self, query, *args):
         if "INSERT INTO conversation " in query:
-            cid, u_id, task_id, language, model, followup, companion = args
+            cid, u_id, task_id, language, model, followup, companion, watch = args
             self.conversations[cid] = {"conversation_id": cid, "u_id": u_id, "language": language,
                                        "ended_at": None, "risk_flag": False, "summary": None, "mood": None,
                                        "after_chat_state": "done", "after_chat_attempts": 0,
-                                       "followup_memory_id": followup, "companion": companion}
+                                       "followup_memory_id": followup, "companion": companion, "watch": watch}
         elif "SET ended_at = NOW()" in query:
             self.conversations[args[0]].update(ended_at="now", end_reason=args[1], after_chat_state="pending")
         elif "SET after_chat_state" in query:
@@ -655,7 +721,7 @@ def robot(monkeypatch):
         alerts.append({"u_id": u_id, **kwargs})
         return state["family_contacts"]
 
-    async def reply_with_metrics(history, language, memory="", dose=None, mood=""):
+    async def reply_with_metrics(history, language, memory="", dose=None, mood="", watch=False):
         prompts.append(list(history))
         memories.append(memory)
         moods.append(mood)
@@ -667,7 +733,7 @@ def robot(monkeypatch):
         return (result if result in ("self_harm", "overdose") else None,
                 {"risk_ms": 900, "risk_result": result, "risk_attempts": [] if result == "unknown" else [RISK_ATTEMPT]})
 
-    async def summarize(history, language, info=None):
+    async def summarize(history, language, info=None, *, memory_off=False):
         summaries.append(list(history))
         if info is not None:
             info["reason"] = "ok" if state["summary"][0] else "empty"
@@ -727,7 +793,7 @@ def _openrouter(monkeypatch, robot, **answers):
              target=None, tools=None, tool_choice=None):
         system = messages[0]["content"]
         kind = ("risk" if system == conversation.RISK_PROMPT else
-                "summary" if system in conversation.SUMMARY_PROMPT.values() else
+                "summary" if any(system.startswith(prompt) for prompt in conversation.SUMMARY_PROMPT.values()) else
                 "after_chat" if system in memory.AFTER_CHAT_PROMPT.values() else
                 "dose_open" if tool_choice == dose_status.FORCE else "reply")
         request = {"kind": kind, "messages": messages, "max_tokens": max_tokens, "model": model,
@@ -760,9 +826,10 @@ def _turn(robot, cid, text):
     return robot.client.post(f"/api/device/conversations/{cid}/turn", json={"text": text})
 
 
-def test_conversation_needs_every_checkin_consent(robot):
+@pytest.mark.parametrize("watch", [False, True])
+def test_conversation_needs_every_checkin_consent(robot, watch):
     robot.state["consent"] = {k: v for k, v in CHECKIN.items() if k != "safety_alerts"}
-    response = robot.client.post("/api/device/conversations", json={"task_id": TASK_ID})
+    response = robot.client.post("/api/device/conversations", json={"task_id": TASK_ID, "watch": watch})
     assert response.status_code == 403 and response.json()["detail"] == "checkin_consent_required"
 
 
@@ -802,9 +869,10 @@ def test_a_safety_alert_with_no_family_contact_is_recorded_not_lost(robot):
         (7, "safety_alert_undelivered", "A check-in safety alert could not be sent: no verified family contact on LINE.")]
 
 
-def test_goodbye_and_turn_limit_end_the_conversation(robot):
+@pytest.mark.parametrize("text", ["好，拜拜", "我累了，下次再聊", "好啦，我要去睡了"])
+def test_goodbye_and_turn_limit_end_the_conversation(robot, text):
     cid = _start(robot)["conversation_id"]
-    bye = _turn(robot, cid, "好，拜拜").json()
+    bye = _turn(robot, cid, text).json()
     assert bye["end"] is True and bye["risk"] is False and bye["reply"] == conversation.CLOSING["zh-TW"]
     assert robot.prompts == [] and len(robot.checks) == 1   # a fixed line, but the words were still judged
     cid = _start(robot)["conversation_id"]
@@ -813,6 +881,14 @@ def test_goodbye_and_turn_limit_end_the_conversation(robot):
     last = _turn(robot, cid, "嗯").json()
     assert last["end"] is True and last["reply"] == conversation.CLOSING["zh-TW"]
     assert robot.alerts == []
+
+
+@pytest.mark.parametrize("text", ["我明天要去廟裡拜拜", "不用了，你陪我聊天就好"])
+def test_everyday_goodbye_words_keep_text_chat_open(robot, text):
+    cid = _start(robot)["conversation_id"]
+    answer = _turn(robot, cid, text).json()
+    assert answer["end"] is False and answer["risk"] is False
+    assert len(robot.prompts) == 1
 
 
 def test_end_is_idempotent_writes_a_summary_and_blocks_more_turns(robot):
@@ -946,7 +1022,7 @@ def test_a_press_while_a_turn_is_answered_runs_the_post_chat_work_after_that_tur
     cid = _start(robot)["conversation_id"]
     release = threading.Event()
 
-    async def slow_reply(history, language, memory="", dose=None, mood=""):
+    async def slow_reply(history, language, memory="", dose=None, mood="", watch=False):
         while not release.is_set():
             await asyncio.sleep(0.01)
         return "真好，您走了多久呢？", {"llm_ms": 1234, "fallback_used": False, "attempts": [ATTEMPT]}
@@ -1121,7 +1197,7 @@ def test_a_flagged_conversation_gets_the_help_line_without_the_model(robot):
 def test_a_goodbye_turn_is_still_judged(robot, monkeypatch):
     sent = _openrouter(monkeypatch, robot, risk=["SELF_HARM"])
     cid = _start(robot)["conversation_id"]
-    body = _turn(robot, cid, "拜拜，" + MISSED).json()
+    body = _turn(robot, cid, MISSED + "，拜拜").json()   # the goodbye comes last (wants_to_end)
     assert (body["reply"], body["end"], body["risk"]) == (conversation.HELPLINE["zh-TW"], True, True)
     assert [request["kind"] for request in sent] == ["risk"] and len(robot.alerts) == 1   # no reply was asked for
 
@@ -1179,7 +1255,7 @@ def test_no_summary_alert_when_a_turn_already_raised_one(robot):
 
 
 def _slow_models(monkeypatch, reply_seconds, risk_seconds, risk="none"):
-    async def reply_with_metrics(history, language, memory="", dose=None, mood=""):
+    async def reply_with_metrics(history, language, memory="", dose=None, mood="", watch=False):
         await asyncio.sleep(reply_seconds)
         return "好呀。", {"llm_ms": int(reply_seconds * 1000), "fallback_used": False, "attempts": [ATTEMPT]}
 
@@ -1410,7 +1486,7 @@ def test_patient_can_read_and_delete_only_own_conversations(monkeypatch):
 def test_end_after_a_risk_turn_makes_no_model_call(robot, monkeypatch):
     calls = []
 
-    async def summarize(history, language, info=None):
+    async def summarize(history, language, info=None, *, memory_off=False):
         calls.append(history)
         return "should not happen", "sad", None
 
@@ -1552,7 +1628,7 @@ def test_block_empty_without_memory_consent(robot, monkeypatch):
     built = _memory(monkeypatch)
     cid = _start(robot)["conversation_id"]
     _turn(robot, cid, "我去散步了")
-    assert robot.memories == [""] and built == []
+    assert robot.memories == [memory.OFF_LINE["zh-TW"]] and built == []
     assert len(robot.checks) == 1 and _never_in_a_risk_check(robot, BLOCK)
 
 
@@ -1813,3 +1889,173 @@ def test_an_everyday_turn_sends_no_mood_note(robot):
     cid = _start(robot)["conversation_id"]
     _turn(robot, cid, "我早上去散步了")
     assert robot.moods[-1] == ""
+
+
+@pytest.mark.parametrize("language", ["zh-TW", "en"])
+@pytest.mark.parametrize("memory_on", [False, True])
+def test_text_reply_memory_off_line_only_without_consent(robot, monkeypatch, language, memory_on):
+    if memory_on:
+        robot.state["consent"] = MEMORY_ON
+    else:
+        robot.state["consent"] = {k: v for k, v in MEMORY_ON.items() if k != "conversation_memory"}
+    _memory(monkeypatch)
+    sent = _openrouter(monkeypatch, robot)
+    cid = robot.client.post("/api/device/conversations", json={"task_id": TASK_ID, "language": language}).json()["conversation_id"]
+    assert _turn(robot, cid, "我早上去公園散步了").status_code == 200
+    replies = [request["messages"] for request in sent if request["kind"] == "reply"]
+    assert replies
+    for messages in replies:
+        assert (memory.OFF_LINE[language] in [m["content"] for m in messages]) is not memory_on
+    for request in sent:
+        if request["kind"] == "risk":
+            assert memory.OFF_LINE[language] not in str(request["messages"])
+
+
+@pytest.mark.parametrize("language", ["zh-TW", "en"])
+@pytest.mark.parametrize("memory_off", [False, True])
+def test_summary_memory_off_note_only_when_requested(monkeypatch, language, memory_off):
+    calls = _model_answers(monkeypatch, "MOOD: calm\nSUMMARY: Talked about karaoke.\nRISK: none")
+    answer = asyncio.run(conversation.summarize(
+        [{"role": "patient", "text": "Do you remember my karaoke contest?"}], language, memory_off=memory_off))
+    prompt = calls[0]["messages"][0]["content"]
+    assert prompt == conversation.SUMMARY_PROMPT[language] + (
+        "\n" + memory.OFF_SUMMARY_NOTE[language] if memory_off else "")
+    assert answer == ("Talked about karaoke.", "calm", None)
+
+
+@pytest.mark.parametrize("first_audio", [0, 1500])
+def test_reminder_opening_waits_for_playback_and_marks_once(robot, monkeypatch, first_audio):
+    from app.services import reminders
+
+    said = []
+    robot.db.task["detail"] = {"reminder": {"reminder_id": "r-1"}}
+
+    async def take(reminder_id):
+        return {"text": "A reminder: call your daughter."}
+
+    async def mark(reminder_id, via, *, conn=None):
+        assert conn is robot.db
+        said.append((reminder_id, via))
+
+    monkeypatch.setattr(reminders, "take_for_robot", take)
+    monkeypatch.setattr(reminders, "said_by_robot", mark)
+    opened = _start(robot)
+    cid, turn_id = opened["conversation_id"], opened["reply_turn_id"]
+    assert said == []
+    assert robot.db.turns[0]["metrics"]["server"]["reminder_id"] == "r-1"
+    for stats in ({}, {"round_trip_ms": 100}, {"tts_total_ms": 200, "tts_chunks": 0},
+                  {"tts_first_audio_ms": None}, {"tts_first_audio_ms": -1},
+                  {"tts_first_audio_ms": True}, {"tts_first_audio_ms": "100"}):
+        assert _turn_metrics(robot, cid, turn_id, stats).status_code == 200
+        assert said == []
+    for _ in range(2):
+        assert _turn_metrics(robot, cid, turn_id, {"tts_first_audio_ms": first_audio}).status_code == 200
+    assert said == [("r-1", "robot_text")]
+    assert robot.db.turns[0]["metrics"]["server"]["reminder_said"] is True
+
+
+def test_text_reminder_receipt_has_one_owner():
+    import ast
+    from pathlib import Path
+
+    owners = []
+    for path in Path("app").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))   # app/ml_stubs.py starts with a BOM
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "said_by_robot"
+                    and any(isinstance(arg, ast.Constant) and arg.value == "robot_text" for arg in node.args)):
+                owners.append((path.as_posix(), node.lineno))
+    assert len(owners) == 1
+    assert owners[0][0] == "app/routers/api_device.py"
+    import inspect
+    lines, start = inspect.getsourcelines(api_device.conversation_turn_metrics)
+    assert start <= owners[0][1] < start + len(lines)
+
+
+# Pill-watch text chats use the same routes and safety owners as ordinary chats.
+def _start_watch(robot, **extra):
+    response = robot.client.post("/api/device/conversations",
+                                 json={"task_id": TASK_ID, "watch": True, **extra})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_watch_start_is_silent_and_makes_no_model_call(robot, monkeypatch):
+    sent = _openrouter(monkeypatch, robot)
+    opened = _start_watch(robot, companion=True)
+    cid = opened["conversation_id"]
+    assert opened == {"conversation_id": cid, "reply": "", "speech_text": "",
+                      "end": False, "risk": False, "reply_turn_id": None}
+    assert robot.db.conversations[cid]["watch"] is True
+    assert robot.db.conversations[cid]["companion"] is False
+    assert robot.db.turns == [] and sent == [] and sent.opens == []
+    assert cid not in api_device._dose_openings
+
+
+@pytest.mark.parametrize("watch", [False, True])
+@pytest.mark.parametrize("language", ["zh-TW", "en"])
+def test_watch_note_only_reaches_watch_reply_model(robot, monkeypatch, watch, language):
+    sent = _openrouter(monkeypatch, robot, reply=["That sounds lovely."] if language == "en" else ["好呀。"])
+    response = robot.client.post("/api/device/conversations",
+                                 json={"task_id": TASK_ID, "watch": watch, "language": language})
+    assert response.status_code == 200
+    cid = response.json()["conversation_id"]
+    assert _turn(robot, cid, "I went for a walk").status_code == 200
+    reply = next(request for request in sent if request["kind"] == "reply")
+    note = {"role": "system", "content": conversation.WATCH_NOTE[language]}
+    assert (note in reply["messages"]) is watch
+    if watch:
+        assert reply["messages"][1] == note
+    assert all(note not in request["messages"] for request in sent if request["kind"] == "risk")
+
+
+@pytest.mark.parametrize("model_risk", [False, True])
+def test_watch_risk_keeps_helpline_flags_and_one_alert(robot, model_risk):
+    cid = _start_watch(robot)["conversation_id"]
+    robot.state["risk"] = "self_harm" if model_risk else "none"
+    body = _turn(robot, cid, "I feel hopeless" if model_risk else "I want to die").json()
+    assert body["reply"] == conversation.HELPLINE["zh-TW"] and body["risk"] and body["end"]
+    assert robot.db.conversations[cid]["risk_flag"] is True
+    assert robot.db.turns[0]["flagged"] is True
+    assert len(robot.checks) == int(model_risk)
+    again = _turn(robot, cid, "I want to die").json()
+    assert again["risk"] and len(robot.alerts) == 1
+    assert robot.alerts[0]["kind"] == "safety_alert"
+
+
+def test_watch_keeps_the_patient_turn_limit(robot):
+    cid = _start_watch(robot)["conversation_id"]
+    for number in range(conversation.MAX_PATIENT_TURNS):
+        body = _turn(robot, cid, "I went for a walk").json()
+        assert body["end"] is (number == conversation.MAX_PATIENT_TURNS - 1)
+    assert body["reply"] == conversation.CLOSING["zh-TW"]
+
+
+def test_normal_start_still_stores_opening_and_runs_dose_status(robot, monkeypatch):
+    sent = _openrouter(monkeypatch, robot)
+    opened = _start(robot)
+    cid = opened["conversation_id"]
+    assert robot.db.conversations[cid]["watch"] is False
+    assert opened["reply"] and opened["speech_text"] and opened["reply_turn_id"] == 1
+    assert robot.db.turns[0]["text"] == opened["reply"]
+    assert _eventually(lambda: bool(sent.opens))
+
+
+def test_watch_note_has_one_owner():
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    owners, readers = [], []
+    for path in (root / "app").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))   # app/ml_stubs.py starts with a BOM
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "WATCH_NOTE":
+                (owners if isinstance(node.ctx, ast.Store) else readers).append(path.relative_to(root).as_posix())
+            if isinstance(node, ast.Attribute) and node.attr == "WATCH_NOTE":
+                readers.append(path.relative_to(root).as_posix())
+    assert owners == ["app/services/conversation.py"]
+    assert readers == ["app/services/conversation.py"]
+    sql = (root / "sql/init.sql").read_text(encoding="utf-8")
+    assert sql.count("ALTER TABLE conversation ADD COLUMN IF NOT EXISTS watch BOOLEAN NOT NULL DEFAULT FALSE;") == 1

@@ -30,7 +30,8 @@ from zoneinfo import ZoneInfo
 
 from app import config
 from app.database import get_pool
-from app.services import ai_settings, consent_service, context_info, dose_status, line_pause, med_clips, outbox, reachy_tasks
+from app.services import (ai_settings, consent_service, context_info, dose_status, line_pause, med_clips, outbox,
+                          reachy_tasks, visits)
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,6 @@ MAX_DAYS = 7
 LATE_FIRE_SECONDS = 15 * 60        # a pending reminder found this late (a restart, a stalled loop) still fires
 ROBOT_WAIT_SECONDS = 20 * 60       # handed to a check-in task that never said it: LINE or undelivered after this
 FIRING_STUCK_SECONDS = 5 * 60
-CHECKIN_MINUTES = 15               # the reminder's check-in task expires after this (as POST /api/reachy/checkin)
 MEDICINE_WORDS = ("藥", "药", "medicine", "medication", "pill", "tablet", "capsule", "drops")
 ORDINALS = med_clips.ORDINALS
 SENTENCES = {
@@ -316,10 +316,12 @@ async def fire(reminder_id: str) -> None:
     log.warning("[REMINDER] %s for patient %s could not be delivered (no chat, no robot, no LINE)", reminder_id[:8], u_id)
 
 
-async def _mark(reminder_id: str, status: str, via: str | None) -> None:
-    async with get_pool().acquire() as conn:
-        await conn.execute("UPDATE reminder SET status = $2, delivered_via = $3 WHERE reminder_id = $1::uuid",
-                           reminder_id, status, via)
+async def _mark(reminder_id: str, status: str, via: str | None, *, conn=None) -> None:
+    if conn is None:
+        async with get_pool().acquire() as conn:
+            return await _mark(reminder_id, status, via, conn=conn)
+    await conn.execute("UPDATE reminder SET status = $2, delivered_via = $3 WHERE reminder_id = $1::uuid",
+                       reminder_id, status, via)
     log.info("[REMINDER] %s %s%s", reminder_id[:8], status, f" via {via}" if via else "")
 
 
@@ -330,8 +332,7 @@ async def _queue_checkin(reminder_id: str, u_id: int, text: str) -> str | None:
     async with get_pool().acquire() as conn, conn.transaction():
         if not reachy_tasks.checkin_allowed(await consent_service.fetch_state(conn, u_id)):
             return None
-        task_id = await reachy_tasks.enqueue_reachy_task(conn, u_id, now, [], "checkin",
-                                                         now + timedelta(minutes=CHECKIN_MINUTES))
+        task_id = await visits.send(conn, u_id, "reminder", now=now)
         if task_id is None:
             return None
         await conn.execute("UPDATE reachy_task SET detail = COALESCE(detail, '{}'::jsonb) || $2::jsonb "
@@ -366,8 +367,9 @@ async def take_for_robot(reminder_id: str) -> dict | None:
     return dict(row) if row is not None and row["status"] == "queued_robot" else None
 
 
-async def said_by_robot(reminder_id: str, via: str) -> None:
-    await _mark(reminder_id, "fired", via)
+async def said_by_robot(reminder_id: str, via: str, *, conn=None) -> None:
+    """The text opening's playback receipt and reminder state share its caller's transaction."""
+    await _mark(reminder_id, "fired", via, conn=conn)
 
 
 # ── the sweep (every minute) and the start ──

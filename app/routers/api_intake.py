@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional
 
-from app.dependencies import get_consented_user
+from app.dependencies import get_consented_user, resolve_u_id as _get_u_id
 from app.database import get_pool
 from app.services.intake_detection import IntakeDetectionService
 from app.services.intake_repository import transition_intake
@@ -27,17 +27,6 @@ class RecordPayload(BaseModel):
     intk_id: int
     detection_confidence: Optional[float] = None
     detection_method: Optional[str] = None
-
-
-async def _get_u_id(user: dict) -> int | None:
-    if "u_id" in user:
-        return user["u_id"]
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval(
-            'SELECT u_id FROM "user" WHERE supabase_id = $1 AND user_active = TRUE',
-            user.get("sub"),
-        )
 
 
 @router.post("/detect")

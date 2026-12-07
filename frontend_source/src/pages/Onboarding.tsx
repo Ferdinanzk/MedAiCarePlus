@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { aiApi } from '../lib/ai-api';
-import { getFaceToken, faceLogout } from '../lib/face-auth';
+import { getFaceAuthHeaders, faceLogout } from '../lib/face-auth';
 import {
   Camera,
   Users,
@@ -115,8 +115,7 @@ export default function Onboarding() {
   }, [step]);
 
   function getAuthHeaders(): Record<string, string> {
-    const token = getFaceToken();
-    return token ? { Authorization: `Bearer ${token}` } : {};
+    return getFaceAuthHeaders();
   }
 
   const handleLogoutAndLogin = () => {

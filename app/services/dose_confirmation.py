@@ -3,7 +3,8 @@
 create() moves doses to 'pending_confirmation' without touching stock and queues a
 LINE button template to every verified caregiver who receives missed-dose alerts.
 The signed postback from a button resolves it: the first valid answer wins.
-Every LINE message here goes through the notification outbox.
+Every LINE message here goes through the notification outbox. _close() owns closure
+and cancels queued/failed request buttons and reminders in the resolution transaction.
 """
 
 import datetime
@@ -17,19 +18,21 @@ from zoneinfo import ZoneInfo
 
 from app.config import MEDCARE_TIMEZONE, SECRET_KEY
 from app.database import get_pool
-from app.services import dose_emotion, dose_report, dose_safety, outbox, schedule
+from app.services.reminder_settings import reminder_sql
+from app.services.recording_rules import RECORDING_FPS
+from app.services import dose_emotion, dose_report, dose_safety, dose_state, outbox, schedule, visits
 
 log = logging.getLogger(__name__)
 from app.services.intake_repository import take_stock
+# Caregivers always get at least this long to answer, even when the patient's
+# missed-dose window is short (default 10 min x (3 + 1) = 40 min), so the
+# 60-minute reminder can actually fire (MIN_ANSWER_WINDOW, shared with dose_safety).
+from app.services.dose_safety import MIN_ANSWER_WINDOW
 
 SOURCES = ("uncertain_detection", "unsupported_dose", "degraded", "auto_record_off", "patient_claim")
 ANSWERS = ("taken", "not_taken")
 ACTION = "dose_confirm"
 REMINDER_AFTER = datetime.timedelta(minutes=60)
-# Caregivers always get at least this long to answer, even when the patient's
-# missed-dose window is short (default 10 min x (3 + 1) = 40 min), so the
-# 60-minute reminder can actually fire.
-MIN_ANSWER_WINDOW = datetime.timedelta(minutes=120)
 _SIG_HEX = 16
 _TZ = ZoneInfo(MEDCARE_TIMEZONE)
 
@@ -42,7 +45,7 @@ _REASONS = {
     "patient_claim": ("病人表示已服用", "the patient says the dose was already taken"),
 }
 # The frame rate a monitored dose needs to be recorded (monitor_service.FPS_MIN), quoted to caregivers.
-FPS_NEEDED = 12
+FPS_NEEDED = RECORDING_FPS
 _ANSWER_TEXT = {"taken": ("已服用", "taken"), "not_taken": ("未服用", "not taken")}
 _RESOLUTION_ANSWER = {"confirmed": "taken", "denied": "not_taken"}
 # Why a dose family answered 'taken' was not recorded (overdose protection, judged when the patient was asked).
@@ -239,7 +242,8 @@ async def create(conn, *, u_id: int, task_id: str | None, intk_ids: list[int], s
     seeing a hand-to-mouth event or the patient saying it is done, so the caller alerts family when the refusal is a
     suspected double dose (dose_safety.alert_after, after this transaction rolled back), and the patient's sentence
     says the dose was not recorded. `started_at` is when the robot's camera session for the dose began: due and not
-    expired are judged then (dose_safety.evaluate). A dose waiting here counts against the medicine's next one
+    expired are judged at the earlier of then and now (dose_safety.evaluate). Both timestamps are stored so
+    resolve() uses the same rule and moments. A dose waiting here counts against the medicine's next one
     (R2/R3), so the medication row is locked as on every recording path."""
     if source not in SOURCES:
         raise ValueError(f"Unknown confirmation source {source}")
@@ -258,14 +262,13 @@ async def create(conn, *, u_id: int, task_id: str | None, intk_ids: list[int], s
                                     started_at=started_at, after_intake=True), now)
         ids = [row["intk_id"] for row in rows]
         previous = {str(row["intk_id"]): row["intake_stats"] for row in rows}
-        await conn.execute(
-            "UPDATE intake SET intake_stats='pending_confirmation' WHERE intk_id = ANY($1::int[])", ids)
+        await dose_state.move(conn, u_id, ids, "family_asked")
         confirmation_id = str(uuid.uuid4())
         await conn.execute(
             "INSERT INTO dose_confirmation (confirmation_id, u_id, task_id, intk_ids, previous_status, source, "
-            "evidence) VALUES ($1::uuid, $2, $3::uuid, $4::int[], $5::jsonb, $6, $7::jsonb)",
+            "evidence, created_at, started_at) VALUES ($1::uuid, $2, $3::uuid, $4::int[], $5::jsonb, $6, $7::jsonb, $8, $9)",
             confirmation_id, u_id, task_id, ids, json.dumps(previous), source,
-            json.dumps(evidence) if evidence is not None else None)
+            json.dumps(evidence) if evidence is not None else None, now, started_at)
         patient = await conn.fetchval('SELECT name FROM "user" WHERE u_id = $1', u_id) or "Patient"
         details = {"patient": patient,
                    "meds": "、".join(row["med_name"] for row in rows),
@@ -282,9 +285,28 @@ async def create(conn, *, u_id: int, task_id: str | None, intk_ids: list[int], s
     return confirmation_id
 
 
+async def _close(conn, confirmation_id: str, resolution: str, resolved_by: int | None,
+                 at: datetime.datetime) -> None:
+    """Close a locked open request and cancel its undelivered buttons in the caller's transaction.
+
+    Callers own locking and other dose effects. Sending rows are already on their way;
+    replies, videos, taken reports and alerts are never cancelled here.
+    """
+    await conn.execute(
+        "UPDATE dose_confirmation SET resolution=$2, resolved_by=$3, resolved_at=$4 "
+        "WHERE confirmation_id=$1::uuid",
+        str(confirmation_id), resolution, resolved_by, at)
+    await conn.execute(
+        "UPDATE notification_outbox SET status='cancelled', last_error='confirmation_closed' "
+        "WHERE kind='dose_confirm' AND status IN ('queued','failed') "
+        "AND split_part(dedupe_key, ':', 1) IN ('dose_confirm','dose_confirm_reminder') "
+        "AND split_part(dedupe_key, ':', 2) = $1",
+        str(confirmation_id))
+
+
 async def _lock(conn, confirmation_id: str):
     return await conn.fetchrow(
-        "SELECT confirmation_id, u_id, intk_ids, previous_status, source, evidence, created_at, reminded_at, "
+        "SELECT confirmation_id, u_id, intk_ids, previous_status, source, evidence, created_at, started_at, reminded_at, "
         "resolution, resolved_by FROM dose_confirmation WHERE confirmation_id = $1::uuid FOR UPDATE",
         str(confirmation_id))
 
@@ -311,8 +333,8 @@ async def _restore(conn, row) -> list[int]:
             "ORDER BY intk_id FOR UPDATE", list(row["intk_ids"]), row["u_id"]):
         if intake["intake_stats"] != "pending_confirmation":
             continue
-        await conn.execute("UPDATE intake SET intake_stats=$1 WHERE intk_id=$2",
-                           previous.get(str(intake["intk_id"]), "pending"), intake["intk_id"])
+        await dose_state.move(conn, row["u_id"], [intake["intk_id"]], "family_gave_back",
+                              to=previous.get(str(intake["intk_id"]), "pending"))
         restored.append(intake["intk_id"])
     return restored
 
@@ -322,8 +344,10 @@ async def resolve(conn, confirmation_id: str, contact_id: int | None, answer: st
     'taken' records the dose with a stock decrement;
     'not_taken' restores each dose's exact previous status.
 
-    'taken' is judged as of when the patient was asked (created_at), which is also stored as the time the dose was
-    taken: family may answer up to 2 h later, and the next dose's minimum gap counts from when the pill went down.
+    'taken' uses the request's created_at and stored camera started_at, just as create() did: dose_safety.evaluate
+    owns which moment each rule uses. Old requests have NULL started_at and are judged at created_at as before.
+    created_at is also stored as the time taken: family may answer up to 2 h later, and the next dose's minimum gap
+    counts from when the pill went down.
     Judged as of then means with the doses there were then: an ad-hoc Take Now made since does not move this dose's
     halfway points (dose_safety.FACTS_SQL), but a pill recorded since close to this one counts for the gap. A dose
     overdose protection refuses at that moment (create() refuses most already; requests from before a rule or from
@@ -352,11 +376,11 @@ async def resolve(conn, confirmation_id: str, contact_id: int | None, answer: st
                     continue
                 # One dose at a time: a dose recorded just before counts for the next one's gap and daily maximum.
                 facts = await dose_safety.facts(conn, row["u_id"], [intake["intk_id"]], asked, lock=True)
-                refusal = dose_safety.evaluate(facts[0], asked) if facts else None
+                refusal = dose_safety.evaluate(facts[0], asked, started_at=row["started_at"]) if facts else None
                 if refusal is not None:
                     refusal.after_intake = True
-                    await conn.execute("UPDATE intake SET intake_stats=$1 WHERE intk_id=$2",
-                                       previous.get(str(intake["intk_id"]), "pending"), intake["intk_id"])
+                    await dose_state.move(conn, row["u_id"], [intake["intk_id"]], "family_gave_back",
+                                          to=previous.get(str(intake["intk_id"]), "pending"))
                     refused.append({"intk_id": intake["intk_id"], "detail": refusal.detail})
                     if isinstance(refusal, schedule.DoseNotDueYet):
                         not_due.append(intake["intk_id"])
@@ -366,23 +390,35 @@ async def resolve(conn, confirmation_id: str, contact_id: int | None, answer: st
                 if used is None:
                     # The caregiver saw the dose taken; record it even though stock had run out.
                     stock_empty.append(intake["intk_id"])
-                await conn.execute(
-                    "UPDATE intake SET intake_stats='taken', actual_intake_time=$3, taken_notified=FALSE, "
-                    "detection_method='caregiver_confirmed', detection_confidence=NULL, units_taken=$2 "
-                    "WHERE intk_id=$1",
-                    intake["intk_id"], used[1] if used else 0, asked)
+                await dose_state.move(conn, row["u_id"], [intake["intk_id"]], "family_said_taken",
+                                      actual_intake_time=asked, units_taken=used[1] if used else 0)
                 changed.append(intake["intk_id"])
             if refused and not changed:
                 resolution = "expired"
         else:
             resolution = "denied"
             changed = await _restore(conn, row)
-        await conn.execute(
-            "UPDATE dose_confirmation SET resolution=$2, resolved_by=$3, resolved_at=$4 "
-            "WHERE confirmation_id=$1::uuid",
-            str(confirmation_id), resolution, contact_id, datetime.datetime.now(datetime.timezone.utc))
+        await _close(conn, confirmation_id, resolution, contact_id, datetime.datetime.now(datetime.timezone.utc))
+        if resolution == "denied":
+            await _come_back(conn, row, changed)
     return {"status": "resolved", "resolution": resolution, "u_id": row["u_id"], "intk_ids": changed,
             "stock_empty": stock_empty, "not_due": not_due, "refused": refused}
+
+
+async def _come_back(conn, row, intk_ids: list[int]) -> None:
+    """Family said "not taken": visits joins the held task or queues a new visit for the restored doses."""
+    if not intk_ids:
+        return
+    from app.jobs.missed_dose_job import _slot_key   # here, not at the top: the jobs use this module's neighbours
+    try:
+        async with conn.transaction():
+            first = await conn.fetchval("SELECT MIN(intake_time_stamp) FROM intake WHERE u_id = $1 "
+                                        "AND intk_id = ANY($2::int[])", row["u_id"], intk_ids)
+            await visits.send(conn, row["u_id"], "family_said_no", intk_ids, slot=_slot_key(first),
+                              detail={"family_said_no": True})
+    except schedule.DoseRefused as refused:
+        log.info("family said not taken, but 小慈 does not go back: dose %s refused (%s)", refused.intk_id,
+                 refused.detail)
 
 
 async def answer_on_dashboard(conn, u_id: int, intk_id: int, answer: str) -> dict:
@@ -517,8 +553,8 @@ async def maintenance(now: datetime.datetime | None = None) -> None:
     async with pool.acquire() as conn:
         open_rows = await conn.fetch(
             "SELECT dc.confirmation_id, dc.created_at, dc.reminded_at, "
-            "COALESCE(ns.remind_after_minutes, 10) AS remind_after_minutes, "
-            "COALESCE(ns.remind_after_retries, 3) AS remind_after_retries "
+            f"{reminder_sql('remind_after_minutes', 'ns')} AS remind_after_minutes, "
+            f"{reminder_sql('remind_after_retries', 'ns')} AS remind_after_retries "
             "FROM dose_confirmation dc LEFT JOIN notification_settings ns ON ns.u_id = dc.u_id "
             "WHERE dc.resolution IS NULL ORDER BY dc.created_at")
         for open_row in open_rows:
@@ -540,10 +576,7 @@ async def _expire(conn, confirmation_id: str, now: datetime.datetime) -> None:
         if row is None or row["resolution"] is not None:
             return
         await _restore(conn, row)
-        await conn.execute(
-            "UPDATE dose_confirmation SET resolution=$2, resolved_by=$3, resolved_at=$4 "
-            "WHERE confirmation_id=$1::uuid",
-            confirmation_id, "expired", None, now)
+        await _close(conn, confirmation_id, "expired", None, now)
 
 
 async def _remind(conn, confirmation_id: str, now: datetime.datetime) -> None:

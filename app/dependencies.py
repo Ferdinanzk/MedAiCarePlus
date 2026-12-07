@@ -1,18 +1,16 @@
 from fastapi import HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from itsdangerous import URLSafeTimedSerializer, BadSignature
-from app.config import SECRET_KEY, ADMIN_USER_IDS
-from app.services import consent_service
+from itsdangerous import BadSignature
+from app.config import ADMIN_USER_IDS
+from app.database import get_pool
+from app.services import consent_service, session_tokens
 
 security = HTTPBearer(auto_error=False)
-
-_face_signer = URLSafeTimedSerializer(SECRET_KEY)
-_FACE_SESSION_MAX_AGE = 60 * 60 * 8  # 8 hours
 
 
 def _unsign_face_token(token: str) -> dict | None:
     try:
-        return _face_signer.loads(token, max_age=_FACE_SESSION_MAX_AGE)
+        return session_tokens.load(token)
     except BadSignature:
         return None
 
@@ -24,6 +22,20 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     if face_data and face_data.get("u_id"):
         return {"u_id": face_data["u_id"], "name": face_data.get("name", "")}
     raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+async def resolve_u_id(user: dict) -> int | None:
+    """Resolve the local ID; callers keep their own not-found responses."""
+    # Face-auth tokens carry u_id directly
+    if "u_id" in user:
+        return user["u_id"]
+    # Supabase tokens need lookup by supabase_id
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            'SELECT u_id FROM "user" WHERE supabase_id = $1 AND user_active = TRUE',
+            user.get("sub"),
+        )
 
 
 async def get_consented_user(user: dict = Depends(get_current_user)) -> dict:

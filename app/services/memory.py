@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from zhconv import convert
 
 from app import config
+from app.jobs.conversation_retention_job import EVENT_KEEP_DAYS
 from app.services import consent_service, conversation, deletion_ledger
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,7 @@ CALL_NAME_MAX = 40   # "user".reachy_call_name VARCHAR(40)
 LINE_MAX = {"zh-TW": 150, "en": 300}
 BLOCK_MAX = {"zh-TW": 900, "en": 2400}
 EVENT_PAST_DAYS, EVENT_FUTURE_DAYS = 7, 180
-COMING_DAYS, COMING_MAX, PEOPLE_MAX, LIKES_MAX = 3, 2, 6, 6
+COMING_DAYS, COMING_MAX, EVENTS_MAX, PEOPLE_MAX, LIKES_MAX = 3, 2, 4, 6, 6
 KNOWN_LIMIT = 40
 
 # Health, medicine and care words, for the patient or anyone else (a relative's surgery date is health data).
@@ -306,6 +307,26 @@ def call_name_of(stored: str | None, registered: str | None) -> str | None:
     return (stored or "").strip() or clean_call_name(registered)
 
 
+# Memory off (consent scope conversation_memory not current): the line in the reply instructions instead of the
+# block, what a memory tool's refusal tells the patient, and the note for the after-chat summary, so Reachy not
+# recalling something is never read as the elder forgetting.
+OFF_LINE = {
+    "zh-TW": "小慈的記憶功能「記住聊天內容」目前是關著的；若長者問起以前聊過的事，請溫柔說明記憶開關關著，絕不能暗示長者記錯或混淆。",
+    "en": ("Reachy's memory switch, 'Remember our chats', is off; if the patient asks about earlier chats, "
+           "kindly explain that the switch is off, and never suggest the patient remembers wrongly or is confused."),
+}
+
+OFF_TELL_PATIENT = {
+    "zh-TW": "我的記憶功能「記住聊天內容」目前是關著的，所以我記不得以前聊過的事。",
+    "en": "My memory switch, 'Remember our chats', is off, so I can't recall our earlier chats.",
+}
+
+OFF_SUMMARY_NOTE = {
+    "zh-TW": "小慈的記憶功能「記住聊天內容」在這次聊天中是關著的。小慈想不起以前聊過的事，並不能說明長者的記憶狀況；摘要不得因此稱長者健忘或記憶混淆。",
+    "en": ("Reachy's memory switch, 'Remember our chats', was off during this chat. Reachy not recalling something "
+           "says nothing about the elder's memory; do not describe the elder as forgetful or confused because of it."),
+}
+
 # "The rules above still apply", as BACKGROUND_RULES says: the block is a second system message, and the reply
 # rules (no medical advice) are in the first.
 PREAMBLE = {
@@ -320,9 +341,11 @@ PREAMBLE = {
            "for example, ‘You said on 11/18 that she wouldn't be back this weekend.’"),
 }
 LABELS = {
-    "zh-TW": {"name": "稱呼", "followup": "這次可以問問", "coming": "即將到來", "people": "家人朋友",
+    "zh-TW": {"name": "稱呼", "followup": "這次可以問問", "coming": "即將到來", "events": "說過的事",
+              "people": "家人朋友",
               "likes": "喜好與習慣", "colon": "：", "sep": "；"},
-    "en": {"name": "Call them", "followup": "Ask about this time", "coming": "Coming up", "people": "People",
+    "en": {"name": "Call them", "followup": "Ask about this time", "coming": "Coming up",
+           "events": "Things they mentioned", "people": "People",
            "likes": "Likes and habits", "colon": ": ", "sep": "; "},
 }
 WEEKDAYS = {"zh-TW": ("週一", "週二", "週三", "週四", "週五", "週六", "週日"),
@@ -378,6 +401,14 @@ def render_block(facts: list[dict], language: str, *, followup: dict | None, tod
     coming = sorted((f for f in facts if f["kind"] == "event" and f["event_date"]
                      and today <= f["event_date"] <= today + timedelta(days=COMING_DAYS)),
                     key=lambda f: f["event_date"])[:COMING_MAX]
+    shown_events = {(f["event_date"], f["text"]) for f in coming}
+    if followup:
+        shown_events.add((followup["event_date"], followup["text"]))
+    events = sorted((f for f in facts if f["kind"] == "event" and f["event_date"]
+                     and today - timedelta(days=EVENT_KEEP_DAYS) <= f["event_date"]
+                     <= today + timedelta(days=EVENT_FUTURE_DAYS)
+                     and (f["event_date"], f["text"]) not in shown_events),
+                    key=lambda f: abs((f["event_date"] - today).days))[:EVENTS_MAX]
     def dated(fact, use_aggregate=False):
         aggregate = (dates or {}).get((fact["kind"], fact["subject"]), {}).get("last_said_at")
         timestamp = aggregate if use_aggregate and aggregate else fact.get("created_at") or aggregate
@@ -397,15 +428,17 @@ def render_block(facts: list[dict], language: str, *, followup: dict | None, tod
         seen_people.add(fact["subject"])
     optional = {
         "coming": [f"{_day(f['event_date'])} {f['text']}" for f in coming],
+        "events": [f"{_day(f['event_date'])} {dated(f)}" for f in events],
         "people": people_items,
         "likes": [dated(f) for f in _newest(facts, ("like", "routine"), LIKES_MAX)],
     }
     optional = {key: [line(key, items)] if items else [] for key, items in optional.items()}
-    # If the whole block is still too large, remove complete trailing items in the established likes/people/coming
+    # If the whole block is still too large, remove complete trailing items in the established likes/events/people/coming
     # order. Each removal rebuilds that line, so neither a note nor a line is sliced in the middle.
     item_groups = {
         "likes": sorted((f for f in facts if f["kind"] in ("like", "routine")),
                          key=lambda f: f["created_at"], reverse=True)[:LIKES_MAX],
+        "events": events,
         "people": _newest_people(facts, PEOPLE_MAX),
         "coming": coming,
     }
@@ -413,6 +446,8 @@ def render_block(facts: list[dict], language: str, *, followup: dict | None, tod
         items = item_groups[key]
         if key == "likes":
             values = [dated(f, use_aggregate=True) for f in items]
+        elif key == "events":
+            values = [f"{_day(f['event_date'])} {dated(f)}" for f in items]
         elif key == "people":
             values, seen = [], set()
             for fact in items:
@@ -423,14 +458,14 @@ def render_block(facts: list[dict], language: str, *, followup: dict | None, tod
         rendered = line(key, values)
         optional[key] = [rendered] if rendered else []
 
-    for key in ("likes", "people", "coming"):
+    for key in ("likes", "events", "people", "coming"):
         render_optional(key)
     def block_lines():
-        return fixed + [optional[key][0] for key in ("coming", "people", "likes") if optional[key]]
+        return fixed + [optional[key][0] for key in ("coming", "events", "people", "likes") if optional[key]]
 
     while len("\n".join(block_lines())) > BLOCK_MAX[language]:
         trimmed = False
-        for key in ("likes", "people", "coming"):
+        for key in ("likes", "events", "people", "coming"):
             if item_groups[key]:
                 item_groups[key].pop()
                 render_optional(key)
@@ -507,19 +542,20 @@ async def call_name(conn, u_id: int, memory_on: bool) -> str | None:
 
 async def store_facts(conn, u_id: int, conversation_id: str, facts: list[dict]) -> int:
     """Store validated, grounded facts from one chat. The caller holds a transaction.
-    Nothing from a chat any safety layer flagged: memory never holds risk content."""
+    Nothing from a chat any safety layer flagged: memory never holds risk content.
+    Subjects deleted since this chat started stay deleted, during live and after-chat writes."""
     await lock_user(conn, u_id)
     if not consent_current(await consent_service.fetch_state(conn, u_id)):
         return 0
     chat = await conn.fetchrow(
-        "SELECT ended_at, risk_flag FROM conversation WHERE conversation_id = $1::uuid AND u_id = $2 FOR SHARE",
+        "SELECT started_at, ended_at, risk_flag FROM conversation WHERE conversation_id = $1::uuid AND u_id = $2 FOR SHARE",
         conversation_id, u_id)
     if chat is None or chat["risk_flag"]:
         return 0
     current = {(f["kind"], f["subject"]): f for f in await current_facts(conn, u_id)}
     deleted = {(r["kind"], r["subject"]) for r in await conn.fetch(
         "SELECT kind, subject FROM patient_memory_deleted WHERE u_id = $1 AND deleted_at > $2",
-        u_id, chat["ended_at"])}
+        u_id, chat["started_at"])}
     stored = 0
     for fact in facts:
         key = (fact["kind"], fact["subject"])

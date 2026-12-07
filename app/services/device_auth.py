@@ -69,7 +69,7 @@ async def _lookup(credentials: HTTPAuthorizationCredentials | None) -> dict:
 
 
 def robot_consent_current(state: dict) -> bool:
-    return consent_service.is_current(state, "core") and consent_service.is_current(state, "robot_camera")
+    return consent_service.robot_consent_current(state)
 
 
 async def get_device(credentials: HTTPAuthorizationCredentials = Depends(_bearer)) -> dict:

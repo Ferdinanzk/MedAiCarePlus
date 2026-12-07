@@ -50,6 +50,15 @@ class CompanionDB(LiveDB):
     """Task 7's LiveDB, plus what the real start reads and writes: the task this robot leased and the conversation
     row (companion: whether its INSERT wrote companion TRUE)."""
 
+    # The attention switch: the access re-check reads it for every companion chat (R14, 5 Dec 2026); off here, as these
+    # chats run without the gate (test_live_attention.AttentionDB turns it on)
+    attention = False
+
+    async def fetchval(self, query, *args):
+        if query == live_session.ATTENTION_SQL:
+            return self.attention
+        return await super().fetchval(query, *args)
+
     async def fetchrow(self, query, *args):
         if "FROM reachy_task WHERE task_id = $1::uuid AND u_id = $2 AND lease_owner = $3::uuid" in query:
             if args != (TASK_ID, 7, DEVICE_ID):
@@ -627,7 +636,7 @@ def test_a_stretchs_first_sound_is_held_and_its_words_never_replace_the_opening(
         await _speak(companion)
         await _live(companion, _sound())                      # GPT-Live answers the pre-roll before its transcript
         assert companion.robot.audio() == []                  # held (B2)
-        await _step(companion, relay, 0.5)
+        await _step(companion, relay, live_session.HOLD_SECONDS)
         assert companion.robot.audio() == [_pcm(LOUD)]
         await _live(companion, _reachy("你好呀"), _said("你好"))   # its words come first: a turn of their own
         companion.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
@@ -648,9 +657,9 @@ def test_30_s_without_patient_speech_pauses_gpt_live_and_the_next_words_restart_
         await _live(companion, _said("我今天去公園"))
         await _step(companion, relay, 1.75)                   # the patient's turn is stored
         await _live(companion, _reachy("真好"), _sound())
-        await _step(companion, relay, 0.5)                    # the reply plays after its hold
+        await _step(companion, relay, live_session.HOLD_SECONDS)   # the reply plays after its hold
         await _step(companion, relay, 0.75)                   # its sound ended
-        await _step(companion, relay, 26.5)                   # 29.5 s after the patient's words
+        await _step(companion, relay, 27.0 - live_session.HOLD_SECONDS)   # 29.5 s after their words
         assert first.closes == 0 and companion.robot.json()[1:] == []
         await _step(companion, relay, 0.5)                    # 30 s: paused, billing stops
         assert first.closes == 1 and companion.robot.json()[1:] == [PAUSED]
@@ -761,7 +770,9 @@ def test_a_talking_stretch_pauses_at_stretch_max_seconds_and_the_chat_goes_on(co
         assert companion.clients[0].closes == 0               # still owes them its answer: no pause yet
         assert companion.db.rows("patient")[-1] == ("patient", "最後")
         await _live(companion, _sound())                      # GPT-Live answers
-        await _step(companion, relay, 0.5)                    # it plays after its hold
+        await _step(companion, relay, live_session.HOLD_SECONDS - 0.1)
+        await _live(companion, _sound())                      # the answer continues through release
+        await _step(companion, relay, 0.1)
         assert companion.clients[0].closes == 0
         await _step(companion, relay, 0.75)                   # its sound ended: paused
         assert companion.clients[0].closes == 1 and companion.robot.json()[1:] == [PAUSED]
@@ -787,11 +798,15 @@ def test_the_hard_cap_pauses_a_patient_still_talking_and_their_queued_words_are_
         for _ in range(29):                                   # the patient talks every 20 s: 580 s
             await _step(companion, relay, 20)
             await _live(companion, _said("還有"))
-        for _ in range(79):                                   # then on and on, never a turn gap: 659 s
-            await _step(companion, relay, 1)
-            await _live(companion, _said("對"))
+        for index in range(79):                               # leave time for the reply's hold before the cap
+            await _step(companion, relay, 1 if index < 78 else 1.5 - live_session.HOLD_SECONDS)
+            if index < 78:
+                await _live(companion, _said("對"))
         await _live(companion, _reachy("嗯嗯"), _sound())
-        await _step(companion, relay, 0.5)                    # GPT-Live's reply plays after its hold
+        await _step(companion, relay, live_session.HOLD_SECONDS - 0.1)
+        await _live(companion, _said("對"))                  # still talking during the hold, within the turn gap
+        companion.clock.now = relay._segment.onset + live_session.HOLD_SECONDS
+        await _step(companion, relay)                         # 659.5 s: the reply plays after its hold
         await _live(companion, _sound())
         assert first.closes == 0 and companion.robot.json()[1:] == [] and len(companion.robot.audio()) == 2
         first.events_in.put_nowait(_said("我想自殺"))         # the patient's words, not yet handled
@@ -1129,7 +1144,7 @@ def test_end_on_web_ends_a_running_stretch_as_the_patients_goodbye_does(companio
     async def scenario():
         relay, running = await _start(companion)
         await _speak(companion)
-        await _live(companion, _said("我先去休息"))            # 小慈 missed the goodbye: no goodbye word in its transcript
+        await _live(companion, _said("今天天氣不錯"))          # no closing, no mood: the patient uses the web button
         assert relay.patient_speaking() is True               # the card would wait: more words may follow
         await _step(companion, relay, live_session.WEB_END_SPEECH_GAP_SECONDS)   # the turn gap closed their turn
         assert relay.medicine_busy() is False and relay.patient_speaking() is False and relay.end_on_web() is True
@@ -1138,7 +1153,7 @@ def test_end_on_web_ends_a_running_stretch_as_the_patients_goodbye_does(companio
         assert chat["end_reason"] == live_session.WEB_END_REASON == "ended_on_web"
         assert companion.after_chat == [(chat["conversation_id"], 7)]   # the post-chat work, once
         assert companion.robot.json()[1:] == [END_ON_WEB]     # the robot then says its closing and rests
-        assert companion.db.rows("patient") == [("patient", "我先去休息")] and companion.clients[0].closes == 1
+        assert companion.db.rows("patient") == [("patient", "今天天氣不錯")] and companion.clients[0].closes == 1
         assert chat["live"]["stretches"] == 1 and not chat.get("risk_flag") and companion.alerts == []
 
     asyncio.run(scenario())
@@ -1451,7 +1466,7 @@ def test_an_older_robot_gets_todays_live_chat(companion, version):
         assert companion.robot.json() == [{"type": "ready", "conversation_id": chat["conversation_id"]}]
         assert client.commentaries == [live_session.OPENING_COMMENTARY["zh-TW"]
                                        + json.dumps(OPENING, ensure_ascii=False)]   # GPT-Live says the opening
-        assert client.args[3] == _instructions() and chat["companion"] is False
+        assert client.args[3] == _instructions(memory.OFF_LINE["zh-TW"]) and chat["companion"] is False
         await _speak(companion)                               # means nothing to today's chat
         assert companion.robot.json()[1:] == [] and companion.seen_asked == []
         await _step(companion, relay, 45)                     # today's silence ending
@@ -1522,7 +1537,7 @@ def warm(companion, monkeypatch):
 OPENING_TURN = {"role": "reachy", "text": OPENING}
 
 
-def _note(turns, block=""):
+def _note(turns, block=memory.OFF_LINE["zh-TW"]):
     """The instructions a stretch (and a warm session) gets with these stored turns."""
     return _instructions(block) + "\n\n" + live_session.companion_note("zh-TW", OPENING, turns)
 

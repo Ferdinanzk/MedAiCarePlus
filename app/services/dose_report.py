@@ -5,8 +5,10 @@ probability, so the percentage always carries a word saying how far to trust it.
 threshold (AUTO_CONFIRM_MIN); anything between UNCERTAIN and HIGH is what the detector itself calls uncertain.
 """
 
+from app.services.recording_rules import RECORDING_FPS
+
 HIGH, UNCERTAIN = 0.75, 0.45
-NEEDED_FPS = 12   # the server trusts a detection only at this camera rate or above (monitor_service.FPS_MIN)
+NEEDED_FPS = RECORDING_FPS   # the server trusts a detection only at this camera rate or above (monitor_service.FPS_MIN)
 
 
 def number(value) -> float | None:

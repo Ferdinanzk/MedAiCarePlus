@@ -65,7 +65,7 @@ LOOK_GAP_SECONDS = 0.05          # look messages go to the robot at most this of
 TALK_MAX_BYTES = 16000           # 0.5 s of PCM16 at 16 kHz in one message (the pet cam's limit)
 VIDEO_MAX_BYTES = 250_000
 MIC, TALK, VIDEO = 1, 2, 3       # binary message types (the pet cam's MIC and TALK, and the video)
-CALL_SCOPES = ("core", "robot_camera", "robot_microphone")
+CALL_SCOPES = (*consent_service.ROBOT_SCOPES, "robot_microphone")
 
 # The patient closing the camera, as SenseVoice writes it (Simplified; either script is folded to Simplified first).
 HANG_UP = re.compile(r"关掉|关起来|不要看|别看|挂掉|挂了|挂断|再见|拜拜|掰掰|\bbye\b|goodbye", re.I)

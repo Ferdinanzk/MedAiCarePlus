@@ -98,35 +98,43 @@ async def dispatch_once(now: datetime.datetime | None = None) -> int:
                 "UPDATE notification_outbox SET status='sending' WHERE outbox_id = ANY($1::bigint[])",
                 [row["outbox_id"] for row in rows])
 
-    for index, row in enumerate(rows):
-        if _stopping:
-            unsent = [r["outbox_id"] for r in rows[index:]]
+    try:
+        for row in rows:
+            if _stopping:
+                break
+            result = await _send(row, now)
+            finished = fixed_now or datetime.datetime.now(datetime.timezone.utc)
+            async with pool.acquire() as conn:
+                if result.get("status") in ("accepted", "duplicate"):
+                    await conn.execute(
+                        "UPDATE notification_outbox SET status='accepted', line_request_id=$2, accepted_at=$3, "
+                        "attempts=attempts+1, last_error=NULL, payload = payload - 'reply_token' WHERE outbox_id=$1",
+                        row["outbox_id"], result.get("request_id"), finished)
+                elif result.get("status") == "paused":
+                    # A paused reminder is never sent later: cancelled for good, not retried
+                    await conn.execute(
+                        "UPDATE notification_outbox SET status='cancelled', attempts=attempts+1, last_error=$2, "
+                        "payload = payload - 'reply_token' WHERE outbox_id=$1", row["outbox_id"], "reminders_paused")
+                else:
+                    attempts = row["attempts"] + 1
+                    delay = backoff_seconds(attempts, row["priority"])
+                    error = result.get("error") or f"LINE status {result.get('status')}"
+                    await conn.execute(
+                        "UPDATE notification_outbox SET status='failed', attempts=$2, next_attempt_at=$3, "
+                        "last_error=$4, payload = payload - 'reply_token' WHERE outbox_id=$1",
+                        row["outbox_id"], attempts, finished + datetime.timedelta(seconds=delay), error[:1000])
+    finally:
+        # A push whose outcome write failed is safe to retry with the same X-Line-Retry-Key:
+        # LINE's duplicate response is accepted above. Only this batch's unfinished rows return.
+        try:
             async with pool.acquire() as conn:
                 await conn.execute(
                     "UPDATE notification_outbox SET status='queued' "
-                    "WHERE outbox_id = ANY($1::bigint[]) AND status='sending'", unsent)
-            break
-        result = await _send(row, now)
-        finished = fixed_now or datetime.datetime.now(datetime.timezone.utc)
-        async with pool.acquire() as conn:
-            if result.get("status") in ("accepted", "duplicate"):
-                await conn.execute(
-                    "UPDATE notification_outbox SET status='accepted', line_request_id=$2, accepted_at=$3, "
-                    "attempts=attempts+1, last_error=NULL, payload = payload - 'reply_token' WHERE outbox_id=$1",
-                    row["outbox_id"], result.get("request_id"), finished)
-            elif result.get("status") == "paused":
-                # A paused reminder is never sent later: cancelled for good, not retried
-                await conn.execute(
-                    "UPDATE notification_outbox SET status='cancelled', attempts=attempts+1, last_error=$2, "
-                    "payload = payload - 'reply_token' WHERE outbox_id=$1", row["outbox_id"], "reminders_paused")
-            else:
-                attempts = row["attempts"] + 1
-                delay = backoff_seconds(attempts, row["priority"])
-                error = result.get("error") or f"LINE status {result.get('status')}"
-                await conn.execute(
-                    "UPDATE notification_outbox SET status='failed', attempts=$2, next_attempt_at=$3, "
-                    "last_error=$4, payload = payload - 'reply_token' WHERE outbox_id=$1",
-                    row["outbox_id"], attempts, finished + datetime.timedelta(seconds=delay), error[:1000])
+                    "WHERE outbox_id = ANY($1::bigint[]) AND status='sending'",
+                    [row["outbox_id"] for row in rows])
+        except Exception as exc:
+            # If the database is unavailable, startup recover_stuck() is the fallback.
+            print(f"[Outbox] Batch re-queue failed: {exc}")
     return len(rows)
 
 

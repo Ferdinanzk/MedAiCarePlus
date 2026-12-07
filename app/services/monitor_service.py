@@ -14,25 +14,25 @@ import numpy as np
 
 from app.intake_v1.policy import apply_policy
 from app.services import dose_emotion, schedule
+from app.services.recording_rules import RECORDING_FPS, RECORDING_WINDOW_SECONDS
 from app.services.emotion_service import EmotionService, LABELS, crop_face
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services.intake_detection import IntakeDetectionService
+from app.services.landmarks.packets import FACE_INDICES, HAND_INDICES
 
-FACE_INDICES = (1, 10, 13, 14, 33, 61, 152, 263, 291)
-HAND_INDICES = (0, 4, 5, 6, 8, 9, 10, 12, 14, 16, 17, 18, 20)
 PACKET_HISTORY = 48
 CANDIDATE_TIMEOUT_SECONDS = 5.0
 # A robot session's ready candidate is kept this long from its creation (quick fix 7): the robot reads it only in
 # WATCHING, after its ~10-11 s medicine prompt, and a patient who takes the pill during the prompt makes one 1-2 s
 # into the session. Unready candidates, and every browser candidate, keep CANDIDATE_TIMEOUT_SECONDS. It equals
 # dose_video.EVENT_MAX_SECONDS: a longer window needs a longer event clip, or a late read's clip misses the approach.
-READY_CANDIDATE_SECONDS = 15.0
+READY_CANDIDATE_SECONDS = RECORDING_WINDOW_SECONDS
 
 # A session only auto-commits while landmark capture keeps up: fewer frames give the detector fewer samples per
 # gesture (its speeds are per second, intake_temporal.py; CLAUDE.md corrected this in quick fix 7).
 FPS_WINDOW_SECONDS = 3.0
 FPS_MIN_SPAN_SECONDS = 1.0
-FPS_MIN = 12.0
+FPS_MIN = float(RECORDING_FPS)
 FPS_MAX_GAP_SECONDS = 0.25
 
 # A gap in the patient's hand ownership during a hand-to-mouth event (identity not fresh, or the hand and body can't
@@ -366,6 +366,10 @@ class MonitorSession:
     dose_emotion_resolved_at: datetime.datetime | None = None
     dose_emotion_timer: asyncio.Task | None = None
     dose_emotion_done: bool = False
+    # The help line for the robot to say: the 「我吃完了」 listener heard words that screen as a risk (api_device's
+    # _listener_risk, 5 Dec 2026); and whether family's alert about them is saved (once a session).
+    help_line: str | None = None
+    family_alerted: bool = False
     # The voice and the words around a robot's dose (dose_emotion.add_voice / add_words, 16 Nov 2026): one reading per
     # segment of the robot's 「我吃完了」 listener that reached /api/device/stt while this dose session ran, labels and
     # numbers only, never the words or the audio; and the robot's own summary filed with the dose (evidence.emotion of
@@ -443,7 +447,7 @@ class MonitorSession:
                 "candidate": self.candidate, "recorded": self.recorded,
                 "mode": self.mode, "client_type": self.client_type, "auto_commit": self.auto_commit,
                 "degraded": self.degraded, "landmark_fps": self.landmark_fps,
-                "extra_events": list(self.extra_events)}
+                "extra_events": list(self.extra_events), "help_line": self.help_line}
 
 
 EVIDENCE_KEYS = {

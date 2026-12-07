@@ -50,14 +50,14 @@ PRECEDENCE = ("pending_allowed", "pending_confirmation", "taken", "refused_too_s
 REFUSED = {"dose_too_soon": "refused_too_soon", "daily_max_reached": "refused_max_reached",
            "dose_not_due_yet": "refused_not_due", "dose_expired": "refused_expired"}
 OPEN = ("pending", "missed")
-SLOT_WINDOW = datetime.timedelta(minutes=5)
+SLOT_WINDOW = datetime.timedelta(minutes=schedule.SLOT_MINUTES)
 
 TASK_SQL = "SELECT t.intk_ids FROM reachy_task t WHERE t.task_id = $1::uuid AND t.u_id = $2"
 CONVERSATION_TASK_SQL = "SELECT c.task_id FROM conversation c WHERE c.conversation_id = $1::uuid AND c.u_id = $2"
 # Today's doses of active medicines ($2: the moment asked, $3: the patient's time zone).
 TODAY_SQL = ("SELECT i.intk_id, i.intake_time_stamp FROM intake i JOIN medication m ON m.med_id = i.med_id "
-             "WHERE i.u_id = $1 AND COALESCE(m.is_active, TRUE) "
-             "AND (i.intake_time_stamp AT TIME ZONE $3::text)::date = ($2::timestamptz AT TIME ZONE $3::text)::date "
+             f"WHERE i.u_id = $1 AND {schedule.active_medicine_sql('m')} "
+             f"AND {schedule.same_local_day_sql('i', '$2', '$3')} "
              "ORDER BY i.intake_time_stamp, i.intk_id")
 DOSES_SQL = ("SELECT i.intk_id, i.intake_stats, i.intake_time_stamp, i.actual_intake_time FROM intake i "
              "WHERE i.u_id = $1 AND i.intk_id = ANY($2::int[]) ORDER BY i.intake_time_stamp, i.intk_id")

@@ -4,9 +4,8 @@ from decimal import Decimal, InvalidOperation
 from fastapi import APIRouter, Request, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from app.config import OCR_GEMINI_IMAGE_BUDGET, OLLAMA_TIMEOUT
 from app.database import get_pool
-from app.services.ocr_service import OCRService, OCRServiceError
+from app.services.ocr_service import OCRService, OCRServiceError, read_image
 from app.routers.api_medications import DOSE_FORMS
 from app.routers.auth import current_user
 
@@ -31,8 +30,7 @@ async def upload_prescription(request: Request, file: UploadFile = File(...)):
     image_bytes = await file.read()
     svc = OCRService.get_instance()
     try:
-        timeout = OCR_GEMINI_IMAGE_BUDGET if svc.gemini_api_key else OLLAMA_TIMEOUT
-        result = await asyncio.wait_for(asyncio.to_thread(svc.process_image, image_bytes), timeout=timeout)
+        result = await read_image(svc, image_bytes)
     except asyncio.TimeoutError:
         return JSONResponse(
             {"error": "OCR exceeded its time limit. Please retry.", "code": "ocr_provider_timeout"},

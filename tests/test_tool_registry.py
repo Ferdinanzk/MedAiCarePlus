@@ -489,7 +489,7 @@ def test_verify_medication_says_no_match_or_uncertain(now):
 
 @pytest.fixture
 def native_visit(monkeypatch):
-    from app.services import demo_medicine, reachy_tasks
+    from app.services import demo_medicine, reachy_tasks, visits
 
     class NativeConn(Conn):
         task_id = "00000000-0000-0000-0000-000000000021"
@@ -518,13 +518,15 @@ def native_visit(monkeypatch):
     calls = []
     expiry = at(21)
 
-    async def expires(c, user, slot, start):
+    async def expires(c, user, why, start, slot=None, until=None):
         assert c is conn and user == 7 and slot == at(20) and start == at(20, 15)
+        assert why == "agreed_in_chat" and until is None
         return expiry
 
     async def enqueue(c, user, slot, ids, reason, until, **kwargs):
         assert c is conn and user == 7 and slot == at(20)
-        assert reason == "manual" and until == expiry and kwargs == {"at": at(20, 15)}
+        assert reason == "manual" and until == expiry
+        assert kwargs == {"at": at(20, 15), "not_before": None, "detail": None}
         calls.append(("enqueue", list(ids)))
         return conn.task_id
 
@@ -532,7 +534,7 @@ def native_visit(monkeypatch):
         assert c is conn and task_id == conn.task_id
         calls.append(("begin", task_id))
 
-    monkeypatch.setattr(reachy_tasks, "manual_expires_at", expires)
+    monkeypatch.setattr(visits, "useful_until", expires)
     monkeypatch.setattr(reachy_tasks, "enqueue_reachy_task", enqueue)
     monkeypatch.setattr(demo_medicine, "begin", begin)
     return backend(conn, native_medication_visit=True)[0], conn, calls
@@ -1059,7 +1061,7 @@ def test_the_robots_report_still_wins_when_it_has_one(camera):
 
 # ── memory, family, emergency ──
 
-def test_remember_refuses_care_notes_and_needs_memory_consent(monkeypatch):
+def test_remember_refuses_care_notes_and_needs_memory_consent(consent_on, monkeypatch):
     b, _ = backend()
     assert asyncio.run(b.remember("血壓藥吃完了", "care_note")) == {"stored": False,
                                                                 "reason": "category_not_stored"}
@@ -1068,7 +1070,8 @@ def test_remember_refuses_care_notes_and_needs_memory_consent(monkeypatch):
         return {}
     monkeypatch.setattr(tool_registry.consent_service, "get_state", get_state)
     monkeypatch.setattr(memory, "consent_current", lambda state: False)
-    assert asyncio.run(b.remember("喜歡喝茶", "preference")) == {"stored": False, "reason": "memory_consent_off"}
+    assert asyncio.run(b.remember("喜歡喝茶", "preference")) == {"stored": False, "reason": "memory_off",
+        "tell_patient": memory.OFF_TELL_PATIENT["zh-TW"]}
 
 
 def test_remember_stores_a_valid_fact_from_the_chat(consent_on, monkeypatch):
@@ -1089,16 +1092,20 @@ def test_remember_stores_a_valid_fact_from_the_chat(consent_on, monkeypatch):
     assert asyncio.run(b.remember("x", "routine")) == {"stored": False, "reason": "invalid_fact"}
 
 
-def test_get_patient_memory_searches_the_current_facts(consent_on, monkeypatch):
-    async def current_facts(conn, u_id):
-        return [{"kind": "like", "subject": "茶", "text": "喜歡喝烏龍茶", "event_date": None},
-                {"kind": "person", "subject": "小明", "text": "孫子小明住台中", "event_date": None},
-                {"kind": "event", "subject": "生日", "text": "孫子生日", "event_date": datetime.date(2026, 11, 2)}]
-    monkeypatch.setattr(memory, "current_facts", current_facts)
+def test_get_patient_memory_uses_the_same_dated_recall(consent_on, monkeypatch):
+    from app.services import memory_graph
+    calls = []
+    notes = [{"subject": "grandson", "text": "Grandson visits", "said_on": "11/2"}]
+
+    async def recall(conn, u_id, query, *, limit):
+        calls.append((u_id, query, limit))
+        return notes
+
+    monkeypatch.setattr(memory_graph, "recall", recall)
     b, _ = backend()
-    answer = asyncio.run(b.get_patient_memory("孫子"))
-    assert answer["total_facts"] == 3 and [f["subject"] for f in answer["facts"]] == ["小明", "生日"]
-    assert answer["facts"][1]["event_date"] == "2026-11-02"
+    assert asyncio.run(b.get_patient_memory("grandson")) == asyncio.run(b.recall_memory("grandson")) == {
+        "available": True, "notes": notes}
+    assert calls == [(7, "grandson", 5), (7, "grandson", 5)]
 
 
 def test_notify_family_goes_through_the_outbox_to_the_databases_contacts(monkeypatch):
@@ -1744,3 +1751,81 @@ def test_gpt_lives_dance_calls_answered_stopped_by_patient_are_counted():
         return before, backstop, r.stops_told
 
     assert asyncio.run(run()) == (0, 0, 1)
+
+
+@pytest.mark.parametrize("name, first, second, shared", [
+    ("recall_memory", {"query": "卡拉OK比賽"}, {"query": "女兒"}, False),
+    ("recall_memory", {"query": "卡拉OK 比賽"}, {"query": "  卡拉ok   比赛 \t"}, True),
+    ("get_patient_memory", {"query": "女兒"}, {"query": "比賽"}, False),
+    ("get_weather", {"location": "台北"}, {"location": "高雄"}, False),
+    ("get_weather", {"location": "臺北"}, {"location": " 臺北 "}, True),
+    ("search_web", {"query": "news", "max_results": 2}, {"query": "news", "max_results": 3}, False),
+    ("search_web", {"query": "News", "max_results": None}, {"query": " news "}, True),
+    ("camera", {"reason": "look at me"}, {"reason": "check the camera"}, True),
+    ("describe_view", {"question": "look at me"}, {"question": "what am I wearing"}, True),
+    ("identify_medicine", {"question": "read this label"}, {"question": "what medicine is this"}, True),
+    ("verify_medication", {"question": "is this my medicine"}, {"question": "check the label"}, True),
+    ("verify_prescription", {"question": "read this prescription"}, {"question": "check my prescription"}, True),
+    ("notify_family", {"message": "請打電話給我"}, {"message": "請家人聯絡我"}, True),
+    ("record_medication_taken", {"medication_id": "dose-12", "patient_confirmed": True},
+     {"medication_id": " dose-12 ", "medication_name": "Allegra"}, True),
+    ("record_medication_taken", {"medication_id": "dose-12"}, {"medication_id": "dose-13"}, False),
+])
+def test_intent_sharing_matches_data_arguments_but_preserves_actions_and_looks(name, first, second, shared):
+    async def scenario():
+        b, _ = backend()
+        now, calls = [100.0], []
+        registry = ToolRegistry(Robot(), b, clock=lambda: now[0])
+
+        async def handler(**args):
+            calls.append(args)
+            return {"arguments": args}
+
+        registry._handlers[name] = handler
+        original = await registry.run_intent(name, first)
+        now[0] += tool_registry.INTENT_SHARE_SECONDS / 2
+        answer = await registry.execute(name, second)
+        assert original["ok"] and answer["ok"]
+        assert len(calls) == (1 if shared else 2)
+        expected = first if shared else second
+        assert answer["result"]["arguments"] == {key: value for key, value in expected.items() if value is not None}
+        if shared:
+            assert answer is original
+        # Even an identical lookup/action is fresh outside the sharing window.
+        now[0] += tool_registry.INTENT_SHARE_SECONDS
+        await registry.execute(name, first)
+        assert len(calls) == (2 if shared else 3)
+
+    asyncio.run(scenario())
+
+
+def test_intent_sharing_has_one_owner_and_classifies_every_tool():
+    import ast
+    from pathlib import Path
+
+    by_arguments, by_name = tool_registry.SHARE_BY_ARGUMENTS, tool_registry.SHARE_BY_NAME
+    assert not by_arguments & by_name
+    assert by_arguments | by_name == {tool["name"] for tool in gpt_live_config.TOOLS_SCHEMA}
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / "app/services/tool_registry.py").read_text(encoding="utf-8-sig"))
+    registry = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ToolRegistry")
+    readers = {node.name for node in registry.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+               for child in ast.walk(node) if isinstance(child, ast.Name)
+               and child.id in {"SHARE_BY_ARGUMENTS", "SHARE_BY_NAME"}}
+    assert readers == {"_shared_as"}
+    for name in ("run_intent", "execute"):
+        method = next(node for node in registry.body if getattr(node, "name", None) == name)
+        assert sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "_shared_as" for node in ast.walk(method)) == 1
+
+
+@pytest.mark.parametrize("name", sorted(tool_registry.SHARE_BY_ARGUMENTS))
+def test_every_argument_shared_key_includes_arguments(name):
+    assert ToolRegistry._shared_as(name, {"query": "first"}) != ToolRegistry._shared_as(name, {"query": "second"})
+    assert ToolRegistry._shared_as(name, {"value": 1}) != ToolRegistry._shared_as(name, {"value": True})
+    assert ToolRegistry._shared_as(name, None) != ToolRegistry._shared_as(name, {})
+
+
+@pytest.mark.parametrize("name", sorted(tool_registry.SHARE_BY_NAME - {"record_medication_taken"}))
+def test_actions_and_camera_reads_still_share_by_name(name):
+    assert ToolRegistry._shared_as(name, {"message": "first"}) == ToolRegistry._shared_as(name, {"message": "second"})

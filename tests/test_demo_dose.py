@@ -139,7 +139,7 @@ class FakeDB:
         self.confirmations[confirmation_id] = {
             "confirmation_id": uuid.UUID(confirmation_id), "u_id": 7, "intk_ids": list(intk_ids),
             "previous_status": json.dumps(previous), "source": "degraded", "evidence": None,
-            "created_at": NOW - timedelta(minutes=30), "reminded_at": None, "resolution": None,
+            "created_at": NOW - timedelta(minutes=30), "started_at": None, "reminded_at": None, "resolution": None,
             "resolved_by": None, "resolved_at": None}
         for intk_id in intk_ids:
             self.intakes[intk_id]["intake_stats"] = "pending_confirmation"
@@ -192,7 +192,10 @@ class FakeDB:
                          and t["status"] == "queued"), None)
             if task is None:
                 return None
-            task.update(attempt=task["attempt"] + 1, expires_at=max(task["expires_at"], args[2]))
+            task.update(attempt=task["attempt"] + 1, expires_at=max(task["expires_at"], args[2]),
+                        intk_ids=sorted(set(task["intk_ids"]) | set(args[4])))
+            if args[3]:
+                task["detail"] = json.dumps({**json.loads(task["detail"] or "{}"), "family_said_no": True})
             return task["task_id"]
         if query.startswith("SELECT task_id FROM reachy_task WHERE u_id = $1 AND slot_time = $2"):
             task = next((t for t in self.tasks if t["u_id"] == args[0] and t["slot_time"] == args[1]
@@ -233,6 +236,8 @@ class FakeDB:
         raise AssertionError(query)
 
     async def fetch(self, query, *args):
+        if (changed := dose_facts.move(query, args, self.intakes)) is not None:
+            return changed
         self._note(query)
         if dose_facts.is_facts(query):
             assert args[0] == 7
@@ -290,9 +295,9 @@ class FakeDB:
                 if task["u_id"] == args[0] and task["status"] in OPEN and ids & demo and not ids <= demo:
                     task["intk_ids"] = [i for i in task["intk_ids"] if i not in demo]
             return "UPDATE"
-        if query == "UPDATE intake SET intake_stats=$1 WHERE intk_id=$2":   # dose_confirmation._restore
-            self.intakes[args[1]]["intake_stats"] = args[0]
-            return "UPDATE 1"
+        if query.startswith("UPDATE notification_outbox SET status='cancelled'"):
+            assert self.depth > 0   # this fake stubs enqueue and stores no outbox rows
+            return "UPDATE 0"
         if query.startswith("UPDATE dose_confirmation SET resolution=$2, resolved_by=$3, resolved_at=$4"):
             self.confirmations[args[0]].update(resolution=args[1], resolved_by=args[2], resolved_at=args[3])
             return "UPDATE 1"

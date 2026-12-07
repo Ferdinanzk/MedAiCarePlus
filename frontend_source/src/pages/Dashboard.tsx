@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { getFaceSession } from '../lib/face-auth';
+import { getFaceSession, getFaceAuthHeaders } from '../lib/face-auth';
 import {
   Pill,
   Users,
@@ -120,8 +120,7 @@ export default function Dashboard() {
   const fetchTodayData = async () => {
     setLoading(true);
     const faceUser = getFaceSession();
-    const token = faceUser ? localStorage.getItem('face_auth_token') : null;
-    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    const headers: Record<string, string> = faceUser ? getFaceAuthHeaders() : {};
 
     // Fetch today's medications with intake status
     try {
@@ -177,13 +176,13 @@ export default function Dashboard() {
   };
 
   const skipDose = async (dose: TodayMedication) => {
-    const token = localStorage.getItem('face_auth_token');
+    const authHeaders = getFaceAuthHeaders();
     setBusyDose(dose.id);
     setActionError('');
     try {
       const resp = await fetch(`/api/medications/intake/${dose.id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ status: 'skipped' }),
       });
       if (!resp.ok) {
@@ -198,13 +197,13 @@ export default function Dashboard() {
   };
 
   const confirmDose = async (dose: TodayMedication, answer: 'taken' | 'not_taken') => {
-    const token = localStorage.getItem('face_auth_token');
+    const authHeaders = getFaceAuthHeaders();
     setBusyDose(dose.id);
     setActionError('');
     try {
       const resp = await fetch(`/api/medications/intake/${dose.id}/confirm`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
         body: JSON.stringify({ answer }),
       });
       if (!resp.ok) {
@@ -239,11 +238,11 @@ export default function Dashboard() {
   const sendManualReminder = async () => {
     setManualReminderBusy(true);
     setManualReminderNotice('');
-    const token = localStorage.getItem('face_auth_token');
+    const authHeaders = getFaceAuthHeaders();
     try {
       const resp = await fetch('/api/notify/manual-reminder', {
         method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        headers: authHeaders,
       });
       const body = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(body.detail || 'send_failed');

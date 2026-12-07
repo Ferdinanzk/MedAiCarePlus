@@ -163,7 +163,6 @@ def make_registry(relay) -> ToolRegistry:
     """The relay's tool registry: the robot link over its WebSocket and the care backend for its patient and
     conversation (the conversation id is set once the row exists; the relay keeps it in step)."""
     backend = ServerCareBackend(relay.u_id, relay.conversation_id, relay.task_id, relay.language,
-                                memory_enabled=getattr(relay, "_memory_on", False),
                                 native_medication_visit=bool(getattr(relay, "companion", False)))
     # The relay keeps this registry across companion stretches; seed names while the client connects.
     try:

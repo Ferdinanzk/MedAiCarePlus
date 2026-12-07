@@ -5,7 +5,7 @@ import ReachyCard from '../components/ReachyCard';
 import AiConnectionsCard from '../components/AiConnectionsCard';
 import LineAdminCard from '../components/LineAdminCard';
 import LiveHoldAdminCard from '../components/LiveHoldAdminCard';
-import { getFaceToken } from '../lib/face-auth';
+import { getFaceAuthHeaders } from '../lib/face-auth';
 import { forgetRefusals } from '../lib/doses';
 import { rememberOverdoseProtection } from '../lib/notify-api';
 import { Bell, ShieldAlert, ShieldCheck, Users, Save, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react';
@@ -39,8 +39,7 @@ const TOGGLE_CLASS =
   "w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#0057B8]";
 
 function getAuthHeaders(): Record<string, string> {
-  const token = getFaceToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return getFaceAuthHeaders();
 }
 
 export default function Settings() {

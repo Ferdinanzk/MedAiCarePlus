@@ -6,7 +6,7 @@ from collections import defaultdict
 from fastapi import APIRouter, UploadFile, File, Depends, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from app.dependencies import get_consented_user
+from app.dependencies import get_consented_user, resolve_u_id as _get_u_id
 from app.database import get_pool
 from app.services import dose_emotion
 from app.services.emotion_service import EmotionService
@@ -19,19 +19,6 @@ class EmotionLogPayload(BaseModel):
     emotion_score: float = 0.5
     note: str = ""
     context: Optional[str] = None
-
-
-async def _get_u_id(user: dict) -> int | None:
-    # Face-auth tokens carry u_id directly
-    if "u_id" in user:
-        return user["u_id"]
-    # Supabase tokens need lookup by supabase_id
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        return await conn.fetchval(
-            'SELECT u_id FROM "user" WHERE supabase_id = $1 AND user_active = TRUE',
-            user.get("sub"),
-        )
 
 
 @router.post("/log")

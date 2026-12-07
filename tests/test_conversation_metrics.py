@@ -566,7 +566,7 @@ def _sweep(monkeypatch, summary, risk_flag=False, attempts=0):
         return {scope: {"granted": True, "terms_version": config.TERMS_VERSION}
                 for scope in ("core", "cloud_voice", "conversation_analysis", "robot_microphone", "safety_alerts")}
 
-    async def summarize(history, language, info=None):
+    async def summarize(history, language, info=None, *, memory_off=False):
         world.summarised.append(history)
         if info is not None:
             info["reason"] = "ok" if summary[0] else "unavailable"

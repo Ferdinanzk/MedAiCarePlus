@@ -5,7 +5,7 @@ import asyncio
 import sys
 import types
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -42,14 +42,16 @@ class Conn:
                 chat.update(after_chat_attempts=chat["after_chat_attempts"] + 1, after_chat_state="pending")
                 return dict(chat)
             return None
-        if "SELECT ended_at, risk_flag FROM conversation" in query:
+        if "SELECT started_at, ended_at, risk_flag FROM conversation" in query:
             assert "FOR SHARE" in query
-            return {"ended_at": NOW, "risk_flag": self.s.chat["risk_flag"]} if not self.s.deleted_chat else None
+            return dict(self.s.chat) if not self.s.deleted_chat else None
         if "FROM patient_memory WHERE memory_id" in query:
             return {"subject": "amy_visit"}
         raise AssertionError(query)
 
     async def fetch(self, query, *args):
+        if "FROM family_contacts" in query:
+            return [{"id": 1, "line_id": "U-family", "name": "Ben"}]
         if "FROM conversation_turn" in query:
             played = after_chat.NOT_SUPPRESSED_SQL in query   # a reply the robot never played is left out
             return [{"role": t["role"], "text": t["text"]} for t in self.s.turns
@@ -57,10 +59,17 @@ class Conn:
         if "DISTINCT ON (kind, subject)" in query:
             return [dict(f) for f in self.s.facts]
         if "FROM patient_memory_deleted" in query:
-            return self.s.tombstones
+            assert "deleted_at > $2" in query
+            return [r for r in self.s.tombstones if args[1] is not None and r["deleted_at"] > args[1]]
         raise AssertionError(query)
 
     async def fetchval(self, query, *args):
+        if 'SELECT u_id FROM "user"' in query and 'FOR UPDATE' in query:
+            return args[0]
+        if "SELECT EXISTS (SELECT 1 FROM notification_outbox" in query:
+            return False
+        if "SELECT notify_family_on_bad_mood" in query:
+            return None
         if "max(followed_up_at)" in query:
             return None
         if "count(*) FROM conversation" in query:
@@ -121,7 +130,8 @@ class Pool:
 def world(monkeypatch):
     store = types.SimpleNamespace(
         chat={"language": "zh-TW", "risk_flag": False, "followup_memory_id": None, "after_chat_state": "pending",
-              "after_chat_attempts": 0, "refundable": True, "summary": None, "mood": None, "started_at": NOW},
+              "after_chat_attempts": 0, "refundable": True, "summary": None, "mood": None,
+              "started_at": NOW, "ended_at": NOW + timedelta(minutes=10)},
         fail_save=False,
         turns=[{"role": "reachy", "text": conversation.OPENING["zh-TW"]},
                {"role": "patient", "text": "我孫女 Amy 下週日要來看我"},
@@ -148,7 +158,7 @@ def world(monkeypatch):
                 return result, "ok"
         return None, store.reason
 
-    async def summarize(history, language, info=None):
+    async def summarize(history, language, info=None, *, memory_off=False):
         store.model_calls.append(history)
         if info is not None:
             info["reason"] = store.summary_reason
@@ -163,6 +173,7 @@ def world(monkeypatch):
     monkeypatch.setattr(consent_service, "fetch_state", fetch_state)
     monkeypatch.setattr(conversation, "complete_with_reason", complete_with_reason)
     monkeypatch.setattr(conversation, "summarize", summarize)
+    store.enqueue_to_contacts = outbox.enqueue_to_contacts
     monkeypatch.setattr(outbox, "enqueue_to_contacts", enqueue_to_contacts)
     monkeypatch.setattr(memory, "local_today", lambda: date(2026, 10, 3))
     store.answer = ("MOOD: happy\nSUMMARY: 長者談到孫女和種花。\nRISK: none\n"
@@ -211,10 +222,46 @@ def test_without_memory_consent_only_the_old_summary_runs(world):
     assert world.chat["summary"] == "談到孫女。" and world.inserted == []
 
 
-def test_tombstoned_subject_is_not_relearned(world):
-    world.tombstones = [{"kind": "like", "subject": "garden"}]
-    run(world)
-    assert [args[3] for args in world.inserted] == ["amy_visit"]
+@pytest.mark.parametrize("deleted_minutes, subjects", [
+    (5, ["amy_visit"]),                 # deleted while chatting, before ended_at
+    (15, ["amy_visit"]),                # deleted after ending, before extraction
+    (-5, ["amy_visit", "garden"]),      # deletion predates this chat
+])
+def test_tombstoned_subject_is_not_relearned(world, deleted_minutes, subjects):
+    world.tombstones = [{"kind": "like", "subject": "garden",
+                         "deleted_at": NOW + timedelta(minutes=deleted_minutes)}]
+    assert run(world) == "done"
+    assert [args[3] for args in world.inserted] == subjects
+
+
+@pytest.mark.parametrize("deleted_minutes, stored", [(5, False), (-5, True)])
+def test_remember_respects_deletions_during_an_open_chat(world, deleted_minutes, stored):
+    from app.services.tool_registry import ServerCareBackend
+
+    world.chat["ended_at"] = None
+    fact = memory.validate_fact({"kind": "like", "text": "喜歡在陽台種花"},
+                                today=memory.local_today(), source="chat")
+    assert fact is not None
+    world.tombstones = [{"kind": fact["kind"], "subject": fact["subject"],
+                         "deleted_at": NOW + timedelta(minutes=deleted_minutes)}]
+    care = ServerCareBackend(7, CID, None, "zh-TW", pool=lambda: Pool(world))
+    answer = asyncio.run(care.remember(fact["text"], "preference"))
+    assert answer["stored"] is stored
+    assert len(world.inserted) == int(stored)
+
+
+def test_a_new_chat_after_deletion_can_relearn_the_subject(world):
+    fact = {"kind": "like", "subject": "garden", "text": "喜歡在陽台種花", "event_date": None}
+    world.tombstones = [{"kind": "like", "subject": "garden", "deleted_at": NOW + timedelta(minutes=5)}]
+
+    async def store():
+        async with Conn(world) as conn, conn.transaction():
+            assert await memory.store_facts(conn, 7, CID, [fact]) == 0
+            world.chat.update(started_at=NOW + timedelta(minutes=20), ended_at=None)
+            assert await memory.store_facts(conn, 7, str(uuid.uuid4()), [fact]) == 1
+
+    asyncio.run(store())
+    assert [args[3] for args in world.inserted] == ["garden"]
 
 
 def test_deleted_chat_stores_nothing(world):
@@ -761,3 +808,37 @@ def test_chats_unfinished_after_the_retry_window_are_ended_never_silently():
     assert "after_chat_attempts = GREATEST(after_chat_attempts, $1)" in query   # never picked again
     assert args == (after_chat.MAX_ATTEMPTS, after_chat.RETRY_DAYS, ["a-chat-being-processed"])
     assert [note[:2] for note in conn.notes] == [(7, "safety_check_incomplete")]   # only the one with nothing saved
+
+
+@pytest.mark.parametrize("consent", ["on", "off", "withdrawn during"])
+def test_summary_memory_off_context_tracks_the_chat(world, monkeypatch, consent):
+    world.turns = [{"role": "patient", "text": "Do you remember?"}]
+    if consent != "on":
+        world.consent = {k: v for k, v in MEMORY_ON.items() if k != "conversation_memory"}
+    if consent == "withdrawn during":
+        world.consent["conversation_memory"] = {"granted": False, "terms_version": config.TERMS_VERSION,
+                                                 "created_at": NOW + timedelta(seconds=1)}
+    seen = []
+    async def summarize(history, language, info=None, *, memory_off=False):
+        seen.append(memory_off)
+        info["reason"] = "ok"
+        return world.summary
+    monkeypatch.setattr(conversation, "summarize", summarize)
+    asyncio.run(after_chat._process(CID, 7))
+    assert seen == [consent == "off"]
+
+
+def test_sad_summary_calls_the_shared_emotion_alert_owner(world, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.services import emotion_alert
+
+    world.consent.pop("conversation_memory")
+    world.summary = ("A sad check-in.", "sad", None)
+    enqueue = AsyncMock(return_value=True)
+    monkeypatch.setattr(emotion_alert.outbox, "enqueue", enqueue)
+    monkeypatch.setattr(emotion_alert.outbox, "enqueue_to_contacts", world.enqueue_to_contacts)
+    assert run(world) == "done"
+    assert enqueue.await_count == 1
+    assert enqueue.call_args.kwargs["kind"] == "emotion_alert"
+    assert enqueue.call_args.kwargs["dedupe_key"] == f"conversation_sad:{CID}:1"
+    assert world.notifications == [(7, "Sad check-in mood alert queued for 1 caregiver(s)")]

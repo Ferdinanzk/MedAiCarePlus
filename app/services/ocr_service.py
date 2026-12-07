@@ -1,3 +1,4 @@
+import asyncio
 import re
 import cv2
 import json
@@ -39,6 +40,12 @@ _MEDICINE_ALIASES = {
     "strength": ("strength", "dosage", "dose"),
     "usage": ("usage", "frequency", "frequency_text", "administration_text", "instructions"),
 }
+
+
+async def read_image(svc, image_bytes: bytes) -> dict:
+    """Read an image off the event loop within the provider's image budget."""
+    timeout = OCR_GEMINI_IMAGE_BUDGET if svc.gemini_api_key else OLLAMA_TIMEOUT
+    return await asyncio.wait_for(asyncio.to_thread(svc.process_image, image_bytes), timeout=timeout)
 
 
 class OCRServiceError(Exception):

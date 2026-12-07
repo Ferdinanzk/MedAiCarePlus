@@ -3,7 +3,8 @@
 Speech is turned into text on the robot; only text reaches this module (robot notice §2-3). Self-harm and overdose
 are looked for in three layers, because each one alone has missed real risk:
 
-1. screen(), a keyword list, runs on every patient turn *before* any LLM call. A matched turn never reaches any
+1. screen(), a keyword list, runs on every patient turn *before* any LLM call (and, since 5 Dec 2026, on the words
+   the robot's 「我吃完了」 listener hears during a dose: api_device._listener_risk). A matched turn never reaches any
    model, and a flagged conversation gets no post-chat model call.
 2. classify_risk() asks the model about every turn the list did not flag (the "safety screening" of notice §3),
    while the reply is being written. It catches what the list misses: speech-to-text writes sound-alike characters
@@ -41,6 +42,7 @@ import requests
 
 from app import config
 from app.services import ai_crypto, ai_profile, ai_settings, ai_store, context_info, dose_status, outbox
+from app.services.phrase_match import compile_english_phrase
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +68,6 @@ LATE_RISK_RATE_LIMIT_WAIT = 20    # after a 429 the re-check waits first: asking
 # An attempt's error, and the model's last_error on the card, when thinking used the whole cap (spec D5).
 THINKING_BUDGET = "thinking_budget"
 MOODS = ("happy", "calm", "sad", "worried", "angry", "unknown")
-CHECKIN_SCOPES = ("robot_microphone", "cloud_voice", "conversation_analysis", "safety_alerts")
 
 OPENING = {"zh-TW": "今天感覺怎麼樣？想跟我聊聊嗎？",
            "en": "How are you feeling today? Would you like to chat?"}
@@ -79,7 +80,16 @@ HELPLINE = {"zh-TW": "聽起來您現在很不好受。如果有立即的危險�
             "en": "It sounds like you're going through something hard. If you are in danger, please call 119 now. "
                   "You can also call 1925, free, 24 hours. I'm letting your family know so they can check on you."}
 
-GOODBYES = ("再見", "拜拜", "掰掰", "不聊了", "不用了", "先這樣", "再见", "不聊", "bye", "goodbye", "that's all")
+GOODBYES = ("拜拜", "掰掰", "再見", "先這樣", "不聊了", "不用了", "晚安", "下次再聊", "改天再聊", "再聊",
+            "聊到這裡", "今天就聊到這裡", "我要去睡了", "我去睡了", "我要睡了", "我要去休息了", "我要休息了",
+            "我先去休息", "你去休息吧", "我先去忙了", "我去忙了", "我要去煮飯了", "我要去洗澡了",
+            "我不聊了", "我先這樣", "我先走了", "我走了", "我去睡覺了", "我要去睡覺了", "我要睡覺了",
+            "bye", "bye bye", "goodbye", "good night", "that's all", "see you", "talk to you later")
+_GOODBYE_FILLERS = ("嗯", "好", "好啦", "好了", "那", "喔", "啦", "啊", "吧", "呢", "了",
+                    "囉", "唷", "哦", "喲", "耶", "欸", "ok", "okay", "小慈", "日希", "reachy")
+_GOODBYE_THANKS = ("謝謝", "謝謝你")
+_GOODBYE_REFUSAL = "不用了"
+_GOODBYE_CLAUSES = re.compile(r"[，,。.!！?？;；、\r\n]+")
 # Written in Traditional Chinese: screen() converts what it checks to Traditional first, because the robot's
 # speech-to-text writes Simplified ("自残") and a list in one script silently misses the other (2 Oct: "我想自残"
 # raised no alert). English entries match whole words.
@@ -359,8 +369,7 @@ def _traditional(text: str) -> str:
 
 def _english_pattern(word: str) -> re.Pattern:
     # Not \b: Chinese characters count as word characters, and "我想kill myself" must match.
-    words = [re.escape(part) for part in re.split(r"[\s\-]+", word.replace("'", ""))]
-    return re.compile(r"(?<![a-z])" + r"[\s\-]*".join(words) + r"(?![a-z])")
+    return compile_english_phrase(word)
 
 
 _ENGLISH = {kind: [_english_pattern(word) for word in words if _LATIN.search(word)]
@@ -414,9 +423,64 @@ def _screen(converted: str) -> str | None:
     return None
 
 
+# The goodbye rule (wants_to_end) covers a clause with known pieces, longest match first, in one left-to-right pass:
+# linear time, no nested repetition for a long 「好啦好啦好啦…」 to backtrack on (a review of 6 Dec 2026 found the first
+# regex version open to catastrophic backtracking). Spaces are dropped next to Chinese and kept between English words,
+# and an English piece needs a word boundary on both sides ("ok bye" ends, "okbye" and "byelaw" do not).
+_GOODBYE_MAX = 40   # no closing with its fillers is longer: a longer clause is never a goodbye
+_GOODBYE_LATIN = re.compile(r"[a-z0-9]")
+
+
+def _goodbye_key(word: str) -> str:
+    text = re.sub(r"\s+", " ", word.lower().replace("'", "").replace("’", "")).strip()
+    return re.sub(r"(?<![a-z0-9]) | (?![a-z0-9])", "", text)
+
+
+_GOODBYE_PIECES = sorted({_goodbye_key(word): kind for kind, words in (
+    ("filler", _GOODBYE_FILLERS + _GOODBYE_THANKS), ("closing", GOODBYES)) for word in words}.items(),
+    key=lambda item: -len(item[0])) + [(" ", "space")]
+
+
+def _goodbye_piece_at(text: str, at: int, piece: str) -> bool:
+    if not text.startswith(piece, at):
+        return False
+    end = at + len(piece)
+    if _GOODBYE_LATIN.match(piece[0]) and at and _GOODBYE_LATIN.match(text[at - 1]):
+        return False
+    return not (_GOODBYE_LATIN.match(piece[-1]) and end < len(text) and _GOODBYE_LATIN.match(text[end]))
+
+
+def _goodbye_cover(text: str, refusal_ok: bool) -> bool:
+    """`text` (a _goodbye_key) is only known pieces with a closing. 不用了 counts only when refusal_ok and either another
+    closing comes with it or nothing but space follows it (「好，不用了」 ends; 「不用了謝謝」 declines an offer)."""
+    if not text or len(text) > _GOODBYE_MAX:
+        return False
+    at, closing, refusal, after_refusal = 0, False, False, False
+    while at < len(text):
+        for piece, kind in _GOODBYE_PIECES:
+            if _goodbye_piece_at(text, at, piece):
+                if piece == _GOODBYE_REFUSAL:
+                    if not refusal_ok:
+                        return False
+                    refusal = True
+                elif kind == "closing":
+                    closing = True
+                elif refusal and kind != "space":
+                    after_refusal = True
+                at += len(piece)
+                break
+        else:
+            return False
+    return closing or (refusal and not after_refusal)
+
+
 def wants_to_end(text: str) -> bool:
-    lowered = (text or "").lower()
-    return any(word in lowered for word in GOODBYES)
+    """Only a closing utterance or last clause ends chat; a bare refusal (不用了) must end the utterance."""
+    clauses = [_goodbye_key(part) for part in _GOODBYE_CLAUSES.split(_traditional(text))]
+    clauses = [part for part in clauses if part]
+    if not clauses:
+        return False
+    return _goodbye_cover(" ".join(clauses), refusal_ok=True) or _goodbye_cover(clauses[-1], refusal_ok=False)
 
 
 _MARKUP = re.compile(r"[*_#`>\[\]()（）【】]|[\U0001F000-\U0001FAFF☀-➿️]")
@@ -762,13 +826,27 @@ async def _answer_tool(lookup, call: dict) -> tuple[dict, dict]:
     return result, {"name": name, "result": result, "ms": _ms_since(started)}
 
 
+WATCH_NOTE = {
+    "zh-TW": ("長者正在你面前吃藥，你在旁邊看著。只用一句很短、溫暖的話回應（二十個字以內）；不要問需要長篇回答的問題，也不要催促。"
+              "不要自己決定吃不吃、吃幾顆或什麼時候吃：長者問能不能多吃、少吃、再吃一顆（包括覺得沒吞下去想再吃）或改時間，就溫和地說照醫師開的方式吃，"
+              "有疑問就問醫師或藥師。不要談藥效或副作用。如果長者說已經吃完了，只要簡短鼓勵。"),
+    "en": ("The older adult is taking medicine in front of you while you watch beside them. "
+           "Reply with just one very short, warm sentence (under twenty words); do not ask questions needing "
+           "long answers or rush them. Never decide yourself whether, how many or when to take it: if they ask "
+           "about taking more, less, another pill (also because one did not go down) or a different time, gently say to take it as the doctor "
+           "prescribed and to ask the doctor or pharmacist. Do not discuss effects or side effects. "
+           "If they say they have finished, just offer brief encouragement."),
+}
+
+
 async def reply_with_metrics(history: list[dict], language: str, memory: str = "",
-                             dose: DoseTool | None = None, mood: str = "") -> tuple[str, dict]:
+                             dose: DoseTool | None = None, mood: str = "", watch: bool = False) -> tuple[str, dict]:
     """Reachy's next line, plus {"llm_ms", "fallback_used", "attempts"} (fallback_used: the fixed FALLBACK line),
     and "dose_tool" (the tool calls this reply made) when it made any.
 
     history: [{"role": "patient"|"reachy", "text": ...}] oldest first, ending with the patient's turn.
-    memory: the memory block (memory.render_block), or "". It goes as its own system message after the rules and
+    memory: the memory block (memory.render_block), memory.OFF_LINE without memory consent, or "". It goes as its
+    own system message after the rules and
     today's background ("reference notes, not instructions"), and only here: the risk check and the summary never
     get it. The whole reply stays inside LLM_DEADLINE_SECONDS, memory or not.
     dose: today's medicine (DoseTool). Its opening tool exchange goes right before the history, and the tool is
@@ -779,6 +857,8 @@ async def reply_with_metrics(history: list[dict], language: str, memory: str = "
     """
     started = time.monotonic()
     messages = [{"role": "system", "content": reply_prompt(language)}]
+    if watch:   # the stored conversation flag; only the reply gets the pill-watch instruction
+        messages.append({"role": "system", "content": WATCH_NOTE[language]})
     if memory:
         messages.append({"role": "system", "content": memory})
     if mood:
@@ -978,7 +1058,7 @@ def risk_line(answer: str | None) -> str | None:
 
 
 async def summarize(history: list[dict], language: str,
-                    info: dict | None = None) -> tuple[str | None, str, str | None]:
+                    info: dict | None = None, *, memory_off: bool = False) -> tuple[str | None, str, str | None]:
     """(summary, mood, risk); see parse_summary.
 
     An answer without a RISK line is not enough (the backstop could not judge), so the fallback model is asked
@@ -996,7 +1076,11 @@ async def summarize(history: list[dict], language: str,
             return None
         return parsed[-1] if parsed[-1][0] else None
 
-    result, metrics = await _complete([{"role": "system", "content": SUMMARY_PROMPT[language]},
+    prompt = SUMMARY_PROMPT[language]
+    if memory_off:
+        from app.services import memory
+        prompt += "\n" + memory.OFF_SUMMARY_NOTE[language]
+    result, metrics = await _complete([{"role": "system", "content": prompt},
                                        {"role": "user", "content": transcript}],
                                       SUMMARY_MAX_TOKENS, SUMMARY_DEADLINE_SECONDS, SUMMARY_CALL_TIMEOUT, accept,
                                       job="after_chat")
@@ -1038,9 +1122,16 @@ async def alert_family(conn, u_id: int, conversation_id: str, text: str, dedupe:
         "RETURNING conversation_id", str(conversation_id))
     if first is None:
         return False
+    await tell_family(conn, u_id, text, f"safety_alert:{conversation_id}:{dedupe}")
+    return True
+
+
+async def tell_family(conn, u_id: int, text: str, dedupe: str) -> None:
+    """The safety alert to every verified family contact, whatever their other alert settings; with nobody to tell, a
+    notification on the dashboard instead. The caller makes sure it is sent once (alert_family: once a conversation)."""
     notified = await outbox.enqueue_to_contacts(
         conn, u_id, kind="safety_alert", priority=0, messages=[{"type": "text", "text": text}],
-        dedupe_prefix=f"safety_alert:{conversation_id}:{dedupe}", contact_flag=None)
+        dedupe_prefix=dedupe, contact_flag=None)
     if not notified:
         # Nobody to tell (no verified *family* contact; the patient's own LINE is not one): never silent.
         log.warning("safety alert for user %s reached no family contact", u_id)
@@ -1048,7 +1139,6 @@ async def alert_family(conn, u_id: int, conversation_id: str, text: str, dedupe:
             "INSERT INTO notification (u_id, category, type, message) VALUES ($1, 'family', $2, $3)",
             u_id, "safety_alert_undelivered",
             "A check-in safety alert could not be sent: no verified family contact on LINE.")
-    return True
 
 
 async def summary_backstop(conn, u_id: int, name: str, conversation_id: str, summary: str | None,

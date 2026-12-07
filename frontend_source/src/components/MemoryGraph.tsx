@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { MemoryFact, MemoryGraphData, MemoryGraphLink, MemoryGraphNode } from '../lib/memory-api';
+import { MEMORY_KINDS, noteDay, type MemoryFact, type MemoryGraphData, type MemoryGraphLink, type MemoryGraphNode } from '../lib/memory-api';
 
 interface Props { graph: MemoryGraphData | null; items: MemoryFact[] }
 
@@ -8,14 +8,7 @@ const CENTER = { x: 180, y: 180 };
 const HUB_RADIUS = 72;
 const NOTE_RADIUS = 125;
 const HUB_KINDS = new Set(['person_hub', 'group']);
-const NOTE_KINDS = new Set(['name', 'person', 'like', 'routine', 'event']);
-
-const localMonthDay = (value?: string | null) => {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  return `${date.getMonth() + 1}/${date.getDate()}`;
-};
+const NOTE_KINDS = new Set<string>(MEMORY_KINDS);
 
 const truncate = (value: string, max = 8) => Array.from(value).length > max
   ? `${Array.from(value).slice(0, max).join('')}…`
@@ -174,7 +167,7 @@ export default function MemoryGraph({ graph, items }: Props) {
                   className={`min-h-12 w-full rounded-xl border p-3 text-left text-base ${selectedNote === note.id ? 'border-[#0057B8] bg-blue-50 dark:bg-blue-950' : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900'}`}>
                   <span className="block break-words">{fact.text}</span>
                   {(fact.last_said_at || note.last_said_at) && <span className="block mt-1 text-base text-gray-600 dark:text-gray-300">
-                    {t('memory.saidOn', { date: localMonthDay(fact.last_said_at ?? note.last_said_at) })}
+                    {t('memory.saidOn', { date: noteDay(fact.last_said_at ?? note.last_said_at) })}
                   </span>}
                 </button>
               </li>;

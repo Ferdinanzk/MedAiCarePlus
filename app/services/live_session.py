@@ -77,8 +77,8 @@ stored meanwhile is replaced at once). Every ending, fallback and risk closes it
 conversation.live's usage_seconds counts those closed before the end, and `warm` gives {opened, used, dropped}.
 
 The wake call (services/wake.py, 16 Nov 2026, test only). A wake chat (its leased task's detail says wake: the robot
-heard its name while idle, and the server confirmed it) opens with the wake_ack line instead of the usual opening, and
-its first stretch starts at once from the utterance the server kept (wake.take: the request said with the name), with
+heard its name while idle, and the server confirmed it) opens with ack when the kept transcript has a request,
+otherwise wake_ack. Its first stretch starts at once from the utterance the server kept (wake.take), with
 no sighting; words that screen as a risk (the keyword screen, or wake.confirm's kept in the task) start no stretch:
 they are stored flagged and the chat blocks (_wake_block). Until the camera first verifies the patient in this chat,
 the chat's first pause, WAKE_WAIVER_SECONDS without a stretch, or the switch going off, camera first is waived
@@ -107,7 +107,7 @@ from app.database import get_pool
 from app.services import (affect, after_chat, agent_bridge, ai_settings, attention, consent_service, conversation,
                           device_auth, dose_emotion, dose_status, gpt_live_config, memory, monitor_service, overhear,
                           reachy_tasks, reminders, side_talk, tool_intents, voice_emotion, voice_lines, wake,
-                          live_reply_hold)
+                          live_reply_hold, live_held_reply)
 from app.services.live_client import LiveClient, LiveError
 
 log = logging.getLogger(__name__)
@@ -116,7 +116,7 @@ CONNECT_TIMEOUT = 8.0   # seconds for GPT-Live to start (measured: about 1.2 s);
 START_TIMEOUT = 5.0     # seconds the robot has for its start message once the socket is open
 RATE = 16000            # PCM16 mono, both ways: one GPT-Live rate covers both directions; the robot's audio is 16 kHz
 BAD_START = 4400        # WebSocket close code: the robot's first message was not a valid start
-HOLD_SECONDS = 0.5            # the start of every GPT-Live reply waits this long before it goes to the robot (B2)
+HOLD_SECONDS = 1.2            # the start of every GPT-Live reply waits this long before it goes to the robot (B2)
 RECENT_PRAISE_MINUTES = 30     # an older schedule entry permits a status claim, not fresh intake praise
 # Body language (services/affect.py, the robot's `express`): a posture set by the patient's words stays at least this
 # long before an everyday turn lifts it, and the robot plays at most one recorded emotion move per this many seconds
@@ -252,7 +252,7 @@ CLAIM_PARTS = {
 # its reason. The tool decides; a dose it refuses is never recorded as taken
 CLAIM_RECORDED = ("pending_allowed", "refused_too_soon", "refused_max_reached")
 # The relay's own voice (speak): the chat's live voice says a reminder; GPT-Live is told it was said
-SPEAK_WAIT_SECONDS = 15.0      # how long a line waits for GPT-Live's sound and the robot's playback to end
+SPEAK_WAIT_SECONDS = 15.0      # how long a line waits for patient speech and robot/GPT-Live sound to end
 SPEAK_CHUNK_BYTES = 3200       # 0.1 s of PCM16 16 kHz a frame (the robot's socket takes at most 1 MiB)
 SPEAK_TAIL_SECONDS = 0.8       # the robot's microphone stays muted to GPT-Live this long after the line
 OPENING_WAIT_SECONDS = 20.0    # a reminder check-in: how long the reminder waits for the robot to say the opening
@@ -269,6 +269,18 @@ ONSET_LEVEL = 120             # a PCM16 sample above this is sound, as the TCU c
 TAIL_SECONDS = 0.6            # GPT-Live's audio has stopped this long after its last sound (TCU companion) ...
 QUIET_SECONDS = 1.0           # ... or this long after its last chunk of any kind
 MAX_GROUP_CHARS = 2000        # a transcript group this long is closed, and the next fragment starts a new one
+# GPT-Live's transcript of its own voice labels non-speech sounds in square brackets ("[sigh]", "[suck teeth]", 5 Dec
+# 2026): not words Reachy said, so they never reach the stored turn (history page, summary, memory extraction)
+SOUND_LABEL = re.compile(r"\s*\[[a-z][a-z '\-]{2,40}\]\s*")   # lowercase words: "[B]" or "[Note]" are content
+
+
+def without_sound_labels(text: str) -> str:
+    """Reachy's transcript without SOUND_LABEL: a space stays only between two ASCII characters ("Okay [sigh] let"),
+    none between Chinese ones ("好[sigh]我來" and "好, [sigh] 我來")."""
+    def gap(match: re.Match) -> str:
+        before, after = text[match.start() - 1:match.start()], text[match.end():match.end() + 1]
+        return " " if before.isascii() and after.isascii() and before.strip() and after.strip() else ""
+    return SOUND_LABEL.sub(gap, text).strip()
 TICK_SECONDS = 0.1            # how often the hold, the turn gap and the endings are checked
 MUTE_WAIT_SECONDS = 1.0       # a block waits this long for GPT-Live to acknowledge the mute; it is closed anyway
 ACCESS_RECHECK_SECONDS = 10.0  # the running chat re-checks what the text chat checks at every call (A2, E1)
@@ -505,7 +517,7 @@ async def _bounded(work):
 
 def instructions(language: str, name: str | None, block: str, tools: bool = False) -> str:
     """GPT-Live's instructions (spec A3): Reachy's reply prompt (its rules and the day's background), the live rules,
-    the name to call the patient when there is one, and the memory block ("" without memory consent). `tools`: the
+    the name to call the patient when there is one, and the memory block (memory.OFF_LINE without memory consent). `tools`: the
     chat has the agent's tools, so the prompt and the rules send lookups to the backend (LIVE_RULES_TOOLS)."""
     parts = [conversation.reply_prompt(language, tools=tools), (LIVE_RULES_TOOLS if tools else LIVE_RULES)[language]]
     if name:
@@ -765,6 +777,7 @@ class _Segment:
     queue: collections.deque = field(default_factory=collections.deque)
     suppressed: bool = False         # an answer to side talk (the attention gate): never forwarded
     confirming: bool = False         # held while GPT-Live's transcript may still confirm a name (_second_confirm)
+    dropped: bool = False            # unheard reply dropped by live_held_reply.drop; its remaining audio stays out
 
 
 @dataclass
@@ -854,6 +867,7 @@ class LiveRelay:
         self._turn_medicine_offer: str | None = None
         self._patient_turns = 0
         self._segment: _Segment | None = None
+        self._held_dropped = 0                      # replies dropped unheard when the patient resumes
         self._armed = False                     # words GPT-Live has not started answering: hold its next onset
         self._reply_metrics: dict | None = None  # the open Reachy reply's timings, stored with its turn
         self._started_at = self._last_patient_at = self._reply_due_at = 0.0
@@ -1152,7 +1166,7 @@ class LiveRelay:
         # follow-up and the memory block (for GPT-Live's instructions only).
         memory_on = self._memory_on = memory.consent_current(state)   # re-checked while the chat runs
         today = memory.local_today()
-        block = ""
+        block = "" if memory_on else memory.OFF_LINE[language]
         await self._task_dose_evidence(task)
         async with get_pool().acquire() as conn:
             name = await memory.call_name(conn, self.u_id, memory_on)
@@ -1165,15 +1179,19 @@ class LiveRelay:
                 except Exception:
                     log.exception("live chat of patient %s: the memory block failed; starting without it", self.u_id)
                     block = ""
+        kept = None
+        line_id = "reminder_lead" if self._reminder is not None else "opening"
         self.opening = memory.opening_line(language, name)
         if self._reminder is not None:   # a reminder's check-in: a lead-in, then the reminder in the live voice
             self.opening = (REMINDER_OPENING[language].format(name=name) if name
                             else REMINDER_OPENING_NONAME[language])
         elif reachy_tasks.is_wake(task):   # the robot woke for its name (services/wake.py): it answers the call
             self._wake_chat = True
-            self.opening = voice_lines.line_text("wake_ack", language)
+            kept = wake.take(self.task_id, self.u_id)   # once: the opening and the first stretch share it
+            line_id = "ack" if wake.has_request((kept or {}).get("text") or "") else "wake_ack"
+            self.opening = voice_lines.line_text(line_id, language)
         if companion_robot(start.get("bridge_version")):
-            return await self._open_companion(task, target, name, block, followup)
+            return await self._open_companion(task, target, name, block, followup, kept, line_id)
 
         self.client = self._new_client(target, instructions(language, name, block, tools=self._with_tools()))
         started = self.clock()
@@ -1203,7 +1221,8 @@ class LiveRelay:
             self._reminder_task = _in_background(self._say_reminder())
         return True
 
-    async def _open_companion(self, task, target, name: str | None, block: str, followup: dict | None) -> bool:
+    async def _open_companion(self, task, target, name: str | None, block: str, followup: dict | None,
+                              kept: dict | None, line_id: str) -> bool:
         """Companion spec 3.1, once _open's checks passed: GPT-Live is not started. The conversation row (mode live,
         companion TRUE) with Reachy's opening as its first turn, then `ready` with the opening in the voice's
         Simplified characters (conversation.speech_text) for the robot to say itself. The chat begins paused; each
@@ -1226,18 +1245,17 @@ class LiveRelay:
                  "speaks", conversation_id, self.u_id, target.model_id, target.voice)
         await self._open_attention()
         if self._wake_chat:
-            self._open_wake(task)
+            self._open_wake(task, kept)
         self._reachy_asked = self.opening.rstrip().endswith(("?", "？"))
         ready = {"type": "ready", "conversation_id": conversation_id,
                  "speech_text": conversation.speech_text(self.opening, self.language)}
-        line_id = "reminder_lead" if self._reminder is not None else "wake_ack" if self._wake_chat else "opening"
         await self.robot.send_json(self._with_clip(ready, line_id, self.opening))
         self._warm_up("ready")   # while the robot says the opening (WARM_START)
         if self._reminder is not None:
             self._reminder_task = _in_background(self._say_reminder())
         return True
 
-    def _open_wake(self, task) -> None:
+    def _open_wake(self, task, kept: dict | None) -> None:
         """A wake chat (services/wake.py, case idle): camera first is waived, and with the gate on the not_in_view rule
         too (AttentionGate.unseen_caller), until the camera's first sighting of the patient in this chat (_wake_seen),
         the chat's first pause (_pause: the caller's exchange is over), WAKE_WAIVER_SECONDS with no stretch (_tick) or
@@ -1252,7 +1270,6 @@ class LiveRelay:
         self._wake = {"case": "idle", "verified_at_seconds": None}
         if self._gate is not None:
             self._gate.unseen_caller = True
-        kept = wake.take(self.task_id, self.u_id)
         words = ((kept or {}).get("text") or "").strip() or None
         kind = (conversation.screen(words) if words else None) or reachy_tasks.wake_risk(task)
         if kind is not None:
@@ -1266,14 +1283,28 @@ class LiveRelay:
 
     # ── the attention gate (services/attention.py, services/side_talk.py) ────────────────────────────────────────
 
-    async def _open_attention(self) -> None:
+    async def _open_attention(self, attending: bool | None = None) -> None:
         """A companion chat whose patient has the switch on (attention_on; config.LIVE_ATTENTION not off) gets the
         gate, and the server's own listener when its models are there (loaded off the event loop: SenseVoice takes a
-        moment the first time). Without the listener the gate decides from the camera alone."""
-        if config.LIVE_ATTENTION == "off" or not await self.attention_on(self.u_id):
+        moment the first time). Without the listener the gate decides from the camera alone. The access re-check
+        passes the switch it just read. A running stretch stays open, but starts filtering immediately, even while
+        the listener loads; unsent audio from before the switch is discarded (already sent audio cannot be recalled)."""
+        if not self.companion or config.LIVE_ATTENTION == "off" or self._gate is not None:
+            return
+        if attending is None:
+            attending = await self.attention_on(self.u_id)
+        if not attending or self.outcome is not None:
             return
         self._gate = attention.AttentionGate(self.clock(), mouth=config.LIVE_MOUTH_GATE)
+        self._gate.unseen_caller = self._waived
         self._shadow = config.LIVE_ATTENTION == "shadow"
+        self._wake_by_name = False
+        self._gate_turn = None
+        self._ring.clear()
+        if not self._shadow:
+            self._set_pre_roll([])
+            self._outbound.clear()
+            self._outbound_bytes = 0
         try:
             self._side = await asyncio.to_thread(self.listener) if self.listener is not None else None
         except Exception:
@@ -1740,8 +1771,8 @@ class LiveRelay:
     async def speak(self, text: str, pcm: bytes | None, *, reason: str = "reminder", after_opening: bool = False) -> bool:
         """Say `text` with the live voice: `pcm` (PCM16 mono 16 kHz, rendered by reminders.audio) goes to the robot as
         binary audio, which it plays whether a stretch runs or the chat is paused, once GPT-Live's current sound and
-        the robot's playback are over (SPEAK_WAIT_SECONDS at most). The microphone goes to GPT-Live as silence
-        meanwhile (its echo is no patient speech), the line is stored as a Reachy turn, and a running stretch is told
+        the robot's playback are over and the patient's words are handled (SPEAK_WAIT_SECONDS at most). The microphone
+        goes to GPT-Live as silence meanwhile (its echo is no patient speech), the line is stored as a Reachy turn, and a running stretch is told
         it was said (instructions_append); a warm session, which is told nothing, is opened again with the stored line
         (_warm_tick). `after_opening`: wait for the robot to have said the opening first. False
         when the line could not be said (no audio, the chat over, a risk or screening hold, the robot gone)."""
@@ -1751,9 +1782,9 @@ class LiveRelay:
             deadline = self.clock() + (OPENING_WAIT_SECONDS if after_opening else 0.0)
             while after_opening and not self._opening_played and self.clock() < deadline and self.outcome is None:
                 await self.sleep(0.2)
-            def busy() -> bool:   # GPT-Live's sound, the robot's playback, a stretch changing, or a safety hold
+            def busy() -> bool:   # patient words, GPT-Live/robot sound, a stretch changing, or a safety hold
                 return (self._segment is not None or self._robot_playing or self._phase in ("starting", "pausing")
-                        or self._voice_held())
+                        or self._voice_held() or self.patient_speaking(for_web=False))
 
             deadline = self.clock() + SPEAK_WAIT_SECONDS
             while self.outcome is None and self.clock() < deadline and busy():
@@ -2006,7 +2037,7 @@ class LiveRelay:
                 or (tools is not None and tools.watch_unreported())
                 or (self._reminder is not None and (reminder is None or not reminder.done())))
 
-    def patient_speaking(self) -> bool:
+    def patient_speaking(self, *, for_web: bool = True) -> bool:
         """Whether the patient may be in the middle of words the chat has not handled yet, so the Reachy card's End
         conversation waits (api_reachy.end_checkin answers 409 patient_speaking): an ending now would drop them,
         unscreened and unstored. A stretch being started (the words that started it only in the kept audio, not yet
@@ -2018,11 +2049,12 @@ class LiveRelay:
         server's own listener is still hearing or transcribing (attention gate on: side talk reaches GPT-Live as
         silence, and only the listener's segment screens it, _on_side_segment).
 
-        Only the api_reachy.end_checkin press asks, and the ongoing-talk part (an open turn, recent speech, the
-        listener) holds it at most WEB_END_TALK_MAX_SECONDS from the first press it held (_talk_held), so a TV or a
+        For the api_reachy.end_checkin press, the ongoing-talk part (an open turn, recent speech, the listener)
+        holds it at most WEB_END_TALK_MAX_SECONDS from the first press it held (_talk_held), so a TV or a
         long chat nearby never keeps the button refused: the ending's wrap-up still screens what GPT-Live transcribed,
         and only words still being said then go unscreened. The kept-audio part is bounded by its own timeouts and is
-        never given up."""
+        never given up. speak asks with for_web=False: the same speech check, without the web cap or changing
+        its press timings; SPEAK_WAIT_SECONDS bounds that wait, including kept audio."""
         now = self.clock()
         if (self._phase == "starting" or self._backfilling or self._speech_waiting
                 or (self._pause_began is not None and self._last_patient_at >= self._pause_began - TURN_GAP_SECONDS)):
@@ -2031,6 +2063,8 @@ class LiveRelay:
         talking = ((self._patient is not None and now - self._patient.last <= TURN_GAP_SECONDS)
                    or now - self._speech_at < WEB_END_SPEECH_GAP_SECONDS
                    or (side is not None and side.hearing(now)))
+        if not for_web:
+            return talking
         if not talking:
             self._talk_held = None
             return False
@@ -2173,16 +2207,14 @@ class LiveRelay:
         segment = self._segment
         if segment is not None:
             await self._drain(segment)
-            # a reply held for a name's second confirm is kept whole until it decides, however short it was
-            if self._segment is segment and not segment.confirming and (now - segment.last_signal > TAIL_SECONDS
-                                                                         or now - segment.last_audio > QUIET_SECONDS):
+            # A short reply waits out B2 before ending; B1 still drops audio that ended during screening.
+            # A reply held for a name's second confirm is kept whole until it decides, however short it was.
+            if (self._segment is segment and not segment.confirming
+                    and (segment.released_at is not None or segment.suppressed or self._voice_held()
+                         or now - segment.onset >= segment.hold_seconds)
+                    and (now - segment.last_signal > TAIL_SECONDS or now - segment.last_audio > QUIET_SECONDS)):
                 self._segment = None
-                patient = self._patient
-                if segment.released_at is None and patient is not None and patient.reply_onset == segment.onset:
-                    # dropped unheard during a screening hold (B1): the patient heard no reply yet, so GPT-Live's
-                    # next sound is still the reply's start: held (B2), its timings from the turn's latest words
-                    patient.reply_onset = None
-                    self._armed, self._reply_due_at = True, patient.last
+                live_held_reply.drop(self, segment)   # B1: re-arm a reply that ended unheard during screening
                 await self._sound_ended(now, segment.suppressed)
         if (self._praise_cut_at is None and self._segment is None and self._reachy is not None
                 and now - self._reachy.last > TURN_GAP_SECONDS):
@@ -2269,7 +2301,8 @@ class LiveRelay:
         stretch stores turns into it. A turn still open at that moment is stored into the ended row without post-chat
         work (rare: the sweep needs 15 minutes without a turn, so the chat is paused with nothing open)."""
 
-        reads = asyncio.create_task(self._access_reads(self._gate is not None, self._wake_by_name or self._waived))
+        reads = asyncio.create_task(self._access_reads(self.companion and config.LIVE_ATTENTION != "off",
+                                                       self._wake_by_name or self._waived))
         try:
             paired, ended, attending, wake_on, state = await asyncio.wait_for(asyncio.shield(reads),
                                                                               ACCESS_CHECK_TIMEOUT)
@@ -2299,6 +2332,8 @@ class LiveRelay:
         elif self._memory_on and not memory.consent_current(state):
             log.warning("live chat %s: memory consent withdrawn; the text chat takes over", self.conversation_id)
             self._finish("fallback", "memory_withdrawn")
+        elif attending is True and self._gate is None and self.outcome is None:
+            await self._open_attention(attending)
 
     async def _access_reads(self, gated: bool, waking: bool):
         """The access re-check's reads (_check_access; a warm session's connect reads the same, _access_current): the
@@ -2307,8 +2342,7 @@ class LiveRelay:
         async with get_pool().acquire() as conn:
             paired = await conn.fetchval(PAIRED_SQL, self.device["device_id"])
             ended = await conn.fetchval(CONVERSATION_ENDED_SQL, self.conversation_id) is not None
-            # The attention switch, read again so that turning it off on the Reachy card stops the server's
-            # listening to side talk within ACCESS_RECHECK_SECONDS
+            # Read for every eligible companion chat: either switch change takes effect within a re-check.
             attending = (await conn.fetchval(ATTENTION_SQL, self.u_id)) is not False if gated else None
             # The wake call switch too: off, no name wakes 小慈 out of view (_wake_off)
             wake_on = (await conn.fetchval(wake.SWITCH_SQL, self.u_id)) is True if waking else None
@@ -2347,7 +2381,7 @@ class LiveRelay:
             self._echo_until = max(self._echo_until, self.clock() + ECHO_TAIL_SECONDS)
             if self._gate is not None:   # 小慈 stopped speaking (its own line or GPT-Live's): the follow-up window
                 self._gate.reply_ended(self.clock(), self._reachy_asked)
-        elif kind == "speech" and self.companion:
+        elif kind == "speech":
             await self._on_speech()
         elif (kind in ("frame", "emote_result", "emotion_result", "dance_result", "express_result")
               and self.tools is not None):
@@ -2471,6 +2505,7 @@ class LiveRelay:
         if self.outcome is not None or self._risk is not None or self._cut_off:
             return
         if self._phase == "running":
+            live_held_reply.drop(self, self._segment, resumed=True)
             await self._mood_from_face(self._last_patient_at)   # they begin to speak: before GPT-Live answers
         elif self._phase == "pausing":
             self._speech_waiting = True
@@ -2624,8 +2659,8 @@ class LiveRelay:
         """Microphone audio while no stretch's sender runs. Paused (or pausing), only the last PRE_ROLL_SECONDS are
         kept; while GPT-Live starts, everything, so the patient's words after the pre-roll follow it in order
         (_start_stretch), up to KEPT_MAX_SECONDS; when the start began with more than the pre-roll's PRE_ROLL_SECONDS
-        (_kept_base: a wake's or a name's utterance, up to 8 s), up to what it began with plus KEPT_MAX_SECONDS less
-        PRE_ROLL_SECONDS, so a slow start never drops those words: more than that comes only from a robot that sends
+        (_kept_base: a wake's utterance up to wake.MAX_SECONDS, or a name's utterance), up to what it began with plus
+        KEPT_MAX_SECONDS less PRE_ROLL_SECONDS, so a slow start never drops those words: more than that comes from a robot that sends
         faster than real time (or a start that stalled past its timeouts), and its oldest audio is dropped (logged once
         a start). Once GPT-Live has started, the frames go to the stretch's sender instead (_queue_live)."""
         self._pre_roll.append(pcm)
@@ -3254,7 +3289,7 @@ class LiveRelay:
         words of GPT-Live's sounds that ended are stored (_close_sounded), and the held reply's are stored once the
         confirm decides whether they play (_second_confirm). Until GPT-Live's next sound starts, the turn's words hold
         that sound (_armed) and its timings count from them (_reply_due_at); once it started, more words of the same
-        turn change neither, unless a screening hold dropped that sound unheard (_tick)."""
+        turn change neither, unless screening or resumed speech dropped that sound unheard (live_held_reply.drop)."""
         if not text.strip():
             if self._patient is not None:
                 self._patient.text += text
@@ -3268,9 +3303,10 @@ class LiveRelay:
         new_turn = self._patient is None
         if new_turn:
             group, segment = self._reachy, self._segment
-            if group is not None and self._confirming is not None and (segment is None or segment.confirming):
+            if group is not None and ((self._confirming is not None and (segment is None or segment.confirming))
+                                      or (segment is not None and segment.dropped)):
                 if group.sounded > 0:
-                    await self._close_sounded()   # the words after them answer the name still being confirmed
+                    await self._close_sounded()   # keep this unheard sound's words and cut/not-played mark together
             elif group is not None and not (group.opening and segment is not None):
                 await self._close_reachy()   # the reply these words follow or interrupt
             self._patient = _Group(first=now, last=now)
@@ -3991,6 +4027,8 @@ class LiveRelay:
                 return INTENT_LINES["search"][self.language].format(answer=str(answer["answer"])[:400])
             return INTENT_LINES["search_failed"][self.language]
         if kind == "memory":
+            if answer.get("reason") == "memory_off":
+                return answer.get("tell_patient") or memory.OFF_TELL_PATIENT[self.language]
             if not result.get("ok") or answer.get("available") is False:
                 return INTENT_LINES["memory_empty"][self.language]
             notes = answer.get("notes") or []
@@ -4022,7 +4060,7 @@ class LiveRelay:
         metrics, self._reply_metrics = self._reply_metrics or {}, None
         if group is None:
             return None
-        text = group.text.strip()
+        text = without_sound_labels(group.text)
         live = {"live": {"first_audio_ms": metrics.get("first_audio_ms"), "hold_ms": metrics.get("hold_ms"),
                          "cut": bool(metrics.get("cut")), "robot_playing_ms": metrics.get("robot_playing_ms")}}
         if metrics.get("suppressed"):
@@ -4353,15 +4391,8 @@ class LiveRelay:
         /conversations/{id}/end does; then `end` to the robot."""
         await self._store_groups()
         usage = await self._close_live()
-        live = {"usage_seconds": usage, "close_reason": self._close_reason, "fallback_reason": None}
-        if self.companion:
-            live["stretches"] = self._stretches
-            if self._warm_counts["opened"]:   # warm start: sessions opened while paused, taken by a stretch, dropped
-                live["warm"] = dict(self._warm_counts)
-        self._attention_summary(live)
-        if self._wake is not None:
-            live["wake"] = dict(self._wake)   # the wake call (services/wake.py): {case, verified_at_seconds}
-        self._link_summary(live)
+        live = self._live_summary(usage)
+        live["fallback_reason"] = None
 
         async def end():
             async with get_pool().acquire() as conn, conn.transaction():
@@ -4378,6 +4409,21 @@ class LiveRelay:
         await self._to_robot({"type": "end", "reason": reason, "risk": risk})
         self._chat_over()   # GPT-Live is closed; release the slot before the robot's close acknowledgement
         await self._close_robot(1000)
+
+    def _live_summary(self, usage: float | None) -> dict:
+        """Shared conversation.live fields, collected after GPT-Live closes."""
+        live = {"usage_seconds": usage, "close_reason": self._close_reason}
+        if self._held_dropped:
+            live["held_dropped"] = self._held_dropped
+        if self.companion:
+            live["stretches"] = self._stretches
+            if self._warm_counts["opened"]:   # warm start: sessions opened while paused, taken by a stretch, dropped
+                live["warm"] = dict(self._warm_counts)
+        self._attention_summary(live)
+        if self._wake is not None:
+            live["wake"] = dict(self._wake)   # the wake call (services/wake.py): {case, verified_at_seconds}
+        self._link_summary(live)
+        return live
 
     def _attention_summary(self, live: dict) -> None:
         """conversation.live's `attention`: the gate's counts (decisions per reason, seconds of side talk, backfills,
@@ -4410,16 +4456,9 @@ class LiveRelay:
         its turn limit from here (live_patient_turns). In companion mode conversation.live has the stretches too."""
         await self._store_groups()
         usage = await self._close_live()
-        live = {"usage_seconds": usage, "close_reason": self._close_reason, "fallback_reason": reason,
-                "live_patient_turns": self._patient_turns}
-        if self.companion:
-            live["stretches"] = self._stretches
-            if self._warm_counts["opened"]:   # warm start: sessions opened while paused, taken by a stretch, dropped
-                live["warm"] = dict(self._warm_counts)
-        self._attention_summary(live)
-        if self._wake is not None:
-            live["wake"] = dict(self._wake)   # the wake call (services/wake.py): {case, verified_at_seconds}
-        self._link_summary(live)
+        live = self._live_summary(usage)
+        live["fallback_reason"] = reason
+        live["live_patient_turns"] = self._patient_turns
 
         async def update():
             async with get_pool().acquire() as conn:
