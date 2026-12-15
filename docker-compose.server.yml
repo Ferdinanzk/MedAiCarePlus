@@ -30,7 +30,6 @@ services:
       WATCHTOWER_INCLUDE_RESTARTING: "true"   # a repair also reaches an app that cannot start
     volumes:
       - ${DOCKER_SOCK:?set DOCKER_SOCK in .env}:/var/run/docker.sock
-      - ${HOME}/.docker/config.json:/config.json:ro   # the read-only key for ghcr.io (docker login)
     restart: unless-stopped
 
   # Docker restarts an app that stopped, but not one that hangs. This does: three failed health checks in a row (about two

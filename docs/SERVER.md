@@ -101,7 +101,8 @@ Do not let Portainer deploy this project from git: on a change it removes and do
 
 1. **Once, as our user** (done on 15 Dec 2026): `dockerd-rootless-setuptool.sh install`, and `loginctl enable-linger`, so it
    keeps running after logout and starts after a reboot. No admin rights needed.
-2. `docker login ghcr.io` with a GitHub token that can only read packages.
+2. No sign-in to GitHub is needed: the image is public (the owner's decision, 15 Dec 2026), and GitHub cannot make it
+   private again. So nothing private may ever go into it: no key, no photo, no patient data.
 3. Clone the branch `deploy` into our home folder, `chmod 700` the project folder, and write `.env`. Faces move with the
    database: do not copy the face photos here. `ss -ltn | grep ':9000 '` must show nothing, or set `PORTAINER_PORT` in
    `.env`. `docker compose pull --ignore-buildable` now saves time later.
