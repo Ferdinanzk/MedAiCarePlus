@@ -296,9 +296,15 @@ async def health():
 # Serve the built React app for all non-API routes.
 WEB_DIR = "static/web"
 
+def _page() -> FileResponse:
+    # no-cache: asked for again each time, so an update shows at once (13 Dec 2026: Kebbi kept the old page). The
+    # files it names have their content's hash in their names and may be kept.
+    return FileResponse(os.path.join(WEB_DIR, "index.html"), headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/")
 async def root():
-    return FileResponse(os.path.join(WEB_DIR, "index.html"))
+    return _page()
 
 @app.get("/{full_path:path}")
 async def serve_spa(full_path: str):
@@ -310,4 +316,4 @@ async def serve_spa(full_path: str):
     if os.path.isfile(file_path):
         return FileResponse(file_path)
     # SPA fallback: return index.html so React Router handles the path.
-    return FileResponse(os.path.join(WEB_DIR, "index.html"))
+    return _page()

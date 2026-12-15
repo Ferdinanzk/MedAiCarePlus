@@ -1,3 +1,5 @@
+import { isoDate } from '../lib/scan';
+import { clockTime } from '../lib/doses';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Pill, Smile, TrendingUp, Calendar, Flame, Loader2, ChevronLeft, ChevronRight, ChevronDown } from 'lucide-react';
@@ -59,16 +61,10 @@ interface EmotionRecord {
   recorded_at: string;
 }
 
-function isoDay(date: Date): string {
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${date.getFullYear()}-${m}-${d}`;
-}
-
 function daysAgo(days: number): string {
   const date = new Date();
   date.setDate(date.getDate() - days);
-  return isoDay(date);
+  return isoDate(date);
 }
 
 const STATUS_STYLE: Record<string, { dot: string; badge: string }> = {
@@ -84,7 +80,7 @@ export default function History() {
   const [tab, setTab] = useState<Tab>('medications');
   const [range, setRange] = useState<Range>('30');
   const [customStart, setCustomStart] = useState(daysAgo(29));
-  const [customEnd, setCustomEnd] = useState(isoDay(new Date()));
+  const [customEnd, setCustomEnd] = useState(isoDate(new Date()));
   const [page, setPage] = useState<IntakePage | null>(null);
   const [offset, setOffset] = useState(0);
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -93,7 +89,7 @@ export default function History() {
   const [openDose, setOpenDose] = useState<number | null>(null);
 
   const start = range === 'custom' ? customStart : daysAgo(Number(range) - 1);
-  const end = range === 'custom' ? customEnd : isoDay(new Date());
+  const end = range === 'custom' ? customEnd : isoDate(new Date());
   const validRange = !!start && !!end && start <= end;
 
   const statusLabel = (status: string) => {
@@ -184,7 +180,7 @@ export default function History() {
               </label>
               <label className="text-sm text-gray-600">
                 {t('history.to')}
-                <input type="date" value={customEnd} min={customStart} max={isoDay(new Date())}
+                <input type="date" value={customEnd} min={customStart} max={isoDate(new Date())}
                   onChange={e => { setCustomEnd(e.target.value); setOffset(0); }}
                   className="block mt-1 px-3 py-2 rounded-xl bg-gray-50 border border-gray-200" />
               </label>
@@ -259,7 +255,7 @@ export default function History() {
                           <p className="text-sm text-gray-500">
                             {new Date(item.scheduled_time).toLocaleString()}
                             {item.status === 'taken' && item.taken_at && (
-                              <> · {t('history.takenAt', { time: new Date(item.taken_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}</>
+                              <> · {t('history.takenAt', { time: clockTime(item.taken_at) })}</>
                             )}
                           </p>
                         </div>

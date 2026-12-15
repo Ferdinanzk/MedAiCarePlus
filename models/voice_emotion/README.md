@@ -1,56 +1,64 @@
-# Speech-emotion model (optional): the patient's voice in the mood note
+# Speech-emotion model (optional): the patient's voice in a live chat and around a dose
 
-`model.onnx` is **not committed** (`.gitignore` ignores `*.onnx`); `config.json` (its labels) and
-`preprocessor_config.json` are. Without `model.onnx` the server runs as before: `services/voice_emotion.py` logs
-"voice emotion off" once, the `[STARTUP] models` line says `voice_emotion off`, and the mood note reads the
-patient's words and face only.
+`ser_ecapa_v3.onnx` is **not committed** (`.gitignore` ignores `*.onnx`). Without it the server runs as before:
+`services/voice_emotion.py` logs "voice emotion off" once, the `[STARTUP] models` line says `voice_emotion off`, and
+the mood reads the patient's words and face only.
 
-- **Model:** `Dpngtm/wav2vec2-emotion-recognition` (MIT), fine-tuned from Meta's `facebook/wav2vec2-base-960h` on
-  English acted emotional speech (TESS, CREMA-D, SAVEE, RAVDESS; about 12,000 clips); 7 labels (angry, calm, which
-  also holds neutral, disgust, fearful, happy, sad, surprised). The base model and the data are not from China (the
-  InnoServe rule); the model card does not say where its author is.
-- **File:** the ONNX conversion `onnx-community/wav2vec2-emotion-recognition-ONNX`, `onnx/model.onnx` (fp32,
-  revision `8e0e6614`, 378,494,794 B), saved as `model.onnx`.
+Since 10 Dec 2026 this is the team's own voice model, the one the robot app already runs at the pill watch
+(robot app `bridge/multimodal/speech.py`). Until then it was `Dpngtm/wav2vec2-emotion-recognition` (378 MB, English
+acted speech only); that file and its README are kept outside the repo in `C:\medcareai\held-out-models\voice_emotion_wav2vec2\`.
+
+- **Model:** a compact ECAPA-TDNN student (1.9 M parameters, SER v3), distilled from `MERaLiON/MERaLiON-SER-v1` on
+  ESD (Mandarin and English), CREMA-D and MELD. 7 labels, in its output order: neutral, happy, sad, angry,
+  surprise, fear, disgust (`voice_emotion.LABELS`). A second output, valence-arousal-dominance, is not used here.
+- **File:** `pearlyjam21/multimodal-emotion-zh` on Hugging Face, `speech/ser_ecapa_v3.onnx` (revision `dfe50117`,
+  7,617,711 B), saved as `ser_ecapa_v3.onnx`. The repo's README has the model card and its own evaluation.
 - **SHA-256**, checked at load (`voice_emotion.MODEL_SHA256`):
-  `ba8f6a68b834bdf8a9d63fee09fd72a26ae54c652d9f4fbebb214607292ea312`
+  `b09035153943a68c8bcd30fb4193f6a6cae628a5a66ca019fadf4db6d3f8037d`
+- **Licence:** the repo's `LICENSE.md`, "mixed research use": MERaLiON's public licence (the teacher), ESD for
+  non-commercial research, CREMA-D ODbL, MELD GPL-3.0. Use it for research and education only.
 - **Download:**
 
   ```bash
-  curl -L -o models/voice_emotion/model.onnx \
-    https://huggingface.co/onnx-community/wav2vec2-emotion-recognition-ONNX/resolve/8e0e66145d3a67fb99291f7834d35f073581114b/onnx/model.onnx
-  sha256sum models/voice_emotion/model.onnx
+  curl -L -o models/voice_emotion/ser_ecapa_v3.onnx \
+    https://huggingface.co/pearlyjam21/multimodal-emotion-zh/resolve/dfe501171a3f64f548e5942cd16eeb00385d2973/speech/ser_ecapa_v3.onnx
+  sha256sum models/voice_emotion/ser_ecapa_v3.onnx
   ```
 
+- **Input**, computed by `voice_emotion.LogMel` exactly as the robot app does: 16 kHz mono, power spectrum (n_fft
+  512, a 400-sample Hann window, hop 160), 80 HTK mel bands 20-8000 Hz, log clamped at 1e-5, each band normalised
+  over the piece; ONNX input `log_mel` [1, 80, frames]. An utterance up to 4 s is read whole; a longer one as 3 s
+  windows every 1.5 s, their probabilities averaged (at most its last 8 s, `READ_MAX_SECONDS`). A reading takes
+  about 10 ms on the laptop (the wav2vec2 model: about 400 ms).
 - The Dockerfile copies this folder to `/models/voice_emotion/`; `docker-compose.yml` sets
   `VOICE_EMOTION_MODEL_PATH`.
 
-## How it did on Mandarin speech (8 Nov 2026)
+## How it did on Mandarin speech (10 Dec 2026)
 
-It has no Mandarin training data, so it was measured before use on CASIA (the Hugging Face mirror
-`BillyLin/CASIA_speech_emotion_recognition`, used for evaluation only): 4 speakers, 6 emotions, 50 sentences, 1,200
-clips, the **same sentences in every emotion**, so only the voice can tell the emotion. Harness and per-clip results:
-`C:\medcareai\voice_emotion_eval\` (`harness/eval_ser.py`, `results/*.json`). Its probabilities on the app image's
-onnxruntime 1.19.2 are identical to the evaluation's 1.31 (40 clips, difference 0.00000, `harness/parity.py`).
+Measured on CASIA (the Hugging Face mirror `BillyLin/CASIA_speech_emotion_recognition`, evaluation only): 4 speakers,
+6 emotions, 50 sentences, 1,200 clips, the **same sentences in every emotion**, so only the voice can tell the
+emotion. Neither model was trained on it. Harness and per-clip results: `C:\medcareai\voice_emotion_eval\`.
 
-| At P(sad) >= threshold | this model, fp32, 0.35 | prithivMLmods/Speech-Emotion-Classification, fp32, 0.35 |
+| All 1,200 clips | this model | wav2vec2 (before) |
 |---|---|---|
-| sad clips caught (of 200) | 59 (30 %) | 36 (18 %) |
-| of the clips called sad, sad or afraid | 89 % | 87 % |
-| neutral / happy clips called sad (of 200 each) | 8 / 1 | 2 / 4 |
-| 6-class accuracy (chance 17 %) | 34 % | 30 % |
+| 6-class accuracy (chance 17 %) | 43 % | 34 % |
+| sad or neutral, told apart | 82 % | 71 % |
+| sad clips caught, at the threshold in use | 64 of 200 (P(sad) >= 0.5) | 59 of 200 (>= 0.35) |
+| other clips called sad then | 36 of 1,000 | 36 of 1,000 |
+| neutral clips called sad then | 1 of 200 | 8 of 200 |
+| of the clips called sad, sad or afraid | 97 % | 89 % |
 
-**What the server takes from it** (`voice_emotion.VOICE_MIN`): only sadness, at P(sad) >= 0.35. Its fear and its
-happiness told nothing reliable on Mandarin (its "happy" fired on most clips), so worry and happiness come only from
-the words and the face (`affect.fuse`).
+It never called a clip afraid (0 of 200 fear clips), and its happiness is not reliable either, so the server takes
+only sadness from it (`voice_emotion.VOICE_MIN`, 0.5): worry and happiness come from the words and the face
+(`affect.fuse`, `dose_emotion.fuse_modalities`).
 
-**The int8 file of the other model is a different model.** `prithivMLmods/Speech-Emotion-Classification-ONNX`
-`onnx/model_int8.onnx` caught 77 of 200 sad clips at 0.6 on the host, but it does not load on the app image's
-onnxruntime 1.19.2 (`ConvInteger` is not implemented), and its fp32 file, which does, caught 28: the quantisation had
-changed P(sad) by 0.11 on average, up to 0.97, so its good numbers did not belong to the model. Measure a model on the
-runtime that will serve it.
+`emotion2vec_plus_base` (Alibaba, 1.1 GB with PyTorch) was measured too: 89 % on all clips, but it scored 96-100 % on
+three speakers and 59 % on the fourth (wangzhe), the speaker EmoBox's first split keeps out for testing; EmoBox, which its
+training used, contains CASIA. On wangzhe alone (300 clips, none of the three models trained on them): 6-class
+accuracy emotion2vec 59 %, this model 49 %, wav2vec2 37 %; sad clips called sad 26 %, 44 %, 24 %.
 
 **Limits.** CASIA is acted speech by young adults in a studio; an older adult's quiet everyday voice at a robot's
-microphone is different, and nothing here was measured on it. 30 % of sad clips caught means the voice adds to the
-words and the face; it does not replace them. A wrong "sad" makes GPT-Live answer more gently, and the note tells it
-the patient's own words and voice come first (GPT-Live hears the voice itself). Review the `patient turn emotion` log
-lines and `conversation_turn.metrics.emotion` after real chats before relying on it.
+microphone is different, and nothing here was measured on it. The model card warns that calm, quiet real voices are
+often read as sad, hence the stricter threshold. The voice adds to the words and the face; it does not replace them.
+Review the `patient turn emotion` log lines and `conversation_turn.metrics.emotion` after real chats before relying
+on it.

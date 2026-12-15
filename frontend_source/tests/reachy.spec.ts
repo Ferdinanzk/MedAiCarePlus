@@ -133,6 +133,8 @@ async function mockApi(page: Page, options: MockOptions = {}) {
     endGate: null as Promise<void> | null,
     endError: null as { status: number; detail: string } | null,
     keepChat: false,
+    /** How many times a page paired a robot. */
+    pairings: 0,
   };
   const robotStatus = () => state.paired
     ? { paired: true, device_id: 'd-1', label: 'Reachy Mini', auto_record: state.autoRecord, last_seen_at: new Date().toISOString(),
@@ -182,6 +184,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
     }
     if (path === '/api/reachy/pairing' && request.method() === 'POST') {
       state.paired = true;
+      state.pairings += 1;
       return route.fulfill({ json: { device_id: 'd-1', token: 'rdv1.secret-token' } });
     }
     if (path === '/api/reachy/pairing' && request.method() === 'DELETE') {
@@ -261,6 +264,122 @@ test('robot notice consent, pairing shows the key once, and auto-record defaults
   await expect(autoRecord).toBeChecked();
   await page.reload();
   await expect(page.getByText('rdv1.secret-token')).toHaveCount(0);
+});
+
+// ── On Kebbi's own screen (13 Dec 2026): the Kebbi app gives the page window.Kebbi ──
+
+const kebbiButton = (page: Page) => page.getByRole('button', { name: /Connect Kebbi to this account|將 Kebbi 連接到這個帳號/ });
+const pairButton = (page: Page) => page.getByRole('button', { name: /Pair a Reachy robot|配對 Reachy 機器人/ });
+
+/** The page as the Kebbi app shows it; `keys` are the robot keys it handed to the laptop. */
+async function onKebbi(page: Page, state: 'ready' | 'medicine' | 'offline') {
+  await page.addInitScript(now => {
+    const keys: string[] = [];
+    Object.assign(window, { kebbiKeys: keys, Kebbi: { state: () => now, connect: (key: string) => { keys.push(key); return true; } } });
+  }, state);
+  return () => page.evaluate(() => (window as unknown as { kebbiKeys: string[] }).kebbiKeys);
+}
+
+for (const paired of [false, true]) {
+  test(`on Kebbi one press connects it to an account ${paired ? 'that has another robot' : 'without a robot'}`, async ({ page }) => {
+    await page.clock.install();
+    await seedSession(page);
+    const keys = await onKebbi(page, 'ready');
+    const api = await mockApi(page, { paired, robotConsent: true, online: false });
+    page.on('dialog', dialog => dialog.accept());
+    await page.goto('/settings');
+    await expect(pairButton(page)).toHaveCount(0);
+    await kebbiButton(page).click();
+    const card = reachyCard(page);
+    await expect(card.getByText('正在連接 Kebbi… 最多需要一分鐘。')).toBeVisible();
+    await expect(kebbiButton(page)).toBeDisabled();
+    expect(await keys()).toEqual(['rdv1.secret-token']);
+    await nextKebbiRead(page, api);
+    await expect(card.getByText('正在連接 Kebbi… 最多需要一分鐘。')).toBeVisible();   // not online yet: not done
+    api.online = true;
+    await nextKebbiRead(page, api);
+    await expect(card.getByText('Kebbi 已連接到這個帳號。')).toBeVisible();
+    await expect(page.getByText('rdv1.secret-token')).toHaveCount(0);   // nobody has to copy it
+    await expect(kebbiButton(page)).toHaveCount(0);   // connected: a second press would only change the key
+    await page.reload();
+    await expect(card.getByText('Kebbi 已連接到這個帳號。')).toBeVisible();
+    await expect(kebbiButton(page)).toHaveCount(0);
+    expect(api.pairings).toBe(1);
+  });
+}
+
+async function nextKebbiRead(page: Page, api: { statusReads: number }) {
+  const before = api.statusReads;
+  await page.clock.fastForward(2000);
+  await expect.poll(() => api.statusReads).toBeGreaterThan(before);
+}
+
+test('Kebbi that does not use the key in time is reported so, until it does', async ({ page }) => {
+  await page.clock.install();
+  await seedSession(page);
+  await onKebbi(page, 'ready');
+  const api = await mockApi(page, { robotConsent: true, online: false });
+  page.on('dialog', dialog => dialog.accept());
+  await page.goto('/settings');
+  await kebbiButton(page).click();
+  await expect(reachyCard(page).getByText('正在連接 Kebbi… 最多需要一分鐘。')).toBeVisible();
+  await page.clock.runFor(70_000);
+  await expect(reachyCard(page).getByRole('alert')).toHaveText('Kebbi 還沒有連接上。如果幾分鐘後仍看到這則訊息，請再按一次。');
+  await expect(kebbiButton(page)).toBeEnabled();
+  api.online = true;
+  await nextStatusRead(page, api);
+  await expect(reachyCard(page).getByText('Kebbi 已連接到這個帳號。')).toBeVisible();
+  expect(api.pairings).toBe(1);
+});
+
+test('a status read that hangs does not keep the card waiting for ever', async ({ page }) => {
+  await page.clock.install();
+  await seedSession(page);
+  await onKebbi(page, 'ready');
+  const api = await mockApi(page, { robotConsent: true, online: false });
+  page.on('dialog', dialog => dialog.accept());
+  await page.goto('/settings');
+  await expect(kebbiButton(page)).toBeEnabled();
+  api.statusGate = new Promise(() => undefined);
+  await kebbiButton(page).click();
+  await expect(reachyCard(page).getByText('正在連接 Kebbi… 最多需要一分鐘。')).toBeVisible();
+  await page.clock.runFor(70_000);
+  await expect(reachyCard(page).getByRole('alert')).toContainText('Kebbi 還沒有連接上。');
+  await expect(kebbiButton(page)).toBeEnabled();
+  // Not one read came through, and the account had no robot before: the card still finds out later.
+  api.statusGate = null;
+  api.online = true;
+  await page.clock.fastForward(STATUS_REREAD_MS);   // the background read that hangs is given up
+  await nextStatusRead(page, api);
+  await expect(reachyCard(page).getByText('Kebbi 已連接到這個帳號。')).toBeVisible();
+});
+
+for (const [state, words] of [['offline', 'Kebbi 連不到家裡的電腦。請確認電腦已開機，再試一次。'],
+                              ['medicine', 'Kebbi 正在協助服藥，請等結束後再試一次。']] as const) {
+  test(`Kebbi pairs nothing when the question is refused or it is not ready (${state})`, async ({ page }) => {
+    await seedSession(page);
+    const keys = await onKebbi(page, state);
+    const api = await mockApi(page, { paired: true, robotConsent: true });
+    let accept = false;
+    page.on('dialog', dialog => accept ? dialog.accept() : dialog.dismiss());
+    await page.goto('/settings');
+    await kebbiButton(page).click();
+    await expect(kebbiButton(page)).toBeEnabled();
+    await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
+    accept = true;
+    await kebbiButton(page).click();
+    await expect(reachyCard(page).getByRole('alert')).toHaveText(words);
+    expect(api.pairings).toBe(0);
+    expect(await keys()).toEqual([]);
+  });
+}
+
+test('anywhere but on Kebbi there is no Kebbi button', async ({ page }) => {
+  await seedSession(page);
+  await mockApi(page, { robotConsent: true });
+  await page.goto('/settings');
+  await expect(pairButton(page)).toBeVisible();
+  await expect(kebbiButton(page)).toHaveCount(0);
 });
 
 test('intake offers Reachy only when paired and queues the selected dose', async ({ page }) => {

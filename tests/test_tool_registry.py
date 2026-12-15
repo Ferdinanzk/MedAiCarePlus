@@ -1537,13 +1537,16 @@ def test_a_stop_ends_the_backstops_shared_dance_so_gpt_lives_late_call_is_held()
     assert robot.emotes == ["dance:None:2", "stop_dance"]
 
 
-def test_the_relays_stop_is_shared_across_the_patients_next_turn_until_a_dance_starts():
+@pytest.mark.parametrize("delay", [0, tool_registry.INTENT_SHARE_SECONDS + 1,
+                                   tool_registry.STOP_HOLD_SECONDS + 1])
+def test_the_relays_stop_is_shared_across_the_patients_next_turn_until_a_dance_starts(delay):
     async def run():
         clock, robot = Clock(), Robot()
         r = ToolRegistry(robot, backend()[0], clock=clock)
         await r.execute("dance", {"dance": None, "repeat": None})
         await r.run_intent("stop_dance", {})               # the relay's stop, at the patient's word
         r.forget_intents()                                 # the patient's next turn
+        clock.now += delay                                # GPT-Live may delegate well after its usual grace
         shared = await r.execute("stop_dance", {})         # GPT-Live's stop for the first words
         r.dance_asked()
         await r.execute("dance", {"dance": None, "repeat": None})   # a new dance
@@ -1553,6 +1556,28 @@ def test_the_relays_stop_is_shared_across_the_patients_next_turn_until_a_dance_s
     robot, shared, fresh = asyncio.run(run())
     assert shared["ok"] and fresh["ok"]
     assert robot.emotes == ["dance:None:2", "stop_dance", "dance:None:2", "stop_dance"]
+
+
+def test_a_failed_backstop_stop_can_be_retried_after_its_share_window():
+    async def run():
+        clock, robot = Clock(), Robot()
+        registry = ToolRegistry(robot, backend()[0], clock=clock)
+        calls = []
+
+        async def stop():
+            calls.append(1)
+            if len(calls) == 1:
+                raise ToolError("stop_dance_failed")
+            return {"status": "cancelled"}
+
+        registry._handlers["stop_dance"] = stop
+        failed = await registry.run_intent("stop_dance", {})
+        assert not failed["ok"]
+        clock.now += tool_registry.INTENT_SHARE_SECONDS + 1
+        retried = await registry.execute("stop_dance", {})
+        assert retried["ok"] and len(calls) == 2
+
+    asyncio.run(run())
 
 
 class LoadingRobot(Robot):
@@ -1817,6 +1842,18 @@ def test_intent_sharing_has_one_owner_and_classifies_every_tool():
         method = next(node for node in registry.body if getattr(node, "name", None) == name)
         assert sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                    and node.func.attr == "_shared_as" for node in ast.walk(method)) == 1
+    # Both the sharing deadline and the stop/dance invalidation stay in this
+    # registry. A relay must not acquire its own stale-result policy.
+    owners = {"run_intent", "execute", "forget_intents", "dance", "stop_dance"}
+    for path in (root / "app").rglob("*.py"):
+        source = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for method in ast.walk(source):
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if any(isinstance(node, ast.Attribute) and node.attr == "_intent_runs"
+                   and isinstance(node.ctx, ast.Load) for node in ast.walk(method)):
+                assert path == root / "app/services/tool_registry.py" and method.name in owners, \
+                    f"second backstop-sharing owner: {path}:{method.lineno}"
 
 
 @pytest.mark.parametrize("name", sorted(tool_registry.SHARE_BY_ARGUMENTS))

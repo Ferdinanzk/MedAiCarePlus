@@ -1209,7 +1209,8 @@ class ToolRegistry:
         self._stopping: set[asyncio.Future] = set()             # stops sent again (_stop_again), each its own task
         self.stops_told = 0                                     # GPT-Live's dance calls answered stopped_by_patient
                                                                 # (execute): it says Reachy stopped (the relay's _told)
-        self._intent_runs: dict[str | tuple, tuple[float, asyncio.Future]] = {}   # the backstop's runs (_shared_as)
+        # the backstop's runs (_shared_as): when each started, its run, and how long GPT-Live's own call shares it
+        self._intent_runs: dict[str | tuple, tuple[float, asyncio.Future, float]] = {}
         # FINISH_ON_CLOSE calls still running (hold), in the order they were held: [when it started running, on the
         # event loop's clock (None: it still waits its turn), and the seconds its TIMEOUTS entries allow]
         self._held: dict[asyncio.Future, list] = {}
@@ -1317,15 +1318,16 @@ class ToolRegistry:
         self._stopped_at = float("-inf")
         return held
 
-    async def run_intent(self, name: str, args: dict) -> dict:
+    async def run_intent(self, name: str, args: dict, share_seconds: float = INTENT_SHARE_SECONDS) -> dict:
         """Run a tool for the relay's backstop (live_session, services/tool_intents.py): GPT-Live did not ask for it.
-        A call GPT-Live makes within INTENT_SHARE_SECONDS shares this run as decided by _shared_as: actions and
+        A call GPT-Live makes within `share_seconds` (INTENT_SHARE_SECONDS; longer for the words said with a wake call,
+        which GPT-Live hears only once its session has started) shares this run as decided by _shared_as: actions and
         camera / label reads by name (avoiding a second dance or camera look; record_medication_taken by dose),
         cheap data lookups only with the same normalised arguments.
         A FINISH_ON_CLOSE run (a claim's record) is held as it starts, so the chat's end waits for every
         record of a claim (finish_wait)."""
         run = asyncio.ensure_future(self._run(name, args))
-        self._intent_runs[self._shared_as(name, args)] = (self.clock(), run)
+        self._intent_runs[self._shared_as(name, args)] = (self.clock(), run, share_seconds)
         if name in FINISH_ON_CLOSE:
             self.hold(run, name)
         return await asyncio.shield(run)
@@ -1370,7 +1372,13 @@ class ToolRegistry:
         if held is not None and held[0] is None:
             held[0] = asyncio.get_running_loop().time()
         shared = self._intent_runs.get(self._shared_as(name, args))
-        if shared is not None and self.clock() - shared[0] < INTENT_SHARE_SECONDS:
+        # forget_intents keeps a stop until dance() removes it: a late delegation
+        # must not send it again and restart the patient's stop hold. A failed stop
+        # still expires normally so it can be retried.
+        stopped = (name == "stop_dance" and shared is not None and shared[1].done()
+                   and not shared[1].cancelled() and shared[1].exception() is None
+                   and shared[1].result().get("ok"))
+        if shared is not None and (stopped or self.clock() - shared[0] < shared[2]):
             log.info("live agent tool %s: the backstop's run answers it", name)
             result = await asyncio.shield(shared[1])
         else:

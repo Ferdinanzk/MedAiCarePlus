@@ -1,3 +1,4 @@
+import { clockTime } from '../lib/doses';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
@@ -6,10 +7,6 @@ import DoseMoodLine from './DoseMoodLine';
 import { fetchDoseDetails, minutesFromSchedule, type DoseDetails, type FamilyAnswer } from '../lib/dose-details';
 
 const PHASES = ['before', 'during', 'after'] as const;
-
-function clock(value: string | null): string {
-  return value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
-}
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -66,7 +63,7 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
   const amount = details.units_taken ?? details.units_per_dose;
   const answer = (row: FamilyAnswer) => {
     const name = row.answered_by || t('doseDetails.someone');
-    const time = clock(row.answered_at);
+    const time = clockTime(row.answered_at);
     if (row.answer === 'confirmed') return t('doseDetails.confirmed', { name, time });
     if (row.answer === 'denied') return t('doseDetails.denied', { name, time });
     if (row.answer === 'expired') return t('doseDetails.expired');
@@ -78,7 +75,7 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
     <dl className="space-y-3">
       {details.taken_at && (
         <Row label={t('doseDetails.when')}>
-          {t('doseDetails.takenAt', { time: clock(details.taken_at) })}{timing ? ` · ${timing}` : ''}
+          {t('doseDetails.takenAt', { time: clockTime(details.taken_at) })}{timing ? ` · ${timing}` : ''}
         </Row>
       )}
       {recorded && (
@@ -107,7 +104,7 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
           <ul className="space-y-1">
             {details.family.map((row) => (
               <li key={row.asked_at}>
-                {t('doseDetails.asked', { time: clock(row.asked_at), reason: t(`doseDetails.reason.${row.reason}`) })}
+                {t('doseDetails.asked', { time: clockTime(row.asked_at), reason: t(`doseDetails.reason.${row.reason}`) })}
                 <span className="block text-gray-700">{answer(row)}</span>
               </li>
             ))}
@@ -137,7 +134,7 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
           <ul className="space-y-1">
             {details.videos.map((video) => (
               <li key={video.created_at}>
-                {clock(video.created_at)} · {!video.sent ? t('doseDetails.videoNotSent')
+                {clockTime(video.created_at)} · {!video.sent ? t('doseDetails.videoNotSent')
                   : video.watched_by.length > 0
                     ? t('doseDetails.videoWatched', { names: video.watched_by.join(zh ? '、' : ', ') })
                     : t('doseDetails.videoSent')}

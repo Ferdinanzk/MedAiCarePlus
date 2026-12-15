@@ -42,7 +42,7 @@ def _tuple_constant(source: str, name: str) -> tuple:
     raise AssertionError(f"{name} not found")
 
 
-BACKEND = APP_ROOT / "app" / "services" / "monitor_service.py"
+BACKEND = APP_ROOT / "app" / "services" / "landmarks" / "packets.py"
 WORKER = APP_ROOT / "frontend_source" / "src" / "workers" / "monitorWorker.ts"
 
 

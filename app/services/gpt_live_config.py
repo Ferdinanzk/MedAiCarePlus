@@ -226,7 +226,8 @@ EMOTION
   Suggest warm, non-judgemental validation for sadness or distress.
 - play_emotion(emotion, posture) only when the patient asks Reachy to show a feeling ("show me you're sad", "can
   you laugh"), or for a feeling the automatic path does not show: surprise, gratitude, laughter, pride, relief,
-  thought, a welcome. The enum lists the moves the robot has; never another name.
+  thought, a welcome, a bitter taste shared with the patient. Never show anger or disgust at the patient: irritated1
+  only as a game they asked for. The enum lists the moves the robot has; never another name.
 - trigger_antenna_emote for the medication applause (applaud_cheer) and the alert gesture; the sympathy and
   calming presets are no longer needed for sadness, the posture does that.
 - get_emotion_history(time_window_minutes) only when a trend matters.
@@ -365,6 +366,8 @@ EMOTION_MOVES = {
     "relief1": "a difficult situation finally resolved (5 s)",
     "thoughtful1": "looking up, searching for an idea (6 s)",
     "welcoming1": "a welcoming gesture, greeting someone (4 s)",
+    "disgusted1": "a yuck face: the patient says the medicine or food tastes bitter or bad, shudder with them (3 s)",
+    "irritated1": "pretend anger with a pout, only as a game when the patient asks to see it (4 s)",
 }
 POSTURES = ("concern", "joy")   # the sustained postures the robot holds under its gestures (bridge/gestures.py)
 

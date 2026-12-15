@@ -71,7 +71,7 @@ The models come with the clone. Check that they are real files, not missing or p
 Get-ChildItem models\emotion_seed43\*.onnx, models\landmarks\*.onnx, frontend_source\public\models\*.task | Select-Object Name, Length
 ```
 
-Expect `model_fp32.onnx` at about 16.8 MB, six landmark `.onnx` files, and three `.task` files. If the `.task` files are ever missing, `python scripts\fetch_mediapipe_models.py` downloads them. The server checks the landmark models' SHA-256 and reports `landmarks: false` in `/health` if any is missing or different.
+Expect `model_fp32.onnx` at about 16.8 MB, six landmark `.onnx` files, and three `.task` files. If the `.task` files are ever missing, `python scripts\fetch_mediapipe_models.py` downloads them. The speech models (小慈's name, side talk, voice emotion; about 200 MB) are not in git: run `python scripts\fetch_voice_models.py` before the first build. The server checks the landmark models' SHA-256 and reports `landmarks: false` in `/health` if any is missing or different.
 
 ## 4. Find the new laptop's Wi-Fi address
 

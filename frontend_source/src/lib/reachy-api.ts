@@ -84,6 +84,19 @@ export const resetTodayDoses = () =>
 
 export const pairReachy = () => call<{ device_id: string; token: string }>('/api/reachy/pairing', { method: 'POST' });
 
+/** What the Kebbi app (D:/medcare-kebbi, Dashboard.java) gives the pages it shows on Kebbi's own screen. */
+declare global {
+  interface Window {
+    Kebbi?: {
+      /** Whether Kebbi can change to another account now: not while a medicine visit is on ('medicine'), nor without
+       *  its link to the laptop program that runs it ('offline'). */
+      state(): 'ready' | 'medicine' | 'offline';
+      /** Hands that program the key to use from now on; false when the link is down. */
+      connect(key: string): boolean;
+    };
+  }
+}
+
 export const unpairReachy = () => call<ReachyStatus>('/api/reachy/pairing', { method: 'DELETE' });
 
 /** What PATCH /api/reachy/settings takes. A field left out keeps its value on the server. */
@@ -127,6 +140,11 @@ export const endCheckin = (conversationId: string) =>
 export const startDemoDose = () =>
   call<{ task_id: string; status: string; intk_id: number; med_id: number; med_name: string }>(
     '/api/reachy/demo-dose', { method: 'POST' });
+
+/** End the demo dose's visit (8 Dec 2026): the demo doses, their tasks and family requests are cleared, and Reachy
+ *  stops and rests when it was in that visit (robot_stopped). Nothing to end gives cleared 0. */
+export const endDemoDose = () =>
+  call<{ cleared: number; robot_stopped: boolean }>('/api/reachy/demo-dose/end', { method: 'POST' });
 
 export type Mood = 'happy' | 'calm' | 'sad' | 'worried' | 'angry' | 'unknown';
 

@@ -371,7 +371,7 @@ def test_a_call_that_sounds_like_xiaoci_confirms_only_after_the_spotter_heard_xi
 # real calls no safe rule can take (missed by design), and 小辞碗 (小瓷碗 as SenseVoice wrote it)
 NOT_CALLS = ["小吃很好吃。", "小吃店今天没开。", "小池塘结冰了。", "小车停在门口。", "小次郎，你在干什么？", "小词典在哪里？",
              "小辞典借我一下。", "這本小辭典", "小时候我住在台南。", "小子，你给我站住！", "臭小子，又跑去哪里了？", "小四方桌在这里。",
-             "小紫，你的作业写完了吗？", "小琪，你在哪里？", "小刺猬很可爱。", "小磁铁吸在冰箱上。", "我们去夜市吃小吃。", "小吃货，又饿了？",
+             "小琪，你在哪里？", "小刺猬很可爱。", "小磁铁吸在冰箱上。", "我们去夜市吃小吃。", "小吃货，又饿了？",
              "晓得了，晓得了。", "小姐，请问你要点什么？", "Xavier is here.", "小辞碗破了。",
              "九次。", "脚刺。", "小气。", "表次。", "Xiao城。", "小时。", "小树，你听到我的声音吗？", "小子，你会听到我的声音吗？",
              "小四郎，你好。", "小四輪車。", "我們去找小四。"]
@@ -405,10 +405,29 @@ def test_the_sound_rule_is_the_calibrations_pattern_its_call_said_once_or_more()
     call = ("(?:[小晓曉筱]|x(?:iao|iau|yao)?)[a-z]{0,3}(?:[疵呲跐慈辞辭词詞磁瓷茨雌祠糍餈鹚鷀鶿此泚玼次刺赐賜佽莿吃喫痴癡嗤蚩笞鸱鴟眵"
             "媸螭魑哧池迟遲持驰馳匙弛墀踟篪坻茌尺齿齒耻恥侈豉褫赤斥翅炽熾叱饬飭敕勅啻车車砗硨扯彻徹撤澈掣坼四]|(?:ts|tz|c|z)(?:ih|i|u|y)?|"
             "ch(?:ih|i|y)?|ch(?:e|eh))[a-z]{0,2}")
+    user = "小池|小紫"   # the user's own spellings, added 7 Dec 2026 as a second way after the calibrated one
     assert attention.SOUND_CALL.pattern == (
         f"^{punct}*(?:(?:喂|嘿|嗨|欸|诶|誒|哎呀|哎|唉|啊|呀|嗯|喔|哦|噢|呃|哈啰|哈囉|哈喽|哈嘍|你好|hello|hi|hey){punct}*)*"
-        f"({call}(?:{punct}*{call})*)(?=[，,。.！!？?、；;：:…~～\\s你妳您拜掰]|$)")
+        f"(?:({call}(?:{punct}*{call})*)(?=[，,。.！!？?、；;：:…~～\\s你妳您拜掰]|$)"
+        f"|((?:{user})(?:{punct}*(?:{user}))*)(?!{punct}*(?:{user})|[塘子色]))")
     assert attention.SOUND_CALL.flags & re.IGNORECASE
+
+
+@pytest.mark.parametrize("text, found", [
+    ("小池跳舞给我看", "小池"), ("小紫跳舞给我看", "小紫"), ("小紫，你的作业写完了吗？", "小紫"), ("喂，小紫", "小紫"),
+    ("小池小池你在吗", "小池小池"), ("小紫小紫", "小紫小紫"), ("小池你可以跳舞吗", "小池"), ("小池。", "小池"), ("小紫跳舞給我看", "小紫")])
+def test_the_users_own_spellings_are_a_call_whatever_follows(text, found):
+    """7 Dec 2026, the user: "小紫, 小池 add alternate words". With people around, SenseVoice wrote her 小慈 as 小紫 and as
+    小池 said in one breath with a request; both were taken back as sound-alikes and 小慈 stayed quiet."""
+    assert attention.sound_call(text) == found
+    assert attention.confirm_name(text, "小慈") == (found, "sound")
+    assert attention.confirm_name(text, "Reachy") is None and attention.confirm_name(text, None) is None
+    assert attention.gpt_live_call(text, "小慈") == (found, "sound")
+
+
+@pytest.mark.parametrize("text", ["小池塘结冰了。", "小池子里有鱼", "小紫色的花很漂亮", "小池小池塘", "小紫小紫色", "我们去小池那边"])
+def test_a_word_the_users_spellings_begin_is_no_call(text):
+    assert attention.confirm_name(text, "小慈") is None
 
 
 @pytest.mark.parametrize("text, found", [("小次小次", "小次小次"), ("小次，小次", "小次，小次"), ("喂，小池小池。", "小池小池"),

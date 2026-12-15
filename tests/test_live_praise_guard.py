@@ -282,6 +282,28 @@ def test_late_transcript_flushes_audio_already_released_and_drops_the_rest(world
     asyncio.run(scenario())
 
 
+def test_heard_sentence_stays_in_history_when_unheard_continuation_is_praise_cut(world, monkeypatch):
+    async def scenario():
+        relay, running = await _begin(world, monkeypatch)
+        heard = "今天有氨氯地平。"
+        await _live(world, _reachy(heard), _sound())
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS + .01)
+        assert world.robot.audio() and relay._segment is None
+        assert relay._reachy.text == heard
+        count = len(world.robot.audio())
+        await _live(world, _reachy(PRAISE), _sound())
+        assert not relay._segment.held and relay._segment.released_at is None
+        await _step(world, relay, live_session.HOLD_SECONDS + live_session.TAIL_SECONDS + .01)
+        assert len(world.robot.audio()) == count and len(_corrections(world)) == 1
+        await backstop._end(world, running)
+        row = next(row for row in world.db.turns if row['text'].startswith(heard))
+        assert row['metrics']['live']['cut']
+        assert not row['metrics']['live'].get('suppressed')
+        assert any(row['text'].startswith(heard) for row in await relay._history())
+
+    asyncio.run(scenario())
+
+
 def test_text_only_cut_does_not_hold_later_replies(world, monkeypatch):
     async def scenario():
         relay, running = await _begin(world, monkeypatch)

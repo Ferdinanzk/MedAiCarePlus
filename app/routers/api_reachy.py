@@ -18,6 +18,7 @@ from app.routers import api_device
 from app.services import (after_chat, consent_service, dose_confirmation, dose_safety, live_session, memory,
                           reachy_tasks, robot_control, schedule, visits, voice_lines)
 from app.services.device_auth import hash_token, issue_token
+from app.services.monitor_service import registry
 from app.services.live_session import _in_background
 
 router = APIRouter(prefix="/api/reachy", tags=["reachy"])
@@ -36,6 +37,7 @@ DEMO_SCHEDULE = {"morning": False, "noon": False, "night": False, "bedtime": Fal
 DEMO_STOCK = Decimal(30)       # its stock when made, and when topped up
 DEMO_STOCK_LOW = Decimal(10)   # topped up below this: an as-needed medicine's refill alert comes at 7 doses or fewer
 DEADLOCK = "40P01"             # PostgreSQL's deadlock_detected (asyncpg's DeadlockDetectedError.sqlstate)
+DEMO_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('reachy_demo_dose'), $1)"   # a press and an end, one at a time
 # Quick fix 9: the robot app's control address from its last heartbeat (robot_control), and the volume its answer gave.
 CONTROL_SQL = "SELECT status_detail FROM reachy_device WHERE device_id = $1::uuid"
 MIC_VOLUME_SQL = ("UPDATE reachy_device SET status_detail = COALESCE(status_detail, '{}'::jsonb) || "
@@ -359,7 +361,18 @@ async def manual_task(payload: TaskPayload, user: dict = Depends(get_consented_u
             "intk_ids": list(task["intk_ids"])}
 
 
-async def _clear_demo_doses(conn, u_id: int, intk_ids: list[int]) -> None:
+async def _demo_medicine(conn, u_id: int) -> tuple[int | None, list[int]]:
+    """The patient's demo medicine (None before the first press) and every dose of it, oldest first."""
+    med_id = await conn.fetchval(
+        "SELECT med_id FROM medication WHERE u_id = $1 AND prescription_meta->>'demo' = $2 "
+        "ORDER BY med_id LIMIT 1", u_id, DEMO_MEDICINE)
+    if med_id is None:
+        return None, []
+    return med_id, [row["intk_id"] for row in await conn.fetch(
+        "SELECT intk_id FROM intake WHERE u_id = $1 AND med_id = $2 ORDER BY intk_id", u_id, med_id)]
+
+
+async def _clear_demo_doses(conn, u_id: int, intk_ids: list[int]) -> bool:
     """The demo medicine's earlier doses go before a press makes a fresh one, so a press always works (a demo dose
     taken or waiting for family would refuse the next one as too soon under overdose protection): their open robot
     tasks holding demo doses alone are aborted (reason demo_reset), their open family requests expired as one expires
@@ -368,14 +381,15 @@ async def _clear_demo_doses(conn, u_id: int, intk_ids: list[int]) -> None:
     request is answered that it has expired. An open task that also holds a real dose (the missed-dose job or 'Use
     Reachy' made it for a slot holding both) only loses the demo doses, in order: aborting it would cancel Reachy's
     visit for the real dose, mid-prompt when in progress (review of quick fix 6). The abort needs the overlap too, as
-    an empty array is inside every array: a check-in task holds no dose and is never touched."""
+    an empty array is inside every array: a check-in task holds no dose and is never touched. True when a robot had
+    leased one of the aborted tasks (it is in the middle of that visit)."""
     if not intk_ids:
-        return
-    await conn.execute(
+        return False
+    aborted = await conn.fetch(
         "UPDATE reachy_task SET status = 'aborted', finished_at = NOW(), lease_until = NULL, "
         "detail = COALESCE(detail, '{}'::jsonb) || jsonb_build_object('reason', 'demo_reset') "
         f"WHERE u_id = $1 AND status IN {reachy_tasks._OPEN_SQL} AND intk_ids && $2::int[] "
-        "AND intk_ids <@ $2::int[]",
+        "AND intk_ids <@ $2::int[] RETURNING lease_owner",
         u_id, intk_ids)
     await conn.execute(
         "UPDATE reachy_task SET intk_ids = ARRAY(SELECT intk_id "
@@ -389,6 +403,7 @@ async def _clear_demo_doses(conn, u_id: int, intk_ids: list[int]) -> None:
             "AND intk_ids && $2::int[] ORDER BY created_at", u_id, intk_ids):
         await dose_confirmation._expire(conn, str(row["confirmation_id"]), now)
     await conn.execute("DELETE FROM intake WHERE u_id = $1 AND intk_id = ANY($2::int[])", u_id, intk_ids)
+    return any(row["lease_owner"] is not None for row in aborted)
 
 
 @router.post("/demo/reset-today")
@@ -425,6 +440,27 @@ async def demo_dose(user: dict = Depends(get_consented_user)):
     return await _demo_dose(user["u_id"])
 
 
+@router.post("/demo-dose/end")
+async def end_demo_dose(user: dict = Depends(get_consented_user)):
+    """The demo booth's 「結束示範吃藥」 (8 Dec 2026): the demo medicine's visit ends now. Its doses, their tasks and
+    their open family requests are cleared as the next press clears them (_clear_demo_doses), in one transaction under
+    the press's lock; real doses and check-in tasks are never touched. When the robot had leased one of those tasks,
+    the patient's robot camera sessions end after the commit (MonitorRegistry.end_robot): 小慈's next frame gets 409,
+    she reads her task again, finds it gone and rests (robot app: SessionLost, _recover, TaskGone). A visit waiting for
+    family's answer sends no frames and notices when that wait ends. The answer: {cleared: the demo doses removed,
+    robot_stopped: whether 小慈 was in that visit}."""
+    u_id = user["u_id"]
+    async with get_pool().acquire() as conn, conn.transaction():
+        await conn.execute(DEMO_LOCK_SQL, u_id)
+        _, doses = await _demo_medicine(conn, u_id)
+        held = await _clear_demo_doses(conn, u_id, doses)
+    if held:   # after the commit: her re-read must find the task gone
+        await registry.end_robot(u_id)
+    log.info("demo dose of patient %s ended on the booth: %d doses cleared, robot %s", u_id, len(doses),
+             "stopped" if held else "not in that visit")
+    return {"cleared": len(doses), "robot_stopped": held}
+
+
 async def _demo_dose(u_id: int) -> dict:
     """One attempt of demo_dose, in one transaction."""
     async with get_pool().acquire() as conn, conn.transaction():
@@ -433,10 +469,8 @@ async def _demo_dose(u_id: int) -> dict:
         if device is None:
             raise HTTPException(409, "robot_not_paired")
         # Two presses at once (two tabs) wait for each other, so they never make two demo medicines.
-        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('reachy_demo_dose'), $1)", u_id)
-        med_id = await conn.fetchval(
-            "SELECT med_id FROM medication WHERE u_id = $1 AND prescription_meta->>'demo' = $2 "
-            "ORDER BY med_id LIMIT 1", u_id, DEMO_MEDICINE)
+        await conn.execute(DEMO_LOCK_SQL, u_id)
+        med_id, doses = await _demo_medicine(conn, u_id)
         if med_id is None:
             med_id = await conn.fetchval(
                 "INSERT INTO medication (u_id, med_name, schedule_time, instructions, pills_remaining, is_active, "
@@ -445,8 +479,7 @@ async def _demo_dose(u_id: int) -> dict:
                 u_id, DEMO_NAME, json.dumps(DEMO_SCHEDULE), DEMO_INSTRUCTIONS, DEMO_STOCK,
                 json.dumps({"demo": DEMO_MEDICINE}))
         else:
-            await _clear_demo_doses(conn, u_id, [row["intk_id"] for row in await conn.fetch(
-                "SELECT intk_id FROM intake WHERE u_id = $1 AND med_id = $2 ORDER BY intk_id", u_id, med_id)])
+            await _clear_demo_doses(conn, u_id, doses)
             await conn.execute(
                 "UPDATE medication SET med_name = $2, schedule_time = $3::jsonb, instructions = $4, "
                 "dose_form = 'solid_oral', units_per_dose = 1, min_interval_minutes = NULL, max_daily_doses = NULL, "

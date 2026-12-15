@@ -278,7 +278,10 @@ async def _begin(w):
 
 async def _step(w, relay, seconds=0.0):
     w.clock.now += seconds
-    await relay._tick()
+    # Match _ticker: a pause cannot cancel an event handler halfway through
+    # moderation while this test's synthetic timer runs outside its lock.
+    async with relay._handler_lock:
+        await relay._tick()
     await _settle()
 
 
@@ -632,6 +635,7 @@ def _ended(world, reason):
     "好，拜拜", "我累了，下次再聊", "好啦，我要去睡了",
     "我不聊了", "好，我不聊了", "那我不聊了", "我先走了", "好，我先走了", "那我先這樣", "OK bye",
     "好啦，拜拜囉", "再見囉", "我去睡覺了", "我要去睡覺了",
+    "小晚安", "xiao晚安", "小次晚安", "小四晚安",
 ])
 def test_a_goodbye_ends_the_chat_1_s_after_gpt_lives_answer(world, text, script):
     from zhconv import convert
@@ -661,6 +665,7 @@ def test_a_goodbye_ends_the_chat_1_s_after_gpt_lives_answer(world, text, script)
 @pytest.mark.parametrize("text", [
     "我明天要去廟裡拜拜", "不用了，你陪我聊天就好",
     "我先走了之後他才來", "我昨天去睡覺了很早", "我走了很久才到", "那時候我不聊天", "好啦，你繼續說",
+    "我昨天說，小慈晚安", "小慈晚安嗎", "小慈晚安，我還想繼續聊",
 ])
 def test_everyday_goodbye_words_do_not_start_live_goodbye_grace(world, text, script):
     from zhconv import convert

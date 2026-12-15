@@ -113,7 +113,6 @@ def _body_by(response, ends: float) -> bytes:
     for chunk in response.iter_content(CHUNK_BYTES):
         body += chunk
         if _clock() > ends:
-            response.close()
             raise TimeoutError("the speech API's answer took too long")
     return bytes(body)
 
@@ -130,6 +129,7 @@ def render(text: str, voice: str, api_key: str, instructions: str = INSTRUCTIONS
     stream = {} if ends is None else {"stream": True}
     last: Exception | None = None
     for attempt in range(retries + 1):
+        response = None
         try:
             response = requests.post(SPEECH_URL, timeout=timeout, headers={"Authorization": f"Bearer {api_key}"},
                                      json={"model": MODEL, "voice": voice, "input": text,
@@ -139,8 +139,10 @@ def render(text: str, voice: str, api_key: str, instructions: str = INSTRUCTIONS
         except requests.RequestException as error:
             last = error
             continue
-        if ends is not None:
-            response.close()
+        finally:
+            # A partial streamed read can fail before requests releases the connection.
+            if ends is not None and response is not None:
+                response.close()
         last = RuntimeError(f"speech API answered {response.status_code}")
         if response.status_code < 500 and response.status_code != 429:
             break

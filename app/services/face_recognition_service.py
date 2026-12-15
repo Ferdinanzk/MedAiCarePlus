@@ -15,6 +15,7 @@ from app.services.face_login import FaceBox, FrameVerdict, LoginDecision, decide
 from app.services.liveness_service import LivenessService
 
 log = logging.getLogger(__name__)
+CROWD_MAX_FACES = 12   # identify_faces(crowd=True): the biggest faces matched, so a crowd costs at most 12 descriptors
 
 # Lazy imports — only resolved when models are available
 _models_loaded = False
@@ -309,13 +310,16 @@ class FaceRecognitionService:
             return {**refused, "error": str(exc), "reason": "no_face"}
 
     @synchronized
-    def identify_faces(self, frame_bgr: np.ndarray) -> dict:
-        """Return one label and ROI for each face; never choose a global best match."""
+    def identify_faces(self, frame_bgr: np.ndarray, crowd: bool = False) -> dict:
+        """Return one label and ROI for each face; never choose a global best match. crowd (config.ROBOT_CROWD_MATCH):
+        a frame of 4 or more faces is still matched, its CROWD_MAX_FACES biggest faces."""
         if not self._available:
             return {"faces": [], "error": "Face recognition model unavailable", "saturated": False}
         try:
             rois = self.face_det.infer((frame_bgr,))
-            if len(rois) >= 4:
+            if crowd:
+                rois = sorted(rois, key=lambda roi: roi.size[0] * roi.size[1], reverse=True)[:CROWD_MAX_FACES]
+            elif len(rois) >= 4:
                 return {"faces": [], "error": None, "saturated": True}
             if not rois:
                 return {"faces": [], "error": None, "saturated": False}

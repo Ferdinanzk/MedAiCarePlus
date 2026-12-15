@@ -7,7 +7,7 @@ import { fetchConsentStatus, fetchLegal, legalLanguage, postConsent, type LegalR
 import { clockTime, doseRefusal, dueDose, hasReplyFor, nextDose, notDueYet, refusalMessage, rememberRefusal } from '../lib/doses';
 import { deleteAllMemory } from '../lib/memory-api';
 import { fetchOverdoseProtection, notifyApi } from '../lib/notify-api';
-import { ApiError, endCheckin, fetchReachyStatus, fetchTodayDoses, pairReachy, queueReachyTask, startCheckin, startDemoDose, unpairReachy, updateReachySettings, type ReachyStatus, type RobotCamera } from '../lib/reachy-api';
+import { ApiError, endCheckin, endDemoDose, fetchReachyStatus, fetchTodayDoses, pairReachy, queueReachyTask, startCheckin, startDemoDose, unpairReachy, updateReachySettings, type ReachyStatus, type RobotCamera } from '../lib/reachy-api';
 
 const CHECKIN_SCOPES = ['robot_microphone', 'cloud_voice', 'conversation_analysis', 'safety_alerts'];
 /** Camera states the robot's watchdog reports when it gets no frames (robot app 0.7.0+). */
@@ -25,6 +25,13 @@ const MIC_APPLIED_MS = 4000;
  *  status it got, so "End conversation" shows for a chat that starts meanwhile ("Talk to Reachy now" only queues it)
  *  and goes once the chat has ended, by itself (a goodbye, rest) or after a press. */
 const STATUS_REREAD_MS = 10_000;
+/** How long the card waits for Kebbi to use the key it was handed: the bridge stops (15 s at most), starts again and
+ *  sends its first heartbeat. */
+const KEBBI_WAIT_MS = 60_000;
+const KEBBI_REREAD_MS = 2000;
+const KEBBI_DEVICE = 'kebbi_device';
+type KebbiNotice = 'Wait' | 'Done' | 'NoLaptop' | 'Medicine' | 'Failed';
+const pause = (ms: number) => new Promise<null>(resolve => window.setTimeout(resolve, ms, null));
 /** What an End conversation press got: the chat it was about, and the answer (the chat ended, live or text; it had
  *  ended; a refusal: a medicine step or a reminder runs, the patient is speaking, the chat is ending by itself; or any
  *  other failure). */
@@ -70,12 +77,17 @@ export default function ReachyCard() {
   const [notice, setNotice] = useState<LegalResponse | null>(null);
   const [memoryNotice, setMemoryNotice] = useState<LegalResponse | null>(null);
   const [token, setToken] = useState('');
+  const [kebbiNotice, setKebbiNotice] = useState<KebbiNotice | null>(null);
+  /** The robot (device_id) Kebbi was last told to be, kept on Kebbi. Only Kebbi has its key, so it is online once
+   *  Kebbi uses it, and while it is there is nothing to connect. */
+  const [kebbiDevice, setKebbiDevice] = useState(() => localStorage.getItem(KEBBI_DEVICE));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [testNotice, setTestNotice] = useState<TestNotice | null>(null);
   const [lineReminderNotice, setLineReminderNotice] = useState('');
   const [robotReminderNotice, setRobotReminderNotice] = useState('');
   const [demoSent, setDemoSent] = useState(false);
+  const [demoEnded, setDemoEnded] = useState<'' | 'stopped' | 'cleared' | 'none'>('');
   /** The call name being typed; null shows the saved one. */
   const [nameDraft, setNameDraft] = useState<string | null>(null);
   const [nameNotice, setNameNotice] = useState<'saved' | 'invalid' | null>(null);
@@ -169,9 +181,11 @@ export default function ReachyCard() {
     let active = true;
     const timer = window.setTimeout(() => {
       const sent = statusAnswers.current;
-      fetchReachyStatus().then(
-        next => { if (active && statusAnswers.current === sent) showStatus(next); },
-        () => { if (active) setRereadsFailed(count => count + 1); });
+      Promise.race([fetchReachyStatus().catch(() => null), pause(STATUS_REREAD_MS)]).then(next => {   // null: it failed or hangs
+        if (!active) return;
+        if (!next) setRereadsFailed(count => count + 1);
+        else if (statusAnswers.current === sent) showStatus(next);
+      });
     }, STATUS_REREAD_MS);
     return () => { active = false; window.clearTimeout(timer); };
   }, [status, visible, rereadsFailed, showStatus]);
@@ -226,6 +240,37 @@ export default function ReachyCard() {
     setToken(result.token);
     await refresh();
   });
+
+  // Only on Kebbi's own screen: the key goes straight to the program that runs Kebbi, so nobody copies it.
+  const connectKebbi = () => run(async () => {
+    setKebbiNotice(null);
+    const kebbi = window.Kebbi;
+    if (!kebbi || !confirm(t('reachy.connectKebbiConfirm'))) return;
+    const state = kebbi.state();   // before pairing, which disconnects the account's other robot
+    if (state !== 'ready') {
+      setKebbiNotice(state === 'medicine' ? 'Medicine' : 'NoLaptop');
+      return;
+    }
+    const { device_id, token: key } = await pairReachy();
+    setKebbiNotice('Wait');
+    setKebbiDevice(device_id);
+    localStorage.setItem(KEBBI_DEVICE, device_id);
+    showStatus({ ...status, paired: true, device_id, online: false });   // so the card goes on reading the status
+    let online = false;
+    if (kebbi.connect(key)) {
+      for (const end = Date.now() + KEBBI_WAIT_MS; !online && Date.now() < end;) {
+        await pause(KEBBI_REREAD_MS);
+        // A read that fails or hangs waits for the next one
+        const next = await Promise.race([fetchReachyStatus().catch(() => null), pause(KEBBI_REREAD_MS * 2)]);
+        if (next) showStatus(next);
+        online = next?.device_id === device_id && !!next.online;
+      }
+    }
+    setKebbiNotice(online ? 'Done' : 'Failed');
+  });
+  // The card goes on reading the status, so a Kebbi that came later than the wait corrects the notice by itself.
+  const kebbiShown = kebbiDevice !== null && status?.device_id === kebbiDevice && status.online ? 'Done'
+    : kebbiNotice === 'Done' ? null : kebbiNotice;
 
   const unpair = () => run(async () => {
     if (!confirm(t('reachy.unpairConfirm'))) return;
@@ -379,6 +424,7 @@ export default function ReachyCard() {
   // words the rest. Not paired also reloads the card, so it shows its Pair button again (review of quick fix 6).
   const sendDemoDose = () => run(async () => {
     setDemoSent(false);
+    setDemoEnded('');
     try {
       await startDemoDose();
     } catch (cause) {
@@ -394,6 +440,14 @@ export default function ReachyCard() {
       throw cause;
     }
     setDemoSent(true);
+    await refresh();
+  });
+
+  // End the demo dose's visit (8 Dec 2026, as on the demo booth): Reachy stops and rests when it was in that visit.
+  const stopDemoDose = () => run(async () => {
+    setDemoSent(false);
+    const ended = await endDemoDose();
+    setDemoEnded(ended.robot_stopped ? 'stopped' : ended.cleared ? 'cleared' : 'none');
     await refresh();
   });
 
@@ -484,7 +538,23 @@ export default function ReachyCard() {
         </div>
       )}
 
-      {status && consented && !status.paired && (
+      {status && consented && window.Kebbi && (
+        <div className="space-y-3">
+          {kebbiShown !== 'Done' && (
+            <button onClick={connectKebbi} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
+              {kebbiShown === 'Wait' && <Loader2 className="w-4 h-4 shrink-0 animate-spin" />}{t('reachy.connectKebbi')}
+            </button>
+          )}
+          {kebbiShown && (
+            <p role={kebbiShown === 'Wait' || kebbiShown === 'Done' ? 'status' : 'alert'}
+              className={`rounded-xl p-3 text-base ${kebbiShown === 'Wait' || kebbiShown === 'Done' ? 'bg-blue-50 text-blue-800' : 'bg-amber-50 text-amber-900'}`}>
+              {t(`reachy.connectKebbi${kebbiShown}`)}
+            </p>
+          )}
+        </div>
+      )}
+
+      {status && consented && !status.paired && !window.Kebbi && (
         <button onClick={pair} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('reachy.pair')}</button>
       )}
 
@@ -529,7 +599,7 @@ export default function ReachyCard() {
               </>
             )}
             <dt className="text-gray-500">{t('reachy.lastTask')}</dt>
-            <dd>{status.last_task ? `${new Date(status.last_task.slot_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${status.last_task.status}` : '—'}</dd>
+            <dd>{status.last_task ? `${clockTime(status.last_task.slot_time)} · ${status.last_task.status}` : '—'}</dd>
           </dl>
           {cameraProblem && (
             <p role="alert" className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">
@@ -696,13 +766,21 @@ export default function ReachyCard() {
             <button onClick={unpair} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium disabled:opacity-50 flex items-center justify-center">{t('reachy.unpair')}</button>
           </div>
           <div className="rounded-xl bg-gray-50 p-4 space-y-2">
-            <button onClick={sendDemoDose} disabled={busy} aria-describedby="reachy-demo-dose-help" className="min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl border border-[#0057B8] bg-white text-[#0057B8] font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-              {busy ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <Pill className="w-4 h-4 shrink-0" />}{t('reachy.demoDose')}
-            </button>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button onClick={sendDemoDose} disabled={busy} aria-describedby="reachy-demo-dose-help" className="min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl border border-[#0057B8] bg-white text-[#0057B8] font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
+                {busy ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <Pill className="w-4 h-4 shrink-0" />}{t('reachy.demoDose')}
+              </button>
+              <button onClick={stopDemoDose} disabled={busy} className="min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium disabled:opacity-50 flex items-center justify-center">
+                {t('reachy.demoDoseEnd')}
+              </button>
+            </div>
             <p id="reachy-demo-dose-help" className="text-xs text-gray-500">{t('reachy.demoDoseHelp')}</p>
             {/* Offline, a press queues a task that waits, and the minute job may send family a robot-offline notice. */}
             {!status.online && <p className="text-xs text-amber-800">{t('reachy.demoDoseOffline')}</p>}
             {demoSent && <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">{t('reachy.demoDoseSent')}</p>}
+            {demoEnded && <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">
+              {t(demoEnded === 'stopped' ? 'reachy.demoDoseEnded' : demoEnded === 'cleared' ? 'reachy.demoDoseCleared' : 'reachy.demoDoseNone')}
+            </p>}
           </div>
           {testNotice && (
             <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">

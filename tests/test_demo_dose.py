@@ -245,6 +245,22 @@ class FakeDB:
         if query == "SELECT intk_id FROM intake WHERE u_id = $1 AND med_id = $2 ORDER BY intk_id":
             return [{"intk_id": i} for i, row in sorted(self.intakes.items())
                     if row["u_id"] == args[0] and row["med_id"] == args[1]]
+        if query.startswith("UPDATE reachy_task SET status = 'aborted'"):
+            # Only tasks whose doses are all demo doses (<@), and that hold one (&&: an empty array is inside any).
+            assert ("WHERE u_id = $1 AND status IN ('queued','leased','searching','in_progress') "
+                    "AND intk_ids && $2::int[] AND intk_ids <@ $2::int[] RETURNING lease_owner") in query
+            assert "jsonb_build_object('reason', 'demo_reset')" in query
+            if self.abort_errors:
+                raise self.abort_errors.pop(0)
+            aborted = []
+            for task in self.tasks:
+                ids, demo = set(task["intk_ids"]), set(args[1])
+                if task["u_id"] == args[0] and task["status"] in OPEN and ids & demo and ids <= demo:
+                    detail = json.loads(task["detail"] or "{}")
+                    task.update(status="aborted", finished_at=NOW, lease_until=None,
+                                detail=json.dumps({**detail, "reason": "demo_reset"}))
+                    aborted.append({"lease_owner": task.get("lease_owner")})
+            return aborted
         if query.startswith("SELECT confirmation_id FROM dose_confirmation WHERE u_id = $1 AND resolution IS NULL"):
             assert "AND intk_ids && $2::int[] ORDER BY created_at" in query
             rows = sorted((c for c in self.confirmations.values() if c["u_id"] == args[0]
@@ -272,20 +288,6 @@ class FakeDB:
         if query == "SELECT pg_advisory_xact_lock(hashtext('reachy_demo_dose'), $1)":
             assert self.depth > 0   # held until the press commits or rolls back
             return "SELECT 1"
-        if query.startswith("UPDATE reachy_task SET status = 'aborted'"):
-            # Only tasks whose doses are all demo doses (<@), and that hold one (&&: an empty array is inside any).
-            assert ("WHERE u_id = $1 AND status IN ('queued','leased','searching','in_progress') "
-                    "AND intk_ids && $2::int[] AND intk_ids <@ $2::int[]") in query
-            assert "jsonb_build_object('reason', 'demo_reset')" in query
-            if self.abort_errors:
-                raise self.abort_errors.pop(0)
-            for task in self.tasks:
-                ids, demo = set(task["intk_ids"]), set(args[1])
-                if task["u_id"] == args[0] and task["status"] in OPEN and ids & demo and ids <= demo:
-                    detail = json.loads(task["detail"] or "{}")
-                    task.update(status="aborted", finished_at=NOW, lease_until=None,
-                                detail=json.dumps({**detail, "reason": "demo_reset"}))
-            return "UPDATE"
         if query.startswith("UPDATE reachy_task SET intk_ids = ARRAY("):   # a task that also holds a real dose
             assert ("FROM unnest(intk_ids) WITH ORDINALITY AS kept(intk_id, n) WHERE intk_id <> ALL($2::int[]) "
                     "ORDER BY n) WHERE u_id = $1 AND status IN ('queued','leased','searching','in_progress') "
@@ -786,3 +788,71 @@ def test_a_late_answer_on_a_cleared_request_that_also_held_a_real_dose_names_its
     (reply,) = env.replies
     assert reply["messages"][0]["text"] == ("此確認請求已逾時（Pearl 10/20 11:32）。\n"
                                             "This request for Pearl's 10/20 11:32 dose has expired.")
+
+
+# ── The booth's 「結束示範吃藥」 (8 Dec 2026) ─────────────────────────────────
+
+def _end(env):
+    return env.browser.post("/api/reachy/demo-dose/end")
+
+
+@pytest.fixture
+def robot_ends(env, monkeypatch):
+    ended = []
+
+    async def end_robot(u_id):
+        ended.append(u_id)
+        return 1
+    monkeypatch.setattr(api_reachy.registry, "end_robot", end_robot)
+    return ended
+
+
+def test_end_clears_the_demo_visit_and_stops_the_robot_that_leased_it(env, robot_ends):
+    assert _press(env).status_code == 200
+    (task,) = [t for t in env.db.tasks if t["status"] in OPEN]
+    task.update(status="searching", lease_owner=DEVICE_ID)
+    med_id = _demo(env)["med_id"]
+    response = _end(env)
+    assert (response.status_code, response.json()) == (200, {"cleared": 1, "robot_stopped": True})
+    assert task["status"] == "aborted" and _doses_of(env, med_id) == {}
+    assert robot_ends == [7]
+
+
+def test_end_before_the_robot_leased_the_visit_leaves_the_robot_alone(env, robot_ends):
+    assert _press(env).status_code == 200
+    (task,) = [t for t in env.db.tasks if t["status"] in OPEN]
+    assert _end(env).json() == {"cleared": 1, "robot_stopped": False}
+    assert task["status"] == "aborted" and robot_ends == []
+
+
+def test_end_never_touches_a_real_dose_or_a_check_in_task(env, robot_ends):
+    real = env.db.add_dose(env.db.add_med("Metformin", demo=False), NOW - timedelta(minutes=10))
+    real_task = env.db.add_task([real], status="in_progress")
+    real_task["lease_owner"] = DEVICE_ID
+    checkin = env.db.add_task([], status="queued", reason="checkin")
+    demo_dose = env.db.add_dose(env.db.add_med(), NOW - timedelta(minutes=5))
+    assert _end(env).json() == {"cleared": 1, "robot_stopped": False}
+    assert (real_task["status"], real_task["intk_ids"], checkin["status"]) == ("in_progress", [real], "queued")
+    assert real in env.db.intakes and demo_dose not in env.db.intakes and robot_ends == []
+
+
+def test_end_without_a_demo_medicine_changes_nothing(env, robot_ends):
+    before = _state(env)
+    response = _end(env)
+    assert (response.status_code, response.json()) == (200, {"cleared": 0, "robot_stopped": False})
+    assert _state(env) == before and robot_ends == []
+
+
+def test_end_robot_ends_only_that_patients_robot_sessions(monkeypatch):
+    from app.services.monitor_service import MonitorRegistry
+    registry = MonitorRegistry()
+    for session_id, u_id, client in (("a", 7, "reachy"), ("b", 7, "browser"), ("c", 8, "reachy")):
+        registry.sessions[session_id] = types.SimpleNamespace(session_id=session_id, u_id=u_id, client_type=client)
+    ended = []
+
+    async def end(state):
+        ended.append(state.session_id)
+        registry.sessions.pop(state.session_id)
+    monkeypatch.setattr(registry, "end", end)
+    assert asyncio.run(registry.end_robot(7)) == 1
+    assert ended == ["a"] and set(registry.sessions) == {"b", "c"}

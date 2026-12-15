@@ -24,7 +24,7 @@ from app.config import DEVICE_PORT
 from app.dependencies import get_current_user
 from app.routers import api_conversations, api_device, api_reachy
 from app.services import (after_chat, consent_service, context_info, conversation, deletion_ledger, dose_status,
-                          memory, outbox)
+                          memory, outbox, reachy_tasks)
 from app.services.device_auth import get_device
 
 DEVICE_ID = str(uuid.uuid4())
@@ -147,6 +147,35 @@ def test_everyday_speech_and_nonclosing_last_clauses_do_not_end_chat(text):
 
     assert not conversation.wants_to_end(text)
     assert not conversation.wants_to_end(convert(text, "zh-cn"))
+
+
+@pytest.mark.parametrize("script", ["zh-tw", "zh-cn"])
+@pytest.mark.parametrize("text", [
+    "小慈拜拜下次不要了", "你回家吧 小慈晚安小慈拜拜", "你回家吧小慈晚安小慈拜拜", "小慈，晚安，我明天再來", "拜拜小慈，我明天再來",
+    "小池拜拜", "小紫晚安喔", "瑞奇再見，明天見", "Reachy, good night, see you tomorrow", "小慈啊，掰掰，下次再陪我"])
+def test_a_farewell_said_to_her_by_name_ends_the_chat_wherever_it_stands(text, script):
+    """7 Dec 2026: 「小慈拜拜下次不要了」 and 「你回家吧 小慈晚安小慈拜拜」 kept the chat going (her 「晚安…我在這裡」), and
+    only 「好拜拜了」 ended it."""
+    from zhconv import convert
+
+    assert conversation.wants_to_end(convert(text, script))
+
+
+@pytest.mark.parametrize("text", [
+    "小慈，我明天要去廟裡拜拜", "我明天要去廟裡拜拜，小慈", "她下次拜拜聽到了吧看到了", "小慈再聊一下", "小慈不用了，陪我聊天就好",
+    "小慈，我昨天跟他說再見了", "我孫子跟小慈說拜拜", "小慈先這樣說好了，我跟你講", "Reachybye，我們繼續", "小池塘晚上很美"])
+def test_a_farewell_word_not_said_to_her_keeps_the_chat(text):
+    from zhconv import convert
+
+    assert not conversation.wants_to_end(text)
+    assert not conversation.wants_to_end(convert(text, "zh-cn"))
+
+
+def test_the_goodbye_rule_reads_her_names_from_the_name_owner():
+    from app.services import reachy_names
+
+    assert set(conversation._GOODBYE_NAMES) == set(reachy_names.CHINESE + reachy_names.LATIN + reachy_names.USER_CALLS)
+    assert not set(conversation._GOODBYE_FILLERS) & set(conversation._GOODBYE_NAMES)
 
 
 @pytest.mark.parametrize("separator", list("，,。.!！?？;；、") + ["\n", "\r", "\r\n"])
@@ -654,6 +683,8 @@ class FakeDB:
                     and not (played and (((t["metrics"] or {}).get("live") or {}).get("suppressed") is True))]
         if query in (dose_status.TODAY_SQL, dose_status.DOSES_SQL):
             return []   # no doses today
+        if query.startswith("SELECT i.intk_id, m.med_id, m.med_name, m.pill_description"):   # reachy_tasks.visit_doses
+            return [dose for dose in self.visit_doses if dose["intk_id"] in args[1]]
         raise AssertionError(query)
 
     async def execute(self, query, *args):
@@ -869,7 +900,8 @@ def test_a_safety_alert_with_no_family_contact_is_recorded_not_lost(robot):
         (7, "safety_alert_undelivered", "A check-in safety alert could not be sent: no verified family contact on LINE.")]
 
 
-@pytest.mark.parametrize("text", ["好，拜拜", "我累了，下次再聊", "好啦，我要去睡了"])
+@pytest.mark.parametrize("text", ["好，拜拜", "我累了，下次再聊", "好啦，我要去睡了", "xiao晚安", "小次晚安",
+                                  "that's all, 小慈晚安", "that’s all, 小次晚安"])
 def test_goodbye_and_turn_limit_end_the_conversation(robot, text):
     cid = _start(robot)["conversation_id"]
     bye = _turn(robot, cid, text).json()
@@ -2042,6 +2074,49 @@ def test_normal_start_still_stores_opening_and_runs_dose_status(robot, monkeypat
     assert _eventually(lambda: bool(sent.opens))
 
 
+LOOK = {"intk_id": 41, "med_name": "Vitamin", "intake_stats": "pending", "pill_description": "圓形白色口服/錠劑//GS 5FV/"}
+
+
+@pytest.mark.parametrize("doses, reply", [
+    ([LOOK], "這顆藥的樣子是圓形白色口服，錠劑，GS 5FV。請跟您手上的比一比，不一樣就先不要吃。"),
+    ([{**LOOK, "pill_description": None}], "這顆藥我沒有外觀資料，請看一下藥袋。"),
+    ([LOOK, {**LOOK, "med_name": "鈣片", "pill_description": "黃色"}, {**LOOK, "intake_stats": "taken"}],
+     "Vitamin的樣子是圓形白色口服，錠劑，GS 5FV。鈣片的樣子是黃色。請跟您手上的比一比，不一樣就先不要吃。"),
+])
+def test_the_pills_look_is_answered_from_the_record_without_a_model(robot, monkeypatch, doses, reply):
+    sent = _openrouter(monkeypatch, robot)
+    robot.db.visit_doses = [{**dose, "intk_id": number} for number, dose in enumerate(doses, 41)]
+    robot.db.task["intk_ids"] = [41, 42, 43]
+    cid = _start_watch(robot)["conversation_id"]
+    body = _turn(robot, cid, "可以跟我講這個藥的樣子嗎？").json()
+    assert (body["reply"], body["end"], body["risk"]) == (reply, False, False)
+    assert [request["kind"] for request in sent] == ["risk"]   # its words are still checked, and no reply model is asked
+
+
+def test_the_pills_look_is_only_answered_like_this_during_the_watch(robot, monkeypatch):
+    sent = _openrouter(monkeypatch, robot, reply=["好呀。"])
+    cid = _start(robot)["conversation_id"]
+    assert _turn(robot, cid, "可以跟我講這個藥的樣子嗎？").json()["reply"] == "好呀。"
+    assert any(request["kind"] == "reply" for request in sent)
+
+
+def test_a_look_that_cannot_be_read_leaves_the_reply_to_the_model(robot, monkeypatch):
+    _openrouter(monkeypatch, robot, reply=["好呀。"])
+    cid = _start_watch(robot)["conversation_id"]
+    monkeypatch.setattr(reachy_tasks, "visit_doses", lambda *args: 1 / 0)
+    assert _turn(robot, cid, "這顆藥長什麼樣子").json()["reply"] == "好呀。"
+
+
+@pytest.mark.parametrize("words, asks", [
+    ("可以跟我講這個藥的樣子嗎？", True), ("可以跟我講藥的樣子", True), ("這顆長什麼樣", True), ("藥是什麼顏色的", True),
+    ("它的外觀呢", True), ("What does this pill look like?", True),
+    ("就是這樣子吃", False), ("看樣子要下雨了", False), ("我吃完了", False), ("今天吃什麼藥", False), ("I look like my mother", False),
+])
+def test_what_counts_as_asking_for_the_pills_look(words, asks):
+    from app.services import tool_intents
+    assert tool_intents.asks_pill_look(words) is asks
+
+
 def test_watch_note_has_one_owner():
     import ast
     from pathlib import Path
@@ -2059,3 +2134,83 @@ def test_watch_note_has_one_owner():
     assert readers == ["app/services/conversation.py"]
     sql = (root / "sql/init.sql").read_text(encoding="utf-8")
     assert sql.count("ALTER TABLE conversation ADD COLUMN IF NOT EXISTS watch BOOLEAN NOT NULL DEFAULT FALSE;") == 1
+
+
+def test_observed_live_name_spellings_only_close_with_an_explicit_farewell():
+    from app.services import reachy_names
+    for name in reachy_names.FAREWELL_FORMS:
+        assert conversation.wants_to_end(name + "拜拜")
+        assert conversation.wants_to_end("再見" + name)
+        assert conversation.wants_to_end(name + "，拜拜")
+        assert conversation.wants_to_end(name + "晚安")
+        assert not conversation.wants_to_end(name + "不用了")
+        assert not conversation.wants_to_end(name + "店還開著嗎")
+    assert not conversation.wants_to_end("小時候媽媽說晚安")
+    assert not conversation.wants_to_end("我去小吃店再見朋友")
+
+
+@pytest.mark.parametrize("text", [
+    "小晚安", "曉晚安", "筱晚安", "xiao晚安", "Xiao 晚安", "xiao ci 晚安",
+    "xiaoci晚安", "xiao si晚安", "小次晚安", "小四晚安", "小詞晚安", "小知晚安",
+    "好啦小次晚安喔", "謝謝你，小，晚安", "晚安，小四", "小慈，晚安，我明天再來",
+    "小慈晚安小慈拜拜", "小慈晚安", "晚安", "我去睡了，小慈晚安", "我累了，晚安",
+])
+def test_goodnight_does_not_depend_on_an_exact_robot_name(text):
+    from zhconv import convert
+
+    assert conversation.wants_to_end(text)
+    assert conversation.wants_to_end(convert(text, "zh-cn"))
+
+
+@pytest.mark.parametrize("closing", ["that's all", "that’s all", "THAT'S ALL"])
+@pytest.mark.parametrize("name", ["", "小慈", "小次", "小", "xiao"])
+def test_contraction_apostrophes_do_not_quote_a_goodnight(closing, name):
+    assert conversation.wants_to_end(f"{closing}, {name}晚安")
+
+
+@pytest.mark.parametrize("quoted", ["'{}'", "‘{}’", "’{}’", '"{}"', "“{}”", "「{}」", "『{}』"])
+@pytest.mark.parametrize("name", ["小慈", "小次", "xiao"])
+def test_single_and_double_quoted_goodnights_do_not_end_chat(quoted, name):
+    assert not conversation.wants_to_end(quoted.format(name + "晚安"))
+    assert not conversation.wants_to_end("that's all, " + quoted.format(name + "晚安"))
+
+
+@pytest.mark.parametrize("text", [
+    "小詞典晚安", "xiao city晚安", "我昨天說小慈晚安", "我昨天說，小慈晚安",
+    "不要說，小晚安", "不要說小慈晚安", "他說「小慈晚安」", "小慈晚安嗎",
+    "小慈，晚安是什麼意思", "小慈，晚安？", "小慈晚安我還想繼續聊",
+    "小慈晚安，我還想繼續聊", "這首歌叫小慈晚安", "我昨天說，晚安", "'小慈晚安'",
+    "that's all, 小慈晚安？", "that’s all, 小次晚安?", "don't say 小慈晚安", "don't say 小次晚安",
+    "小慈'晚安", "小次’晚安", "xiao’晚安", "that's all, 我昨天說小慈晚安",
+    "小慈晚安’", "xiao晚安'",
+])
+def test_mentioning_or_questioning_goodnight_does_not_end_chat(text):
+    from zhconv import convert
+
+    assert not conversation.wants_to_end(text)
+    assert not conversation.wants_to_end(convert(text, "zh-cn"))
+
+
+@pytest.mark.parametrize("symbol", ["FAREWELL_FORMS", "FAREWELL_ADDRESS"])
+def test_farewell_name_forms_have_one_owner_and_no_wake_reader(symbol):
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    sources = [(path.relative_to(root).as_posix(), path.read_text(encoding='utf-8-sig'))
+               for path in (root / 'app').rglob('*.py')]
+
+    def check(entries):
+        definitions, readers = [], []
+        for path, source in entries:
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.Name) and node.id == symbol:
+                    (definitions if isinstance(node.ctx, ast.Store) else readers).append(path)
+                if isinstance(node, ast.Attribute) and node.attr == symbol:
+                    readers.append(path)
+        assert definitions == ['app/services/reachy_names.py']
+        assert readers == ['app/services/conversation.py']
+
+    check(sources)
+    with pytest.raises(AssertionError):
+        check(sources + [('app/services/copied_wake.py', f'reachy_names.{symbol}')])

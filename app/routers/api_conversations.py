@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.database import get_pool
 from app.dependencies import get_consented_user
 from app.jobs.conversation_retention_job import TRANSCRIPT_DAYS
-from app.services import deletion_ledger, memory
+from app.services import after_chat, deletion_ledger, memory
 
 router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 
@@ -182,6 +182,14 @@ async def list_conversations(user: dict = Depends(get_consented_user),
               "id": str(row["id"]), "patient_turns": int(row["patient_turns"])} for row in rows]
     total = int(rows[0]["total"]) if rows else 0
     return {"items": items, "total": total, "has_more": offset + len(items) < total}
+
+
+@router.get("/after-chat")
+async def after_chat_status(user: dict = Depends(get_consented_user)):
+    """How many of the patient's chats may still get post-chat work (after_chat.unfinished_for); 0: every summary,
+    safety backstop and memory note is settled. Before /{conversation_id}, which would take the path."""
+    async with get_pool().acquire() as conn:
+        return {"unfinished": await after_chat.unfinished_for(conn, user["u_id"])}
 
 
 @router.get("/{conversation_id}")

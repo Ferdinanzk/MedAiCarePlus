@@ -4,7 +4,7 @@ import { Bot, Camera, CheckCircle2, Clock, Pill, ScanFace, ShieldCheck, Triangle
 import { useTranslation } from 'react-i18next';
 import { ApiError, fetchReachyStatus, queueReachyTask } from '../lib/reachy-api';
 import { getFaceAuthHeaders } from '../lib/face-auth';
-import { blockLabel, blockMessage, blockOf, doseRefusal, dueDose, forgetRefusals, isOpen, refusalMessage, rememberRefusal } from '../lib/doses';
+import { clockTime, blockLabel, blockMessage, blockOf, doseRefusal, dueDose, forgetRefusals, isOpen, refusalMessage, rememberRefusal } from '../lib/doses';
 import { useNow } from '../hooks/useNow';
 import { useOverdoseProtection } from '../hooks/useOverdoseProtection';
 
@@ -574,7 +574,7 @@ export default function Intake() {
               <h2 className="text-xl font-semibold">{active?.name}</h2>
               <p className="text-sm text-slate-500">
                 {active?.dosage || 'Dose'} · {active?.pills_remaining} pills left
-                {active?.scheduled_time && <> · <Clock className="inline w-3 h-3" /> {new Date(active.scheduled_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</>}
+                {active?.scheduled_time && <> · <Clock className="inline w-3 h-3" /> {clockTime(active.scheduled_time)}</>}
               </p>
             </div>
             <button onClick={stop} className="text-sm font-medium text-slate-600 underline">End session</button>
@@ -615,7 +615,7 @@ export default function Intake() {
             <div className="rounded-full bg-blue-50 p-3 text-blue-700"><Pill className="w-5 h-5" /></div>
             <div><p className="font-semibold text-slate-900">{item.name}</p>
               <p className="text-sm text-slate-500">{item.dosage || 'Dose'} · {item.pills_remaining} pills left
-                {item.scheduled_time && <> · <Clock className="inline w-3 h-3" /> {new Date(item.scheduled_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</>}
+                {item.scheduled_time && <> · <Clock className="inline w-3 h-3" /> {clockTime(item.scheduled_time)}</>}
               </p></div>
           </div>
           {isOpen(item) && item.pills_remaining > 0 ?

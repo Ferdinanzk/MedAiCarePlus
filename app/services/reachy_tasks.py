@@ -200,13 +200,18 @@ def after_meal(schedule_time, instructions: str | None, dose_time: datetime | No
     return any(start <= local <= end for start, end in MEAL_WINDOWS)
 
 
-async def task_payload(conn, task) -> dict:
-    """Task as the bridge sees it. Doses are re-read on every call (restart recovery)."""
-    doses = await conn.fetch(
+async def visit_doses(conn, u_id: int, intk_ids) -> list:
+    """A visit's doses, each with its medicine as the robot and the replies during the visit need it."""
+    return await conn.fetch(
         "SELECT i.intk_id, m.med_id, m.med_name, m.pill_description, m.dose_form, m.units_per_dose, i.intake_stats, "
         "m.schedule_time, m.instructions, i.intake_time_stamp FROM intake i JOIN medication m ON m.med_id = i.med_id "
         "WHERE i.u_id = $1 AND i.intk_id = ANY($2::int[]) ORDER BY m.med_name, m.med_id, i.intk_id",
-        task["u_id"], list(task["intk_ids"]))
+        u_id, list(intk_ids))
+
+
+async def task_payload(conn, task) -> dict:
+    """Task as the bridge sees it. Doses are re-read on every call (restart recovery)."""
+    doses = await visit_doses(conn, task["u_id"], task["intk_ids"])
     head = await conn.fetchrow(
         'SELECT u.name, d.auto_record, d.device_id IS NOT NULL AS paired FROM "user" u '
         "LEFT JOIN reachy_device d ON d.u_id = u.u_id AND d.revoked_at IS NULL WHERE u.u_id = $1",

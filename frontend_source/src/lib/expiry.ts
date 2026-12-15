@@ -1,3 +1,4 @@
+import { isoDate } from './scan';
 // expiry.ts — parse a medication "use before" date and classify its expiry status.
 //
 // The OCR returns use_before as a raw string, most often in the ROC / Minguo calendar
@@ -16,12 +17,6 @@ export interface ExpiryInfo {
 
 function toLocalMidnight(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
-}
-
-function toIso(d: Date): string {
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${d.getFullYear()}-${m}-${day}`;
 }
 
 function parseDate(raw: string): Date | null {
@@ -66,5 +61,5 @@ export function getExpiryStatus(useBefore?: string | null, soonDays = 7): Expiry
   else if (daysLeft <= soonDays) status = 'soon';
   else status = 'ok';
 
-  return { status, date, daysLeft, iso: toIso(date) };
+  return { status, date, daysLeft, iso: isoDate(date) };
 }

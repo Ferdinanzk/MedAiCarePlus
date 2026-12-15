@@ -16,7 +16,7 @@ from app.config import DOSE_EARLY_MINUTES, MEDCARE_TIMEZONE
 PRESET_TIMES = {"morning": "08:00", "noon": "12:00", "night": "20:00", "bedtime": "22:00"}
 PRESET_LABELS = {"morning": "早上", "noon": "中午", "night": "晚上", "bedtime": "睡前"}
 ALL_WEEKDAYS = (1, 2, 3, 4, 5, 6, 7)
-MAX_TIMES_PER_DAY = 8
+MAX_TIMES_PER_DAY = 12
 HORIZON_DAYS = 30
 # Shared length only: fixed buckets and anchor-relative windows keep their own grouping.
 SLOT_MINUTES = 5

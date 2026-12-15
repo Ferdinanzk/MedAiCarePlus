@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from app.services.reminder_settings import REMINDER_DEFAULTS, reminder_sql
+from app.services.reminder_settings import REMIND_BEFORE_OFF, REMINDER_DEFAULTS, before_dose_due, reminder_sql
 
 
 def test_reminder_default_values():
@@ -26,6 +26,15 @@ def test_reminder_sql_preserves_text(column, default, alias):
 def test_reminder_sql_requires_known_setting():
     with pytest.raises(KeyError):
         reminder_sql("notify_family_on_missed")
+
+
+@pytest.mark.parametrize("minutes, seconds_left, due", [
+    (5, 301, False), (5, 300, True), (5, 1, True), (5, 0, False), (5, -30, False),
+    (0, 61, False), (0, 60, True), (0, 0, True), (0, -599, True), (0, -600, False),   # 0: the overdue one from then on
+    (REMIND_BEFORE_OFF, 30, False), (REMIND_BEFORE_OFF, 0, False), (REMIND_BEFORE_OFF, -30, False),
+])
+def test_when_the_reminder_before_a_dose_goes_out(minutes, seconds_left, due):
+    assert before_dose_due(minutes, seconds_left, late_after_seconds=600) is due
 
 
 def test_reminder_defaults_have_one_owner():

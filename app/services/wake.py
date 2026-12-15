@@ -98,7 +98,13 @@ async def switch_on(u_id: int) -> bool:
 
 def word_label(word: str | None) -> str:
     """The spotter's word as the log may say it: one of WORDS, else "?" (never what a robot made up)."""
-    return word if word in WORDS else "?"
+    return word if word in WORDS or word == TOUCH_WORD else "?"
+
+
+# A pat on the head of a robot with touch sensors (Kebbi, 12 Dec 2026, the user's choice) wakes 小慈 as her name does:
+# nothing was said, so there is nothing to confirm, no request and no risk. What confirm() would answer:
+TOUCHED = {"confirmed": True, "request": False, "risk": None, "text": None, "seconds": 0.0, "ms": 0}
+TOUCH_WORD = "touch"
 
 
 def has_request(text: str) -> bool:

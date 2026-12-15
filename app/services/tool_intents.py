@@ -249,6 +249,17 @@ def _claim_words(text: str, lead: re.Pattern = CLAIM_LEAD, trail: re.Pattern = C
     return re.sub(r"[\s']+", "", spaced), spaced
 
 
+# 「這樣子」 and 「看樣子」 are fillers, not a question about a pill.
+_PILL_LOOK_ZH = re.compile(r"(?<![這那看一])樣子|外觀|長(什麼|甚麼|怎)|(什麼|甚麼|哪種)(顏色|形狀)")
+_PILL_LOOK_EN = re.compile(r"\bwhat\b.*\blooks? like\b|\bwhat (colou?r|shape)\b")
+
+
+def asks_pill_look(text: str) -> bool:
+    """The patient, while they take a medicine, asks what it looks like (「可以跟我講這個藥的樣子嗎」)."""
+    compact, spaced = _prepare(text)
+    return bool(_PILL_LOOK_ZH.search(compact) or _PILL_LOOK_EN.search(spaced))
+
+
 def claims_intake(text: str) -> bool:
     """Whether the whole turn is the patient's word that they took their medicine (took_medicine): with the call
     name and the fillers dropped, nothing but one plain first-person finished intake that names the medicine

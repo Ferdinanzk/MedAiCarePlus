@@ -172,6 +172,17 @@ async def _close_unfinished(conn, conversation_id: str, u_id: int) -> str | None
     return state
 
 
+async def unfinished_for(conn, u_id: int) -> int:
+    """How many of the patient's chats may still get post-chat work, memory notes included: unfinished
+    (UNFINISHED_SQL, a failed one with attempts left too) and ended within RETRY_DAYS, the chats the sweep still picks
+    up (jobs/after_chat_job.py). The demo booth waits for 0 before it wipes one visitor's notes for the next (Codex
+    review of 8 Dec 2026: waiting only for 'pending' let a failed chat's retry write the last visitor's notes after
+    the wipe)."""
+    return await conn.fetchval(
+        f"SELECT count(*) FROM conversation WHERE u_id = $2 AND {UNFINISHED_SQL} "
+        "AND ended_at > NOW() - make_interval(days => $3)", MAX_ATTEMPTS, u_id, RETRY_DAYS)
+
+
 async def end_stale(conn) -> int:
     """End, without a model call, chats whose post-chat work is still unfinished RETRY_DAYS after they ended (the
     app was down, or every attempt was lost), as _close_unfinished does: an unflagged chat with nothing saved gets

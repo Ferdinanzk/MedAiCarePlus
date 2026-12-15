@@ -21,11 +21,12 @@ interface MockOptions {
 async function mockApi(page: Page, options: MockOptions = {}) {
   const state = {
     protection: options.protection ?? true,
+    remindBefore: 5,
     settingsPosts: [] as Record<string, unknown>[],
     medicationPosts: [] as Record<string, unknown>[],
   };
   const settings = () => ({
-    remind_before_minutes: 5, remind_after_minutes: 10, remind_after_retries: 3, notify_family_on_missed: true,
+    remind_before_minutes: state.remindBefore, remind_after_minutes: 10, remind_after_retries: 3, notify_family_on_missed: true,
     notify_family_on_bad_mood: true, notify_family_on_taken: true, overdose_protection: state.protection,
   });
   await page.route('**/api/**', async route => {
@@ -41,6 +42,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
         const body = request.postDataJSON();
         state.settingsPosts.push(body);
         state.protection = body.overdose_protection;
+        state.remindBefore = body.remind_before_minutes;
         return route.fulfill({ json: { success: true } });
       }
       return route.fulfill({ json: settings() });
@@ -59,6 +61,31 @@ async function mockApi(page: Page, options: MockOptions = {}) {
 }
 
 const minutesFromNow = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+test('the reminder before a dose can be at its time, and off is something else', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page);
+  await page.goto('/settings');
+  const toggle = page.getByRole('checkbox', { name: /^(Before Intake Notification|服藥前通知)$/ });
+  const control = page.locator('label', { has: toggle });
+  const choice = page.locator('#remind-before');
+  const save = page.getByRole('button', { name: /Save and send to 小慈|儲存並傳給小慈/ });
+  await expect(choice).toHaveValue('5');
+  await choice.selectOption({ label: '準時（0 分鐘）' });
+  await save.click();
+  await expect.poll(() => api.settingsPosts.at(-1)?.remind_before_minutes).toBe(0);
+  await page.reload();
+  await expect(toggle).toBeChecked();
+  await expect(choice).toHaveValue('0');
+  await control.click();
+  await expect(choice).toHaveCount(0);
+  await save.click();
+  await expect.poll(() => api.settingsPosts.at(-1)?.remind_before_minutes).toBe(-1);
+  await page.reload();
+  await expect(toggle).not.toBeChecked();
+  await control.click();
+  await expect(choice).toHaveValue('5');
+});
 
 test('overdose protection is on by default; turning it off is confirmed and family is told', async ({ page }) => {
   await seedSession(page);
@@ -151,6 +178,29 @@ test('a medicine saves its safety limits; blank means the default', async ({ pag
   await page.getByRole('button', { name: /^(Save|儲存)$/ }).click();
   await expect.poll(() => api.medicationPosts.length).toBe(1);
   expect(api.medicationPosts[0]).toMatchObject({ name: 'Panadol', min_interval_minutes: 360, max_daily_doses: null });
+});
+
+test('every schedule button with five more times saves; too many times says how many are allowed', async ({ page }) => {
+  await seedSession(page);
+  const api = await mockApi(page);
+  await page.goto('/medications');
+  await page.getByRole('button', { name: /Add Medication|新增藥物/ }).last().click();
+  await page.getByPlaceholder('e.g. Allegra (Fexofenadine) 60mg/tab').fill('Demo');
+  const addTime = async (time: string) => {
+    await page.locator('#custom-time').fill(time);
+    await page.getByRole('button', { name: /^(Add|新增)$/ }).click();
+  };
+  for (const time of ['06:40', '06:50', '07:00', '07:09', '12:22', '13:00', '14:00', '15:00', '16:00']) await addTime(time);
+  // The buttons are never blocked, so the sum can pass the limit: 9 + 4 = 13.
+  for (const slot of ['早上', '中午', '晚上', '睡前', '飯前', '飯後']) await page.getByRole('button', { name: slot, exact: true }).click();
+  await page.getByRole('button', { name: /^(Save|儲存)$/ }).click();
+  await expect(page.getByRole('alert')).toHaveText(/13 dose times a day\. The most is 12|13 個服藥時間，最多只能 12 個/);
+  expect(api.medicationPosts).toHaveLength(0);
+  for (const time of ['13:00', '14:00', '15:00', '16:00']) {
+    await page.getByRole('button', { name: new RegExp(time) }).click();
+  }
+  await page.getByRole('button', { name: /^(Save|儲存)$/ }).click();
+  await expect.poll(() => api.medicationPosts.length).toBe(1);   // the nine times of 13 Dec 2026
 });
 
 test('limits that contradict the schedule are warned about, not blocked', async ({ page }) => {

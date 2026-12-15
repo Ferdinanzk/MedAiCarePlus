@@ -139,11 +139,14 @@ DOSE_TEXTS = {
                "This medicine is taken after a meal. Once you've eaten, I'll come back to help you take it.")},
 }
 # How the voice says a line (part of its key, so new wording re-renders): the help line calm and clear, the numbers
-# one digit at a time; the 「嗯」 and the thinking phrases short and soft; every other line warm, calm and slow, in the
+# one digit at a time; the 「嗯」 and the thinking phrases short and soft; every other line lively and cute since 7 Dec
+# 2026 (the user found 小慈's intonation flat and chose this after hearing samples; live_session.LIVE_VOICE_STYLE is
+# GPT-Live's own), before that warm, calm and slow, in the
 # spirit of the medicine prompt's instructions.
 INSTRUCTIONS = {
-    "companion": ("A warm, calm companion robot talking with an older adult at home. Speak slowly, gently and "
-                  "clearly, as to a friend, in the language the text is written in."),
+    "companion": ("A cheerful, lovable companion robot talking with an older adult at home, like a sweet, caring "
+                  "granddaughter: a bright, smiling voice with a lively, natural rise and fall, never flat. Still "
+                  "clear and unhurried so an older listener can follow, in the language the text is written in."),
     "helpline": ("A calm, steady companion robot telling an older adult at home where to get help right now. "
                  "Speak slowly and clearly, with warmth; read each phone number one digit at a time, with a short "
                  "pause between the digits."),

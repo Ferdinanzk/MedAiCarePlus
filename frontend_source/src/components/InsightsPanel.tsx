@@ -1,3 +1,4 @@
+import { isoDate } from '../lib/scan';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, CircleAlert, Clock, Frown, Lightbulb, Minus, ScanFace, Smile, X } from 'lucide-react';
@@ -43,10 +44,6 @@ function stateOf(day: InsightDay): DayState {
   return 'all';
 }
 
-function isoOf(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
-
 function dateOf(iso: string): Date {
   const [year, month, day] = iso.split('-').map(Number);
   return new Date(year, month - 1, day);
@@ -58,10 +55,10 @@ function weeksOf(start: string, end: string): (string | null)[][] {
   const cursor = new Date(first);
   cursor.setDate(cursor.getDate() - ((cursor.getDay() + 6) % 7));
   const weeks: (string | null)[][] = [];
-  while (isoOf(cursor) <= end) {
+  while (isoDate(cursor) <= end) {
     const week: (string | null)[] = [];
     for (let i = 0; i < 7; i += 1) {
-      const iso = isoOf(cursor);
+      const iso = isoDate(cursor);
       week.push(iso >= start && iso <= end ? iso : null);
       cursor.setDate(cursor.getDate() + 1);
     }

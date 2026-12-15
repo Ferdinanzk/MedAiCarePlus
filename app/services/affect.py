@@ -184,9 +184,9 @@ def _face_moods(face: dict) -> dict | None:
 
 def _voice_moods(voice: dict) -> dict | None:
     """A voice reading over MOODS: only its sadness counts, the rest spread evenly over worried, happy and neutral
-    (voice_emotion.VOICE_MIN: its fear and happiness told nothing reliable on Mandarin). A voice no sadder than chance
-    (P(sad) at most one in len(MOODS)) is no evidence and is left out (None): it caught only 30 % of sad clips and
-    read most sad voices as "other", so its "not sad" must not outvote a sad face."""
+    (voice_emotion.VOICE_MIN: its fear and happiness are not trusted on Mandarin). A voice no sadder than chance
+    (P(sad) at most one in len(MOODS)) is no evidence and is left out (None): the model catches only a third of sad
+    clips (models/voice_emotion/README.md), so its "not sad" must not outvote a sad face."""
     probs = voice.get("probs")
     if not isinstance(probs, dict):
         return None

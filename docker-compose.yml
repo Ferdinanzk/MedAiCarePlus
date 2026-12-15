@@ -39,7 +39,7 @@ services:
       FACE_LIVENESS_MODEL: /models/liveness/MiniFASNetV2.onnx
       DEPTH_MODEL_PATH: /models/depth/depth_anything_v2_small.onnx
       OBJECT_MODEL_PATH: /models/objects/yolox_s.onnx
-      VOICE_EMOTION_MODEL_PATH: /models/voice_emotion/model.onnx
+      VOICE_EMOTION_MODEL_PATH: /models/voice_emotion/ser_ecapa_v3.onnx
       ATTENTION_MODEL_DIR: /models/attention
       FRONTEND_URL: ${MEDCARE_FRONTEND_URL:-http://localhost:${WEB_PORT:-8080}}
       INTAKE_V1_COLLECT: "0"

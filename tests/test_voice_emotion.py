@@ -154,20 +154,70 @@ def test_combine_weights_the_signal_to_noise_ratio_by_length_too():
     assert voice_emotion.combine([_reading("sad", 0.9)])["snr_db"] is None   # no utterance said it
 
 
-def test_the_model_folds_its_labels_onto_the_kinds():
-    class Session:
-        def run(self, outputs, feeds):
-            assert feeds["input_values"].shape == (1, 16000)
-            return [np.array([[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0]], dtype=np.float32)]
+class _Session:
+    """The ECAPA model's interface: log-mel [1, 80, frames] in; emotion logits [1, 7] (LABELS order) and
+    valence-arousal-dominance [1, 3] out."""
 
-    model = voice_emotion.VoiceEmotionModel.__new__(voice_emotion.VoiceEmotionModel)
-    model.session, model.input, model.normalize = Session(), "input_values", True
-    model.labels = [voice_emotion.LABEL_KIND[name] for name in ("ang", "cal", "dis", "fea", "hap", "neu", "sad", "sur")]
-    reading = model.read(np.full(16000, 500, dtype="<i2").tobytes())
+    def __init__(self, logits=(0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 0.0)):
+        self.logits, self.frames = logits, []
+
+    def run(self, outputs, feeds):
+        assert list(feeds) == ["log_mel"] and feeds["log_mel"].dtype == np.float32
+        assert feeds["log_mel"].shape[:2] == (1, 80)
+        self.frames.append(feeds["log_mel"].shape[2])
+        return [np.array([self.logits], dtype=np.float32), np.array([[0.5, 0.5, 0.5]], dtype=np.float32)]
+
+
+def _fake_model(session):
+    model = voice_emotion.VoiceEmotionModel(path="missing.onnx")
+    model.session = session
+    return model
+
+
+def test_the_model_folds_its_labels_onto_the_kinds():
+    session = _Session()
+    reading = _fake_model(session).read(np.full(16000, 500, dtype="<i2").tobytes())
+    assert session.frames == [101]                                       # 1 s: one piece, a frame every 10 ms
     assert reading["top"] == "sad" and reading["seconds"] == 1.0
-    assert reading["probs"]["neutral"] == pytest.approx(reading["probs"]["angry"] * 2, abs=0.002)   # calm + neutral
+    assert reading["probs"]["worried"] == pytest.approx(reading["probs"]["sad"] / math.e, abs=0.002)   # fear
+    assert reading["probs"]["other"] == pytest.approx(reading["probs"]["angry"] * 2, abs=0.002)   # surprise+disgust
     assert sum(reading["probs"].values()) == pytest.approx(1.0, abs=0.01)
-    assert model.read(b"\x00\x00" * 100) is None                         # too short to read
+    assert _fake_model(session).read(b"\x00\x00" * 100) is None          # too short to read
+
+
+def test_a_long_utterance_is_read_in_windows_as_the_robot_reads_it():
+    session = _Session()
+    model = _fake_model(session)
+    model.read(np.full(4 * 16000, 500, dtype="<i2").tobytes())           # up to 4 s: one piece
+    assert session.frames == [401]
+    session.frames.clear()
+    model.read(np.full(6 * 16000, 500, dtype="<i2").tobytes())           # 3 s windows every 1.5 s
+    assert session.frames == [301, 301, 301]
+    session.frames.clear()
+    reading = model.read(np.full(10 * 16000, 500, dtype="<i2").tobytes())   # only its last 8 s; the last window
+    assert session.frames == [301] * 5 and reading["seconds"] == 8.0         # ends where the utterance ends
+
+
+def _voice_like(seconds):
+    """A voice-like sound: harmonics of a wavering pitch, its loudness rising and falling, a little noise."""
+    t = np.arange(int(seconds * 16000)) / 16000
+    phase = 2 * np.pi * np.cumsum(180 + 40 * np.sin(2 * np.pi * 3 * t)) / 16000
+    x = sum(np.sin(k * phase) / k for k in range(1, 6)) * (0.5 + 0.5 * np.sin(2 * np.pi * 0.7 * t) ** 2)
+    x = 0.2 * x + 0.01 * np.random.default_rng(0).standard_normal(len(t))
+    return (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
+
+
+@pytest.mark.skipif(not config.VOICE_EMOTION_MODEL_PATH.is_file(), reason="the model file is not in the repository")
+@pytest.mark.parametrize("seconds, expected", [
+    # The robot app's own SpeechBranch (multimodal/speech.py) on the same sound, folded onto KINDS (10 Dec 2026)
+    (2.5, {"neutral": 0.2117, "happy": 0.2047, "sad": 0.0595, "angry": 0.1329, "other": 0.3313, "worried": 0.0599}),
+    (6.0, {"neutral": 0.1849, "happy": 0.2087, "sad": 0.0614, "angry": 0.1308, "other": 0.3618, "worried": 0.0524}),
+])
+def test_the_real_model_reads_as_the_robot_app_does(seconds, expected):
+    model = voice_emotion.VoiceEmotionModel()
+    assert model.available, model.error                                  # the file passed its SHA-256 check
+    reading = model.read(_voice_like(seconds))
+    assert reading["probs"] == pytest.approx(expected, abs=0.002)
 
 
 def test_without_the_model_file_the_voice_is_off(tmp_path):
@@ -352,8 +402,10 @@ def test_the_words_outrank_the_voice_in_the_same_turn(world, notes):
         relay.face, relay.voice = (lambda u_id, since=None: None), _voice_reader("sad", 0.9)
         await _live(world, _said("我今天好開心"))
         await _speak_into_microphone(world, 1.5)                     # the voice reading comes after the words
-        assert _texts(notes) == [live_session.mood_note("zh-TW", "happy", "words")]
+        assert notes == [] and relay._mood_held["source"] == "words"
+        await _live(world, _sound())
         await _step(world, relay, 3.0)
+        assert _texts(notes) == [live_session.mood_note("zh-TW", "happy", "words")]
         patient = [turn for turn in world.db.turns if turn["role"] == "patient"][-1]
         assert (patient["metrics"]["emotion"]["label"], patient["metrics"]["emotion"]["source"]) == ("happy", "words")
         await _end(world, running)
@@ -388,9 +440,11 @@ def test_a_sad_voice_does_not_replace_happy_words_within_the_hold(world, notes, 
         await _live(world, _said("我今天很開心"))
         await _step(world, relay, 3.0)                               # that turn closes; a new one begins later
         await _speak_into_microphone(world, 1.5)
-        assert _texts(notes) == [live_session.mood_note("zh-TW", "happy", "words")]
+        assert notes == [] and relay._mood_held["source"] == "words"
         await _step(world, relay, live_session.AFFECT_HOLD_SECONDS)
         await _speak_into_microphone(world, 1.5)                     # the hold is over: the voice may tell it
+        assert notes == [] and relay._mood_held["source"] == "voice"  # still an answer owed
+        await relay._on_speech()
         assert _texts(notes)[-1] == live_session.mood_note("zh-TW", "sad", "voice", 0.9)
         await _end(world, running)
 

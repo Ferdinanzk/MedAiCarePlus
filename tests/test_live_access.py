@@ -334,7 +334,9 @@ def test_a_risk_found_as_access_is_withdrawn_is_still_carried_out_as_a_block(saf
             gate.set()
             await _settle()                                    # the model found a risk: its block waits its turn
             _checkin_consent_withdrawn(safe)
-            await _step(safe, relay, 8.25)                     # 10 s: access_withdrawn is decided first
+            safe.clock.now += 8.25                            # this timer already holds the handler lock
+            await relay._tick()                               # 10 s: access_withdrawn is decided first
+            await _settle()
             relay._handler_lock.release()
             quote = QUIET_RISK
         await _over(safe, running)

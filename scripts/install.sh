@@ -13,7 +13,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export ROBOT_DIR="${ROBOT_DIR:-C:/medcareai/medcare-reachy-current}"
 rrun="${ROBOT_RUN:-C:/medcareai/notes/2026-12-01-fps-test/rrun.py}"   # runs a command on the robot (kept outside git)
-base_commit=1613662   # the code whose packages and models are in image medcareai2-app:base
+base_commit=49ef86a   # the code whose packages and models are in image medcareai2-app:base
 what="${1:-}"
 check=no watching=no
 for option in "${@:2}"; do

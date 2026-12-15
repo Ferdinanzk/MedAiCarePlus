@@ -2,9 +2,11 @@
 
 import asyncio
 import datetime
+import re
 import sys
 import types
 from decimal import Decimal
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -33,11 +35,24 @@ def test_dose_times_merge_presets_and_custom_times():
 @pytest.mark.parametrize("value", [
     {"custom_times": ["25:00"]}, {"custom_times": ["7:30"]}, {"custom_times": "08:00"},
     {"weekdays": []}, {"weekdays": [0]}, {"weekdays": [8]}, {"weekdays": [True]},
-    {"custom_times": [f"0{h}:00" for h in range(9)]},
+    {"custom_times": [f"{h:02d}:30" for h in range(schedule.MAX_TIMES_PER_DAY + 1)]},
 ])
 def test_invalid_schedules_are_rejected(value):
     with pytest.raises(ValidationError):
         api_medications.MedicationPayload(name="X", schedule_time=value)
+
+
+def test_every_part_of_the_day_and_five_more_times_can_be_saved():
+    """13 Dec 2026: all the form's buttons on and five times of their own were nine, and the limit was eight."""
+    chosen = {"morning": True, "noon": True, "night": True, "bedtime": True, "before_meals": True, "after_meals": True,
+              "custom_times": ["06:40", "06:50", "07:00", "07:09", "12:22"]}
+    api_medications.MedicationPayload(name="X", schedule_time=chosen)
+    assert len(schedule.dose_times(chosen)) == 9
+
+
+def test_the_medicine_form_allows_as_many_dose_times_as_the_server():
+    page = (Path(__file__).parents[1] / "frontend_source/src/pages/Medications.tsx").read_text(encoding="utf-8")
+    assert re.findall(r"const MAX_TIMES = (\d+);", page) == [str(schedule.MAX_TIMES_PER_DAY)]
 
 
 def test_signature_ignores_display_only_keys():

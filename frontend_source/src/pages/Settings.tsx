@@ -10,6 +10,9 @@ import { forgetRefusals } from '../lib/doses';
 import { rememberOverdoseProtection } from '../lib/notify-api';
 import { Bell, ShieldAlert, ShieldCheck, Users, Save, CheckCircle2, AlertTriangle, Loader2 } from 'lucide-react';
 
+/** As the server's reminder_settings.REMIND_BEFORE_OFF: no reminder before a dose (0 is at its time). */
+const REMIND_BEFORE_OFF = -1;
+
 interface TimingStatus {
   state: 'using' | 'pending' | 'unconfirmed';
   applied_at: string | null;
@@ -95,7 +98,6 @@ export default function Settings() {
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Split UI states for enabling/disabling reminders
-  const [remindBeforeEnabled, setRemindBeforeEnabled] = useState(true);
   const [remindAfterEnabled, setRemindAfterEnabled] = useState(true);
 
   useEffect(() => {
@@ -118,7 +120,6 @@ export default function Settings() {
         setSettings(data);
         setSaved(data);
         rememberOverdoseProtection(data.overdose_protection);
-        setRemindBeforeEnabled(data.remind_before_minutes > 0);
         setRemindAfterEnabled(data.remind_after_retries > 0);
       }
     } catch {
@@ -134,7 +135,6 @@ export default function Settings() {
 
     const payload: NotificationSettings = {
       ...settings,
-      remind_before_minutes: remindBeforeEnabled ? settings.remind_before_minutes : 0,
       remind_after_retries: remindAfterEnabled ? settings.remind_after_retries : 0,
     };
 
@@ -285,21 +285,24 @@ export default function Settings() {
               <input
                 type="checkbox"
                 className="sr-only peer"
-                checked={remindBeforeEnabled}
-                onChange={(e) => setRemindBeforeEnabled(e.target.checked)}
+                aria-label={t('settings.beforeIntakeTitle')}
+                checked={settings.remind_before_minutes !== REMIND_BEFORE_OFF}
+                onChange={(e) => setSettings({ ...settings, remind_before_minutes: e.target.checked ? 5 : REMIND_BEFORE_OFF })}
               />
               <div className={TOGGLE_CLASS}></div>
             </label>
           </div>
 
-          {remindBeforeEnabled && (
+          {settings.remind_before_minutes !== REMIND_BEFORE_OFF && (
             <div className="pl-13 space-y-2">
-              <label className="block text-sm font-medium text-gray-700">{t('settings.remindMe')}</label>
+              <label htmlFor="remind-before" className="block text-sm font-medium text-gray-700">{t('settings.remindMe')}</label>
               <select
+                id="remind-before"
                 value={settings.remind_before_minutes}
                 onChange={(e) => setSettings({ ...settings, remind_before_minutes: parseInt(e.target.value) })}
                 className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-[#0057B8] outline-none"
               >
+                <option value={0}>{t('settings.atTheTime')}</option>
                 <option value={5}>{t('settings.minutesBefore', { count: 5 })}</option>
                 <option value={10}>{t('settings.minutesBefore', { count: 10 })}</option>
                 <option value={15}>{t('settings.minutesBefore', { count: 15 })}</option>

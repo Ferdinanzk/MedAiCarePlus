@@ -95,7 +95,7 @@ const PRESET_TIMES: Record<'morning' | 'noon' | 'night' | 'bedtime', string> = {
   morning: '08:00', noon: '12:00', night: '20:00', bedtime: '22:00',
 };
 const WEEKDAYS = [1, 2, 3, 4, 5, 6, 7];
-const MAX_TIMES = 8;
+const MAX_TIMES = 12;   // the server's MAX_TIMES_PER_DAY (tests/test_schedule_adherence.py compares them)
 const REFILL_SOON_DAYS = 7;
 
 const EMPTY_SCHEDULE: ScheduleTime = {
@@ -368,6 +368,11 @@ export default function Medications() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const timesADay = doseTimes(form.schedule_time).length;
+    if (timesADay > MAX_TIMES) {
+      setFormError(t('medications.tooManyTimes', { count: timesADay, max: MAX_TIMES }));
+      return;
+    }
     setSaving(true);
     const headers = getAuthHeaders();
     if (!headers.Authorization) { setSaving(false); return; }

@@ -1436,7 +1436,7 @@ def test_the_lone_patient_back_in_view_lifts_a_posture_side_talk_out_of_view_bro
 
 
 @pytest.mark.parametrize("engaged", [False, True])
-def test_only_engaged_onsets_drop_a_held_patient_reply(gated, engaged):
+def test_only_engaged_onsets_extend_a_held_patient_reply(gated, engaged):
     async def scenario():
         relay, running = await _start(gated)
         await _stretch(gated, relay)
@@ -1444,12 +1444,14 @@ def test_only_engaged_onsets_drop_a_held_patient_reply(gated, engaged):
         segment = relay._segment
         assert segment.held and segment.released_at is None
         gated.look = FACING if engaged else OUT_OF_VIEW   # no name: out of view is side talk
+        relay._barge.last_voice = float("-inf")   # forget the onset that started the stretch (same fake instant)
         await _speak(gated)
         assert (relay._gate.state == attention.ENGAGED) is engaged
-        assert relay._segment is segment and segment.dropped is engaged
-        await _step(gated, relay, live_session.HOLD_SECONDS)
-        assert bool(gated.robot.audio()) is not engaged
-        assert relay._held_dropped == int(engaged)
+        assert relay._segment is segment and not segment.dropped
+        assert relay._barge.waiting(gated.clock.now) is engaged   # side talk never extends the hold
+        await _step(gated, relay, live_session.HOLD_SECONDS + .01)
+        assert gated.robot.audio()
+        assert relay._barge.cuts == 0
         await _end(gated, running)
 
     asyncio.run(scenario())

@@ -127,6 +127,23 @@ def test_with_tools_the_live_rules_send_lookups_to_the_backend(monkeypatch, lang
     assert "不能上網或查資料" not in tools and "cannot look anything up" not in tools
 
 
+@pytest.mark.parametrize("language", ["zh-TW", "en"])
+def test_every_live_chat_is_told_once_to_speak_lively_and_the_fixed_lines_too(monkeypatch, language):
+    """7 Dec 2026: the user found 小慈's intonation flat and chose the livelier style after hearing real GPT-Live
+    samples. Every live chat, with or without the agent's tools, gets the style once; the fixed lines speak the same
+    way, while the help line stays calm and the 「嗯」 soft."""
+    from app.services import voice_lines
+
+    monkeypatch.setattr(live_session.conversation, "reply_prompt", lambda language, tools=False: "REPLY PROMPT")
+    style = live_session.LIVE_VOICE_STYLE[language]
+    for tools in (False, True):
+        assert live_session.instructions(language, "王奶奶", "BLOCK", tools=tools).count(style) == 1
+    assert live_session.LIVE_RULES[language].endswith(style) and live_session.LIVE_RULES_TOOLS[language].endswith(style)
+    assert ("抑揚頓挫" if language == "zh-TW" else "never flat") in style
+    assert "never flat" in voice_lines.INSTRUCTIONS["companion"]
+    assert "calm" in voice_lines.INSTRUCTIONS["helpline"] and "soft" in voice_lines.INSTRUCTIONS["ack"]
+
+
 def test_the_relay_gives_tools_only_with_the_switch_and_an_agent_client(monkeypatch):
     monkeypatch.setattr(config, "LIVE_TOOLS", True)
     assert relay()._with_tools() and not relay(agent=None)._with_tools()

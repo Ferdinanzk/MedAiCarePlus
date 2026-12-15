@@ -27,7 +27,7 @@ import InsightsPanel from '../components/InsightsPanel';
 import type { DoseEmotion } from '../lib/dose-emotion';
 import { MoodBadge } from './Conversations';
 import { fetchConversations, startCheckin, type ConversationSummary } from '../lib/reachy-api';
-import { blockLabel, blockOf, type DoseBlock } from '../lib/doses';
+import { clockTime, blockLabel, blockOf, type DoseBlock } from '../lib/doses';
 import { useNow } from '../hooks/useNow';
 import { useOverdoseProtection } from '../hooks/useOverdoseProtection';
 
@@ -56,10 +56,6 @@ function groupOf(dose: TodayMedication, now: number, block: DoseBlock | null): T
   if (dose.status === 'pending_confirmation') return 'awaiting';
   if (dose.status === 'missed') return 'due';
   return dose.scheduled_time && new Date(dose.scheduled_time).getTime() > now ? 'later' : 'due';
-}
-
-function clock(value: string | null): string {
-  return value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 }
 
 interface EmotionRecord {
@@ -458,11 +454,11 @@ export default function Dashboard() {
                       </div>
                       <div className="flex-1 min-w-0">
                         <p className="font-medium text-gray-900 text-base truncate">
-                          <span className="tabular-nums text-gray-500 mr-2">{clock(dose.scheduled_time)}</span>{dose.name}
+                          <span className="tabular-nums text-gray-500 mr-2">{clockTime(dose.scheduled_time)}</span>{dose.name}
                         </p>
                         <p className="text-sm text-gray-600">
                           {dose.dosage ? `${dose.dosage} · ` : ''}{t('dashboard.unitsPerDose', { count: dose.units_per_dose })}
-                          {dose.status === 'taken' && dose.taken_at ? ` · ${t('history.takenAt', { time: clock(dose.taken_at) })}` : ''}
+                          {dose.status === 'taken' && dose.taken_at ? ` · ${t('history.takenAt', { time: clockTime(dose.taken_at) })}` : ''}
                         </p>
                         {dose.emotion?.dominant && (
                           <div className="mt-1">

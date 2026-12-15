@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_pool
 from app.dependencies import get_consented_user, get_current_user
-from app.services import consent_service, deletion_ledger, memory, memory_graph, voice_lines
+from app.services import consent_service, deletion_ledger, memory, memory_graph, memory_refresh, voice_lines
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 logger = logging.getLogger(__name__)
@@ -83,6 +83,7 @@ async def _save(u_id: int, raw: dict) -> dict:
         raise HTTPException(403, "memory_consent_required")
     if fact["kind"] == "name":   # the opening line uses it: rendered ahead in the live voice (services/voice_lines.py)
         voice_lines.render_ahead_for_patient(u_id)
+    await memory_refresh.changed(u_id)   # a live chat running now hears the new note
     return _item(saved, {})
 
 
@@ -111,6 +112,8 @@ async def _delete(u_id: int, kind: str | None, subject: str | None) -> list[str]
         deletion_ledger.append_host_file("memory", u_id, memory_id)
     if kind in (None, "name"):   # the name entry may be gone: the opening goes back to the card's or registered name
         voice_lines.render_ahead_for_patient(u_id)
+    if ids:
+        await memory_refresh.changed(u_id)   # a live chat running now forgets it too
     return ids
 
 

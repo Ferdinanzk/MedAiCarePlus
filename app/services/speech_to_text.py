@@ -23,6 +23,7 @@ robot notice version and a consent scope cover it (CLAUDE.md, "Quick fixes 2").
 import asyncio
 import io
 import logging
+import re
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -83,6 +84,10 @@ def to_wav(pcm: bytes) -> bytes:
     return out.getvalue()
 
 
+def _words(text: str) -> str:
+    return re.sub(r"\W+", "", text).casefold()
+
+
 def _post(wav: bytes, language: str, api_key: str) -> str:
     """Blocking: the endpoint's transcript, stripped. Raises on any failure; the key is never logged."""
     response = requests.post(TRANSCRIBE_URL, timeout=STT_TIMEOUT_SECONDS,
@@ -96,6 +101,8 @@ def _post(wav: bytes, language: str, api_key: str) -> str:
     text = answer.get("text") if isinstance(answer, dict) else None
     if not isinstance(text, str):
         raise ValueError("no text in the answer")
+    if _words(text) == _words(PROMPTS[language]):   # nobody spoke: the endpoint gave the prompt back (13 Dec 2026)
+        return ""
     return text.strip()
 
 

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from app.config import MEDCARE_TIMEZONE
 from app.database import get_pool
-from app.services.reminder_settings import reminder_sql
+from app.services.reminder_settings import before_dose_due, reminder_sql
 from app.services import dose_safety, dose_state, line_pause, outbox, schedule, visits
 from app.services.line_service import missed_dose_alert_text
 from app.services.reachy_tasks import HELD_SQL, meal_retry_waiting_sql
@@ -72,7 +72,7 @@ async def check_missed_doses():
     Called every 1 minute.
     Handles (grouped by (u_id, 5-minute time-slot) so multiple pills in the
     same slot produce ONE notification, not one per pill):
-    1. Upcoming reminders (remind_before_minutes before slot_time) -> category user.
+    1. Upcoming reminders (remind_before_minutes before the dose's own time, not its slot's) -> category user.
     2. Overdue retry warnings (+10, +20, etc. mins after slot_time) -> category user.
     3. Final missed alerts (after max retries) -> category user & category family.
     """
@@ -134,15 +134,18 @@ async def check_missed_doses():
             # Active visits share this hold: once released, resume at the slot's current time.
             due_ids = [r["id"] for r in due_rows]
             med_names = [r["med_name"] for r in due_rows]
+            # The slot's first dose as the patient set it (07:09, not the slot's 07:05); None: only Take Now doses,
+            # which get no reminder before them.
+            dose_time = min((r["intake_time_stamp"] for r in group_rows
+                             if not dose_safety.is_ad_hoc(r["intake_time_stamp"])), default=None)
             # The patient's clock: the database hands times back in UTC ("14:00" was sent for the 22:00 dose).
-            local_slot = slot_time.astimezone(_TZ)
+            local_slot = (dose_time or slot_time).astimezone(_TZ)
             slot_label = local_slot.strftime("%H:%M")
 
             # The per-group settings (assume they are uniform across the group
             # since the group is one user; just read from the first row).
             first = group_rows[0]
             remind_before_minutes = first["remind_before_minutes"]
-            remind_before_secs = remind_before_minutes * 60
             remind_after_minutes = first["remind_after_minutes"]
             remind_after_secs = remind_after_minutes * 60
             remind_after_retries = first["remind_after_retries"]
@@ -158,7 +161,6 @@ async def check_missed_doses():
             # the group advances in lockstep through retries.
             group_retry_count = max(r["missed_reminders_sent"] for r in group_rows)
 
-            time_to_slot = (slot_time - now).total_seconds()
             time_since_slot = (now - slot_time).total_seconds()
             # After an outage (16 Oct 2026: the first run after the server came back sent the 18:05 and 18:25 slots,
             # about 4.5 h late, a "(10m) please take it as soon as possible" text, a robot task and, in the same second,
@@ -203,9 +205,9 @@ async def check_missed_doses():
 
             # --- 1. Upcoming Reminder (one message per slot) ---
             if (
-                remind_before_minutes > 0
+                dose_time is not None
                 and not all_reminder_sent
-                and 0 < time_to_slot <= remind_before_secs
+                and before_dose_due(remind_before_minutes, (dose_time - now).total_seconds(), remind_after_secs)
             ):
                 async with conn.transaction():
                     allowed, names, held = await protection_verdicts()

@@ -376,3 +376,14 @@ def test_total_deadline_returns_local_words_or_raises_without_waiting_for_cloud(
     assert len(pending_cloud.calls) == 1 and pending_cloud.future.running()
     assert "speech-to-text failed (TimeoutError)" in caplog.text
     assert "請再說一次" not in caplog.text and "sk-x" not in caplog.text
+
+
+@pytest.mark.parametrize("heard, text", [
+    ("一位住在台灣的長輩正在跟照護機器人說話,聊的是吃藥的事。", ""),          # 13 Dec 2026: four times, as the patient's words
+    ("一位住在台灣的長輩正在跟照護機器人說話，聊的是吃藥的事。我吃完了", "一位住在台灣的長輩正在跟照護機器人說話，聊的是吃藥的事。我吃完了"),
+    ("我吃完了。", "我吃完了。"),
+])
+def test_the_prompt_given_back_for_silence_is_nobodys_words(stt, heard, text):
+    stt.answer = Answer(payload={"text": heard})
+    answer = _stt(stt)
+    assert answer.status_code == 200 and answer.json()["text"] == text

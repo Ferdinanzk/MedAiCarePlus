@@ -210,15 +210,20 @@ NAME_FORMS = re.compile(rf"{reachy_names.ZH}|{reachy_names.RI_XI}|{reachy_names.
 # with a few stray Latin letters around them as SenseVoice writes them ('小ia池', 'Xiao次i'), then punctuation,
 # 你 / 妳 / 您, 拜 / 掰 or the end. The call said twice counts as one (「小次小次」, 「小次，小次」: review of 17 Nov 2026,
 # a quick second call after no answer): the boundary is read after the last call. Read only after the spotter heard
-# SOUND_WORD in the utterance (confirm_name, gpt_live_call, wake.has_request); group 1 is the call(s) as written
+# SOUND_WORD in the utterance (confirm_name, gpt_live_call, wake.has_request); group 1 is the call(s) as written.
+# The user's own spellings (reachy_names.USER_CALLS, 7 Dec 2026) are the second way, group 2: whatever follows them,
+# except a word they begin (USER_CALL_NOT) or the same call again that does (「小池小池塘」)
 _CALL_PUNCT = r"，,。.！!？?、；;：:…~～\s"
 _CALL_LEAD = r"喂|嘿|嗨|欸|诶|誒|哎呀|哎|唉|啊|呀|嗯|喔|哦|噢|呃|哈啰|哈囉|哈喽|哈嘍|你好|hello|hi|hey"
 _SOUND_NAME = (rf"(?:[{reachy_names.XIAO}]|{reachy_names.LATIN_XIAO})[a-z]{{0,3}}"
                rf"(?:[{reachy_names.SOUND_SYLLABLES}]|{reachy_names.LATIN_SYLLABLE})[a-z]{{0,2}}")
+_USER_CALL = "|".join(reachy_names.USER_CALLS)
 SOUND_CALL = re.compile(
     rf"^[{_CALL_PUNCT}]*(?:(?:{_CALL_LEAD})[{_CALL_PUNCT}]*)*"
-    rf"({_SOUND_NAME}(?:[{_CALL_PUNCT}]*{_SOUND_NAME})*)"
-    rf"(?=[{_CALL_PUNCT}你妳您拜掰]|$)", re.IGNORECASE)
+    rf"(?:({_SOUND_NAME}(?:[{_CALL_PUNCT}]*{_SOUND_NAME})*)"
+    rf"(?=[{_CALL_PUNCT}你妳您拜掰]|$)"
+    rf"|((?:{_USER_CALL})(?:[{_CALL_PUNCT}]*(?:{_USER_CALL}))*)"
+    rf"(?![{_CALL_PUNCT}]*(?:{_USER_CALL})|[{reachy_names.USER_CALL_NOT}]))", re.IGNORECASE)
 SOUND_WORD = "小慈"   # the spotter's word (side_talk.KEYWORDS' label) whose transcript may confirm by sound
 # A name of the strict list in call position in GPT-Live's transcript of a named utterance (live_session's second
 # confirm, 16 Nov 2026): at the start of the utterance, or followed by a comma or a question mark (「小慈你會聽到我嗎」,
@@ -252,7 +257,7 @@ def sound_call(text: str) -> str | None:
     """The call that sounds like 小慈 at the start of a transcript (SOUND_CALL, read as Simplified), as written; else
     None."""
     found = SOUND_CALL.search(simplified(text or "").strip())
-    return found.group(1) if found is not None else None
+    return (found.group(1) or found.group(2)) if found is not None else None
 
 
 def confirm_name(text: str, word: str | None) -> tuple[str, str] | None:

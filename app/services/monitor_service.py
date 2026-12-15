@@ -12,6 +12,7 @@ from functools import partial
 import cv2
 import numpy as np
 
+from app import config
 from app.intake_v1.policy import apply_policy
 from app.services import dose_emotion, schedule
 from app.services.recording_rules import RECORDING_FPS, RECORDING_WINDOW_SECONDS
@@ -744,6 +745,15 @@ class MonitorRegistry:
             self.by_user.pop(state.u_id, None)
         dose_emotion.finalize_soon(state, "session_end")
 
+    async def end_robot(self, u_id: int) -> int:
+        """Every robot camera session of the patient ends (its visit was ended on the server): the robot's next frame
+        gets 409 and it reads its task again. Returns how many ended."""
+        robot = [state for state in tuple(self.sessions.values())
+                 if state.u_id == u_id and state.client_type == "reachy"]
+        for state in robot:
+            await self.end(state)
+        return len(robot)
+
     async def sweep_idle(self, max_idle: float = IDLE_SESSION_SECONDS) -> int:
         """End sessions with no landmark packet for max_idle seconds: a closed tab or a robot that went away without
         /end. Their detector state is freed and their dose gets its emotion result. Returns how many were ended."""
@@ -916,8 +926,11 @@ class MonitorRegistry:
             faces = packet["faces"]
         loop = asyncio.get_running_loop()
         matches = None
+        crowd = config.ROBOT_CROWD_MATCH and state.client_type == "reachy"
         if run_identity:
-            matches = await loop.run_in_executor(None, FaceRecognitionService.get_instance().identify_faces, frame)
+            identify = FaceRecognitionService.get_instance().identify_faces
+            matches = await loop.run_in_executor(None, partial(identify, frame, crowd=True) if crowd
+                                                 else partial(identify, frame))
         async with state.lock:
             # A newer vision call owns the state now; never let this slower
             # inference overwrite its identity, emotion, or candidate.
@@ -926,8 +939,10 @@ class MonitorRegistry:
                 return state.public()
             now = time.monotonic()
             if matches is not None:
-                rule = "openvino_only" if openvino_only(state) else "with_mediapipe"
+                rule = "openvino_only" if crowd or openvino_only(state) else "with_mediapipe"
                 targets = [face for face in matches["faces"] if face["label"].lower() == state.face_label]
+                if crowd and len(targets) > 1:   # config.ROBOT_CROWD_MATCH: the closest match is the patient
+                    targets = [min(targets, key=lambda face: face["distance"])]
                 state.stranger_frame_seq = None
                 # Exactly one usable face that is not the patient: 30 Nov 2026, the user asked that 小慈 says the
                 # not-the-patient line on mismatch, so an unknown face counts too, not only another account's (it was

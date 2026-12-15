@@ -12,9 +12,10 @@ label reaches GPT-Live, inside the mood note, as the face's label already does.
   voice is never read as the patient's. An utterance ends after HANGOVER_SECONDS of quiet, at Reachy's next sound,
   or at MAX_SECONDS; one EARLY_SECONDS long gets an early reading while the patient still speaks, so a long sad
   sentence is told to GPT-Live before it answers.
-- VoiceEmotionModel: the ONNX audio classifier in models/voice_emotion/ (its README: the model, its licence, its
-  SHA-256 and what it scored on Mandarin speech), loaded once; read() answers {probs, top, confidence, seconds, ms}
-  with probs over KINDS. Without the file the voice is not read and nothing else changes.
+- VoiceEmotionModel: the ONNX speech-emotion model in models/voice_emotion/ (since 10 Dec 2026 the team's compact
+  ECAPA-TDNN, SER v3, the voice model the robot app already runs at the pill watch; its README: the model, its
+  licence, its SHA-256 and what it scored on Mandarin speech), loaded once; read() answers {probs, top, confidence,
+  seconds, ms} with probs over KINDS. Without the file the voice is not read and nothing else changes.
 - kind(reading): the affect a reading shows clearly (sad, worried, happy), at the per-kind thresholds in
   VOICE_MIN, chosen on Mandarin speech so that a quiet everyday voice is rarely called sad.
 
@@ -26,7 +27,6 @@ was loud enough to be speech (last_voiced_at), for the relay's energy check at a
 
 import asyncio
 import hashlib
-import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -41,21 +41,26 @@ log = logging.getLogger(__name__)
 
 RATE = 16000
 KINDS = ("sad", "worried", "happy", "angry", "neutral", "other")
-# The model's labels (its config.json id2label, lower case) folded onto KINDS: fear is worry, calm is neutral.
-LABEL_KIND = {"sad": "sad", "fea": "worried", "fear": "worried", "fearful": "worried", "hap": "happy",
-              "happy": "happy", "ang": "angry", "angry": "angry", "neu": "neutral", "neutral": "neutral",
-              "cal": "neutral", "calm": "neutral", "dis": "other", "disgust": "other", "sur": "other",
-              "surprise": "other", "surprised": "other"}
+# The model's labels in its output order (the robot app's multimodal/labels.py BRANCH_LABELS["speech"], the
+# training config's emotions), folded onto KINDS: fear is worry, surprise and disgust are other.
+LABELS = ("neutral", "happy", "sad", "angry", "surprise", "fear", "disgust")
+LABEL_KIND = {"neutral": "neutral", "happy": "happy", "sad": "sad", "angry": "angry", "surprise": "other",
+              "fear": "worried", "disgust": "other"}
 # The clear-reading thresholds per affect (the summed probability of the kind). Measured on CASIA (Mandarin, 4
 # speakers, 6 emotions, the same 50 sentences in each; models/voice_emotion/README.md), with the ONNX Runtime the app
-# image runs: at P(sad) >= 0.35 the model caught 59 of 200 sad clips, and 89 % of the clips it called sad were sad
-# or afraid (8 of 200 neutral clips and 1 of 200 happy ones were called sad). Its fear and its happiness told
-# nothing reliable on Mandarin, so the voice only ever says "sad": worry and happiness are left to the words and
-# the face.
-VOICE_MIN = {"sad": 0.35}
-# Dpngtm/wav2vec2-emotion-recognition as onnx-community/wav2vec2-emotion-recognition-ONNX, onnx/model.onnx (fp32,
-# revision 8e0e6614), kept as model.onnx
-MODEL_SHA256 = "ba8f6a68b834bdf8a9d63fee09fd72a26ae54c652d9f4fbebb214607292ea312"
+# image runs: at P(sad) >= 0.5 the model caught 64 of 200 sad clips, and 97 % of the clips it called sad were sad
+# or afraid (1 of 200 neutral clips and 1 of 200 happy ones were called sad; the wav2vec2 model before it, at 0.35,
+# caught 59 with 8 neutral ones). Its fear and its happiness are not trusted on Mandarin (it never called a CASIA
+# clip afraid), so the voice only ever says "sad": worry and happiness are left to the words and the face.
+VOICE_MIN = {"sad": 0.5}
+# pearlyjam21/multimodal-emotion-zh, speech/ser_ecapa_v3.onnx (revision dfe50117), kept as ser_ecapa_v3.onnx
+MODEL_SHA256 = "b09035153943a68c8bcd30fb4193f6a6cae628a5a66ca019fadf4db6d3f8037d"
+# How the robot app reads a sentence with the same model (multimodal/speech.py): up to MAX_SINGLE_SECONDS in one
+# piece (it was trained on 1.5-4 s crops), a longer one as WINDOW_SECONDS windows every HOP_SECONDS, their
+# probabilities averaged
+WINDOW_SECONDS = 3.0
+HOP_SECONDS = 1.5
+MAX_SINGLE_SECONDS = 4.0
 
 # The voice detector
 WINDOW = 320                 # samples per energy window (20 ms)
@@ -174,6 +179,55 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _hz_to_mel(f):
+    return 2595.0 * np.log10(1.0 + f / 700.0)
+
+
+def _mel_to_hz(m):
+    return 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+
+
+class LogMel:
+    """The model's front end, as the robot app computes it (multimodal/speech.py LogMel, the NumPy port of the SER
+    training repo's LogMelExtractor, checked there against torchaudio): power spectrum (n_fft 512, a 400-sample
+    periodic Hann window centred in it, hop 160), 80 HTK mel bands 20-8000 Hz, log clamped at 1e-5, and each band
+    normalised over the piece (mean and sample standard deviation)."""
+
+    def __init__(self, n_fft=512, win_length=400, hop_length=160, n_mels=80, f_min=20.0, f_max=8000.0):
+        self.n_fft, self.hop = n_fft, hop_length
+        win = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(win_length) / win_length)
+        left = (n_fft - win_length) // 2
+        self.window = np.zeros(n_fft)
+        self.window[left:left + win_length] = win
+        all_freqs = np.linspace(0, RATE // 2, n_fft // 2 + 1)
+        f_pts = _mel_to_hz(np.linspace(_hz_to_mel(f_min), _hz_to_mel(f_max), n_mels + 2))
+        f_diff = f_pts[1:] - f_pts[:-1]
+        slopes = f_pts[None, :] - all_freqs[:, None]
+        self.fbank = np.maximum(0.0, np.minimum(-slopes[:, :-2] / f_diff[:-1], slopes[:, 2:] / f_diff[1:]))
+
+    def __call__(self, wave: np.ndarray) -> np.ndarray:
+        """wave: [T] float -> normalised log-mel [80, frames] float32."""
+        x = np.pad(np.asarray(wave, dtype=np.float64), self.n_fft // 2, mode="reflect")
+        n_frames = 1 + (len(x) - self.n_fft) // self.hop
+        idx = np.arange(self.n_fft)[None, :] + self.hop * np.arange(n_frames)[:, None]
+        spec = np.abs(np.fft.rfft(x[idx] * self.window, axis=1)) ** 2
+        log_mel = np.log(np.maximum(spec @ self.fbank, 1e-5)).T
+        mean = log_mel.mean(axis=1, keepdims=True)
+        std = log_mel.std(axis=1, ddof=1, keepdims=True) + 1e-5
+        return ((log_mel - mean) / std).astype(np.float32)
+
+
+def _windows(x: np.ndarray) -> list[np.ndarray]:
+    """The pieces the model reads of one utterance (see MAX_SINGLE_SECONDS)."""
+    if len(x) <= MAX_SINGLE_SECONDS * RATE:
+        return [x]
+    win, hop = int(WINDOW_SECONDS * RATE), int(HOP_SECONDS * RATE)
+    starts = list(range(0, len(x) - win + 1, hop))
+    if starts[-1] + win < len(x):
+        starts.append(len(x) - win)
+    return [x[i:i + win] for i in starts]
+
+
 class VoiceEmotionModel:
     """The speech-emotion model (models/voice_emotion/), or unavailable (`error` says why)."""
 
@@ -182,8 +236,8 @@ class VoiceEmotionModel:
     def __init__(self, path: Path = config.VOICE_EMOTION_MODEL_PATH, threads: int = 2):
         self.session = None
         self.error: str | None = None
-        self.labels: list[str] = []
-        self.normalize = True
+        self.labels: list[str] = [LABEL_KIND[name] for name in LABELS]
+        self.mel = LogMel()
         try:
             import onnxruntime as ort
 
@@ -192,17 +246,10 @@ class VoiceEmotionModel:
                 raise FileNotFoundError(f"no voice emotion model at {path}")
             if MODEL_SHA256 and _sha256(path) != MODEL_SHA256:
                 raise ValueError("the voice emotion model failed its integrity check")
-            folder = path.parent
-            labels = json.loads((folder / "config.json").read_text(encoding="utf-8"))["id2label"]
-            self.labels = [LABEL_KIND.get(labels[str(i)].lower(), "other") for i in range(len(labels))]
-            pre = folder / "preprocessor_config.json"
-            if pre.is_file():
-                self.normalize = bool(json.loads(pre.read_text(encoding="utf-8")).get("do_normalize", True))
             options = ort.SessionOptions()
             options.intra_op_num_threads = threads
             options.inter_op_num_threads = 1
             self.session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-            self.input = self.session.get_inputs()[0].name
         except Exception as exc:
             self.session, self.error = None, str(exc)
 
@@ -227,11 +274,13 @@ class VoiceEmotionModel:
             return None
         started = time.monotonic()
         x = np.frombuffer(pcm[-2 * int(READ_MAX_SECONDS * RATE):], dtype="<i2").astype(np.float32) / 32768.0
-        if self.normalize:
-            x = (x - x.mean()) / np.sqrt(x.var() + 1e-7)
-        logits = self.session.run(None, {self.input: x[None, :]})[0][0].astype(np.float64)
-        p = np.exp(logits - logits.max())
-        p /= p.sum()
+        pieces = []
+        for window in _windows(x):
+            # the model's outputs: the emotion logits (LABELS order) and valence-arousal-dominance, not used here
+            logits = self.session.run(None, {"log_mel": self.mel(window)[None]})[0][0].astype(np.float64)
+            e = np.exp(logits - logits.max())
+            pieces.append(e / e.sum())
+        p = np.mean(pieces, axis=0)
         probs = {kind: 0.0 for kind in KINDS}
         for label, value in zip(self.labels, p):
             probs[label] += float(value)

@@ -4,6 +4,7 @@ face, as an instruction appended to the running session. The harnesses are tests
 robot's chat), tests/test_live_safety.py's (a screening hit) and tests/test_live_companion.py's (a stretch)."""
 
 import asyncio
+import logging
 import time
 
 import pytest
@@ -61,14 +62,22 @@ def test_the_notes_say_the_mood_and_how_it_was_read_and_never_to_say_it_aloud():
             assert ("不要說出來" in note) if language == "zh-TW" else ("never say it aloud" in note)
 
 
-def test_sad_words_are_told_once_as_they_are_heard_and_everyday_talk_later_lifts_the_note(world, notes):
+def test_sad_words_wait_for_reply_end_and_everyday_talk_later_lifts_the_note(world, notes, caplog):
     async def scenario():
+        caplog.set_level(logging.INFO, logger=live_session.__name__)
         relay, running = await _begin(world)
         relay.face = lambda u_id, since=None: None                # no camera reading
         await _live(world, _said("我今天很難過"))
-        assert _texts(notes) == [SAD_WORDS]                       # at the words, before GPT-Live's sound
+        assert notes == [] and relay._segment is None and relay._armed
+        assert relay._mood_held["source"] == "words"
         await _live(world, _sound(), _reachy("我在這陪您"))
+        assert notes == []
         await _step(world, relay, 3.0)
+        assert _texts(notes) == [SAD_WORDS] and relay._mood_held is None
+        mood_logs = [r.getMessage() for r in caplog.records if "mood note" in r.getMessage()]
+        assert any("deferred" in line for line in mood_logs)
+        assert any("released at reply sound end" in line for line in mood_logs)
+        assert all("我今天很難過" not in line for line in mood_logs)
         await _turn(world, relay, "我真的好難過")
         assert _texts(notes) == [SAD_WORDS]                       # only a change is told
         await _turn(world, relay, "對了，今天天氣怎麼樣")
@@ -81,15 +90,16 @@ def test_sad_words_are_told_once_as_they_are_heard_and_everyday_talk_later_lifts
     asyncio.run(scenario())
 
 
-def test_a_clear_face_is_told_at_the_start_of_a_turn_whose_words_say_nothing(world, notes):
+def test_a_clear_face_waits_for_the_answer_to_words_that_say_nothing(world, notes):
     async def scenario():
         relay, running = await _begin(world)
         relay.face = _face("sad", 0.72)
         await _live(world, _said("今天天氣怎麼樣"))
-        assert _texts(notes) == [live_session.mood_note("zh-TW", "sad", "face", 0.72)]
-        assert "把握約 72%" in notes[0][1]
+        assert notes == [] and relay._armed and relay._mood_held["source"] == "face"
         await _live(world, _sound(), _reachy("今天晴天"))
         await _step(world, relay, 3.0)
+        assert _texts(notes) == [live_session.mood_note("zh-TW", "sad", "face", 0.72)]
+        assert "把握約 72%" in notes[0][1]
         await _turn(world, relay, "那明天呢")
         await _step(world, relay, live_session.AFFECT_HOLD_SECONDS)
         await _turn(world, relay, "後天呢")                         # the face still shows it: never lifted
@@ -116,7 +126,7 @@ def test_the_words_outrank_the_face(world, notes):
         relay, running = await _begin(world)
         relay.face = _face("happy", 0.9)
         await _live(world, _said("我今天很難過"))
-        assert _texts(notes) == [SAD_WORDS]                       # a smile does not make the words happy
+        assert notes == [] and relay._mood_held["kind"] == "sad"  # a smile cannot replace the held words
         await _live(world, _sound(), _reachy("我在這陪您"))
         await _step(world, relay, 3.0)
         await _turn(world, relay, "今天天氣怎麼樣")
@@ -181,9 +191,76 @@ def test_no_note_while_a_screening_hit_holds(safe, notes):
     asyncio.run(scenario())
 
 
+def test_no_answer_keeps_the_words_note_until_an_accepted_onset(world, notes, monkeypatch, caplog):
+    async def scenario():
+        caplog.set_level(logging.INFO, logger=live_session.__name__)
+        relay, running = await _begin(world)
+        relay.face = lambda u_id, since=None: None
+        await _live(world, _said("我今天很難過"))
+        await _step(world, relay, live_session.TURN_GAP_SECONDS + 0.1)
+        await relay._release_mood(world.clock.now)
+        assert notes == [] and relay._mood_held is not None and relay._armed
+        monkeypatch.setattr(live_session.config, "LIVE_ENERGY_GATE", "on")
+        monkeypatch.setattr(relay, "_onset_energy", lambda now: {"loud": False, "floor": None})
+        await relay._on_speech()
+        assert notes == [] and relay._mood_held is not None
+        monkeypatch.setattr(relay, "_onset_energy", lambda now: {"loud": True, "floor": None})
+        await relay._on_speech()
+        assert _texts(notes) == [SAD_WORDS] and relay._mood_held is None and relay._armed
+        assert any("released at patient onset" in r.getMessage() for r in caplog.records)
+        await _end(world, running)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("source, kind", [("face", "happy"), ("lift", None)])
+def test_face_and_lift_wait_while_an_answer_is_owed(world, notes, source, kind):
+    async def scenario():
+        relay, running = await _begin(world)
+        relay.face = lambda u_id, since=None: None
+        relay._mood_sent, relay._mood_source = "sad", "words"
+        relay._mood_at = world.clock.now - live_session.AFFECT_HOLD_SECONDS
+        await _live(world, _said("今天天氣怎麼樣"))
+        await relay._tell_mood(kind, world.clock.now, source)
+        assert relay._armed and relay._segment is None and notes == []
+        assert relay._mood_held["source"] == source
+        await relay._release_mood(world.clock.now)
+        assert notes == [] and relay._mood_held is not None
+        await relay._on_speech()
+        assert _texts(notes) == [live_session.mood_note("zh-TW", kind, source)]
+        await _end(world, running)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("blocked", ["risk", "screening", "pausing", "paused"])
+def test_a_held_note_is_discarded_on_a_blocked_release(world, notes, blocked):
+    async def scenario():
+        relay, running = await _begin(world)
+        await relay._tell_mood("sad", world.clock.now, "words")
+        assert relay._mood_held is not None and notes == []
+        if blocked == "risk":
+            relay._risk = "self_harm"
+        elif blocked == "screening":
+            relay._hit_at = world.clock.now
+        else:
+            relay._phase = blocked
+        await relay._release_mood(world.clock.now, at_onset=True)
+        assert notes == [] and relay._mood_held is None
+        if blocked in {"risk", "screening"}:
+            await relay._tell_mood("happy", world.clock.now, "face", at_onset=True)
+            assert notes == [] and relay._mood_held is None
+        relay._risk = relay._hit_at = None
+        relay._phase = "running"
+        await _end(world, running)
+
+    asyncio.run(scenario())
+
+
 def test_a_stretch_is_told_the_face_before_it_hears_the_words_that_started_it(companion, notes):
     async def scenario():
         relay, running = await _start(companion)
+        relay._mood_held = {"kind": "worried", "source": "words", "at": companion.clock.now, "confidence": None}
         relay.face = _face("sad", 0.8)
         kept = [_pcm(level, 100) for level in range(1, 11)]
         for frame in kept:
@@ -192,6 +269,7 @@ def test_a_stretch_is_told_the_face_before_it_hears_the_words_that_started_it(co
         await _speak(companion)                                   # the patient begins: a stretch starts
         (client,) = companion.clients
         assert client.audio == kept
+        assert relay._armed and relay._mood_held is None   # the previous stretch's note was cleared
         assert notes == [(0, live_session.mood_note("zh-TW", "sad", "face", 0.8))]   # before any of their audio
         relay.face = _face("happy", 0.8)
         await _speak(companion)                                   # they begin again, mid-stretch, smiling now

@@ -37,6 +37,12 @@ wakes 小慈 when the spotter also fires on it (it never did in 100 such synthet
 CHINESE: tool_intents, current_time, wake._CALL and a name the spotter missed (the relay's no-spotter check) read the
 strict list alone. GPT-Live's own transcript of a named utterance, the second confirm of a name SenseVoice rejected
 (live_session, in a chat only), reads the same two rules in call position (attention.gpt_live_call).
+
+USER_CALLS (7 Dec 2026, the user: "小紫, 小池 add alternate words"): in a chat with people around, SenseVoice wrote the
+user's 小慈 as 小紫 (excluded until then) and as 小池 said in one breath with a request (「小池跳舞给我看」, which the
+boundary above refused), so 小慈 stayed quiet. These two count as a call at the utterance's start whatever follows,
+except a word they begin (USER_CALL_NOT: 小池塘, 小池子, 小紫色), still only after the spotter heard 小慈 (SOUND_CALL,
+the same readers). The goodbye rule (conversation.wants_to_end) reads every name here as her name too.
 """
 
 CHINESE = ("小慈", "曉慈", "晓慈", "筱慈", "小茨", "小瓷", "日希", "瑞希", "瑞奇")
@@ -49,7 +55,15 @@ SOUND_SYLLABLES = ("疵呲跐" "慈辞辭词詞磁瓷茨雌祠糍餈鹚鷀鶿" "
                    "车車砗硨" "扯" "彻徹撤澈掣坼" "四")                           # chē chě chè; user-added sì
 LATIN_XIAO = r"x(?:iao|iau|yao)?"                                   # 'Xzi', 'Xiao次i'
 LATIN_SYLLABLE = r"(?:ts|tz|c|z)(?:ih|i|u|y)?|ch(?:ih|i|y)?|ch(?:e|eh)"
+USER_CALLS = ("小池", "小紫")   # the user's own spellings (7 Dec 2026): a call whatever follows, see above
+USER_CALL_NOT = "塘子色"        # ... except a word they begin: 小池塘, 小池子, 小紫色
 
 ZH = "|".join(CHINESE)                       # an alternation, for a regular expression
 EN = "|".join(LATIN)
 EN_WORD = rf"(?<![a-z'])(?:{EN})(?![a-z'])"  # a Latin form as a whole word (case-insensitive patterns)
+
+# Closing-only recognizer variants; only the farewell parser reads these, never wake/attention.
+FAREWELL_FORMS = ("小吃", "小陈", "小陳", "小时", "小時")
+# A short address beside an explicit goodnight may be truncated or mistranscribed.
+# This fragment is closing-only, never evidence for waking or accepting side talk.
+FAREWELL_ADDRESS = rf"(?:[{XIAO}][\u3400-\u9fff]?|{LATIN_XIAO}(?: ?(?:{LATIN_SYLLABLE}|si))?)"

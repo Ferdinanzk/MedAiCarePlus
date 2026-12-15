@@ -144,7 +144,9 @@ def test_the_spotter_has_four_tones_of_xiaoci_and_no_label_has_a_space():
     ("小吃。", False), ("小次，你在吗？", False), ("喂，小池", False), ("小辭，你在嗎", False), ("Xzi。", False),
     ("小次，你听到我的声音吗？", True), ("小吃，我跌倒了", True), ("小辞典在哪里", True), ("小吃店在哪里", True),
     # said twice (review of 17 Nov 2026): the whole call is the call, so a bare one still gets wake_ack
-    ("小次小次", False), ("小次，小次", False), ("小慈，小次", False), ("小次，小次，我跌倒了", True)])
+    ("小次小次", False), ("小次，小次", False), ("小慈，小次", False), ("小次，小次，我跌倒了", True),
+    # the user's own spellings (7 Dec 2026): a call whatever follows, so the rest is the request
+    ("小紫。", False), ("小紫小紫", False), ("小池跳舞给我看", True), ("小紫，我跌倒了", True)])
 def test_a_request_is_what_comes_with_the_name_beyond_the_call(text, asked):
     assert wake.has_request(text) is asked
 
@@ -453,6 +455,38 @@ def test_the_wake_route_checks_in_order_and_names_each_refusal(w, monkeypatch):
     response = w.post()
     assert response.status_code == 200 and response.json() == {"task_id": WAKE_TASK}
     assert len(wake.limiter._tries[7]) == 3                             # the earlier wake, the sound-alike, this one
+
+
+def _pat(w, request_id=None):
+    query = "/api/device/wake?language=zh-TW&touch=true" + (f"&request_id={request_id}" if request_id else "")
+    return w.client.post(query, content=b"", headers={"Content-Type": "application/octet-stream"})
+
+
+def test_a_pat_on_the_head_wakes_without_a_word_under_the_same_rules(w, caplog):
+    """12 Dec 2026, the user's choice for Kebbi: nothing is said, so nothing is transcribed and no name is checked."""
+    w.conn.muted = True
+    _refused(_pat(w), 409, "mic_muted")
+    w.conn.muted, w.conn.switch = False, False
+    _refused(_pat(w), 409, "wake_off")
+    w.conn.switch, w.conn.open_tasks = True, [True]
+    _refused(_pat(w), 409, "busy")
+    w.conn.open_tasks = [False]
+    w.consent = {key: value for key, value in CHECKIN.items() if key != "safety_alerts"}
+    _refused(_pat(w), 403, "checkin_consent_required")
+    w.consent = dict(CHECKIN)
+    request_id = str(uuid.uuid4())
+    with caplog.at_level("INFO", logger="app.services.wake"):
+        answer = _pat(w, request_id)
+    assert answer.status_code == 200 and answer.json() == {"task_id": WAKE_TASK}
+    assert w.enqueued[-1]["detail"] == {"wake": True, "wake_request_id": request_id}
+    assert w.models.heard == [] and wake.take(WAKE_TASK, 7) is None
+    assert "woke (word touch" in caplog.text
+    assert _pat(w, request_id).json() == answer.json()                   # a retry: the same task
+    _refused(_pat(w), 429, "wake_rate_limited")                          # and one wake per 30 s, as for the name
+
+
+def test_without_touch_an_empty_body_is_still_refused(w):
+    _refused(w.post(body=b""), 422, "audio_too_short")
 
 
 @pytest.mark.parametrize("text", ["小慈。", "小吃。", "小次。", "小四。", "喂，小四，你在嗎？", "小四小四。"])
@@ -835,7 +869,8 @@ def woke(gated, monkeypatch):
     return gated
 
 
-async def _start(w):
+async def _start(w, tools: bool = False):
+    """`tools`: the agent's tools on (with config.LIVE_TOOLS), through a fake agent client from the world's factory."""
     def seen(u_id):
         w.seen_asked.append(u_id)
         return w.seen
@@ -846,9 +881,12 @@ async def _start(w):
     async def wake_on(u_id):
         return w.wake_switch
 
+    def agent(api_key, model_id, voice, text, rate, registry, language):
+        return w.factory(api_key, model_id, voice, text, rate=rate)
+
     relay = live_session.LiveRelay(w.robot, dict(DEVICE), client_factory=w.factory, clock=w.clock, seen=seen,
                                    sleep=w.sleep, attention_on=attention_on, look=lambda u_id, now: w.look,
-                                   listener=lambda: w.side, wake_on=wake_on)
+                                   listener=lambda: w.side, wake_on=wake_on, agent_factory=agent if tools else None)
     running = asyncio.create_task(relay.run())
     w.robot.inbox.put_nowait(dict(START))
     for _ in range(20):          # _open_attention starts the listener in a thread
@@ -881,6 +919,62 @@ def test_a_wake_chat_opens_with_ack_and_starts_at_once_from_the_words_said_with_
         assert NOT_SEEN not in woke.robot.json()
         await _end(woke, running)
         assert woke.db.chat()["live"]["wake"] == {"case": "idle", "verified_at_seconds": None}
+
+    asyncio.run(scenario())
+
+
+def test_a_wake_robots_startup_backlog_never_drops_the_words_said_with_the_name(woke, caplog):
+    """7 Dec 2026: the robot (app 0.18.25 on) sends everything it heard between its wake and ready at once. That burst
+    ran 2.4-7.1 s ahead of the clock in 6 of 7 wake chats, the faster-than-real-time check dropped the kept audio,
+    and 「小慈，你會跳舞嗎」 went unanswered until it was said again. A wake chat's first stretch allows for it."""
+    async def scenario():
+        words = [_pcm(level, 100) for level in range(1, 21)]           # 「小慈，你會跳舞嗎」: 2 s the server kept
+        wake.keep(TASK_ID, 7, b"".join(words), "小慈，你會跳舞嗎")
+        woke.start_gate = asyncio.Event()                                 # GPT-Live takes 2 s to start
+        relay, running = await _start(woke)
+        for level in range(1, 71):                                        # 7 s heard before ready, sent at once
+            woke.robot.inbox.put_nowait(_pcm(2000 + level, 100))
+        await _settle()
+        woke.clock.now += 2.0
+        with caplog.at_level(logging.WARNING, logger="app.services.live_session"):
+            woke.start_gate.set()
+            await relay._starting
+            await _settle()
+        (client,) = woke.clients
+        assert client.audio[:20] == words                                # the request said with the name goes first
+        assert not any("faster than real time" in record.getMessage() for record in caplog.records)
+        assert relay._kept_allowance == live_session.WAKE_BACKLOG_SECONDS == wake.MAX_SECONDS
+        await _end(woke, running)
+
+    asyncio.run(scenario())
+
+
+def test_a_dance_asked_for_with_the_name_starts_before_gpt_live_and_its_own_call_shares_it(woke, monkeypatch):
+    """7 Dec 2026: 「小慈，你會跳舞嗎？」 called while 小慈 rested took about 25 s to a dance, 3.5 s of it GPT-Live hearing
+    the kept words and deciding. The server already has their transcript: the dance runs as the wake chat runs, before
+    GPT-Live has started, and GPT-Live's own dance call for those words (its transcript opens their patient turn)
+    shares that run instead of starting a second dance."""
+    from app import config
+    from app.services import agent_bridge
+    from app.services.tool_registry import ToolRegistry
+    from tests.test_live_tool_backstop import Backend, Link
+
+    monkeypatch.setattr(config, "LIVE_TOOLS", True)
+    link = Link()
+    monkeypatch.setattr(agent_bridge, "make_registry", lambda relay: ToolRegistry(link, Backend()))
+
+    async def scenario():
+        wake.keep(TASK_ID, 7, b"".join(_pcm(level, 100) for level in range(1, 21)), "小慈，你會跳舞嗎")
+        woke.start_gate = asyncio.Event()                                # GPT-Live has not started yet
+        relay, running = await _start(woke, tools=True)
+        await _settle()
+        assert link.dances == [(None, 2)] and relay._phase == "starting"   # danced before GPT-Live started
+        woke.start_gate.set()
+        await relay._starting
+        await _live(woke, _said("小慈你會跳舞嗎"))                        # GPT-Live hears the kept words
+        await relay.tools.execute("dance", {"dance": None, "repeat": None})   # ... and asks for the dance itself
+        assert link.dances == [(None, 2)]                                # one dance, not two
+        await _end(woke, running)
 
     asyncio.run(scenario())
 

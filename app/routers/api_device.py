@@ -22,8 +22,8 @@ from app.database import get_pool
 from app.routers.api_monitor import EndPayload, LandmarkPayload, get_session
 from app.services import (affect, after_chat, ai_settings, consent_service, conversation, dose_emotion, dose_report,
                           dose_safety, dose_status, dose_video, family_call, live_session, memory, outbox, reachy_tasks,
-                          reminders, robot_control, robot_log, robot_timings, schedule, side_talk, voice_emotion,
-                          visits, voice_lines, wake)
+                          reminders, robot_control, robot_log, robot_timings, schedule, side_talk, tool_intents,
+                          visits, voice_emotion, voice_lines, wake)
 from app.services.device_auth import get_device, get_device_for_heartbeat, get_device_ws
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services.intake_detection import SessionEnded
@@ -600,7 +600,7 @@ async def _wake_medicine(conn, u_id: int, rid: str | None) -> str | None:
 @router.post("/wake")
 async def wake_call(request: Request, language: Literal["zh-TW", "en"] = Query("zh-TW"),
                     word: str | None = Query(None, max_length=40), request_id: uuid.UUID | None = Query(None),
-                    device: dict = Depends(get_device)):
+                    touch: bool = Query(False), device: dict = Depends(get_device)):
     """The robot heard its name while idle (services/wake.py, case idle): the utterance (raw PCM16 mono 16 kHz,
     application/octet-stream, wake.MIN_SECONDS to wake.MAX_SECONDS, an even number of bytes), the spotter's `word`, the
     robot's `language` and a `request_id` (a retried request gets the same answer). In order:
@@ -615,7 +615,9 @@ async def wake_call(request: Request, language: Literal["zh-TW", "en"] = Query("
     task (reason checkin, no doses, detail wake.detail with the keyword screen's risk of the words, expiring after
     wake.TASK_SECONDS), which the robot's long poll leases at once; the utterance and its transcript are kept for its
     chat when they held a request or a risk (wake.keep). 200 {task_id}. One INFO line per request (wake.note); the
-    audio and the words are never stored, logged or sent to any cloud model by this route."""
+    audio and the words are never stored, logged or sent to any cloud model by this route.
+    `touch`: somebody patted the robot's head instead (wake.TOUCHED). The body is empty and no name is checked;
+    every consent, switch, limit and the medicine-first rule stay the same."""
     u_id = device["u_id"]
     rid = str(request_id) if request_id is not None else None
     key = (u_id, rid) if rid is not None else None
@@ -624,13 +626,13 @@ async def wake_call(request: Request, language: Literal["zh-TW", "en"] = Query("
     if key is not None:
         _wake_requests[key] = asyncio.Event()
     try:
-        return await _answer_wake(request, word, rid, device)
+        return await _answer_wake(request, wake.TOUCH_WORD if touch else word, rid, device, touch)
     finally:
         if key is not None:
             _wake_requests.pop(key).set()
 
 
-async def _answer_wake(request: Request, word: str | None, rid: str | None, device: dict) -> dict:
+async def _answer_wake(request: Request, word: str | None, rid: str | None, device: dict, touch: bool) -> dict:
     """wake_call's checks and its task (wake_call's docstring)."""
     u_id = device["u_id"]
     seconds = None
@@ -639,11 +641,11 @@ async def _answer_wake(request: Request, word: str | None, rid: str | None, devi
             raise _WakeRefused(404, "wake_unavailable")
         if not reachy_tasks.checkin_allowed(await consent_service.get_state(u_id)):
             raise _WakeRefused(403, "checkin_consent_required")
-        audio = await _audio_at_most(request, wake.MAX_BYTES)
+        audio = b"" if touch else await _audio_at_most(request, wake.MAX_BYTES)
         if audio is None:
             raise _WakeRefused(413, "audio_too_long")
         seconds = len(audio) / 2 / wake.RATE
-        if len(audio) < wake.MIN_BYTES:
+        if len(audio) < wake.MIN_BYTES and not touch:
             raise _WakeRefused(422, "audio_too_short")
         if len(audio) % 2:
             raise _WakeRefused(422, "audio_not_pcm16")
@@ -674,7 +676,7 @@ async def _answer_wake(request: Request, word: str | None, rid: str | None, devi
             raise _WakeRefused(429, "wake_rate_limited", {"Retry-After": str(max(1, int(wait + 0.999)))})
         wake.limiter.record(u_id, False)   # counted now, with no await since the check: requests at once count each
         try:
-            heard = await wake.confirm(audio, models, word)
+            heard = dict(wake.TOUCHED) if touch else await wake.confirm(audio, models, word)
         except Exception as exc:   # the recognizer failed: logged (its type only), counted, and no wake
             log.warning("wake call for patient %s: the name check failed (%s)", u_id, type(exc).__name__)
             raise _WakeRefused(503, "wake_check_failed") from None
@@ -826,6 +828,14 @@ def _dose_lookup(u_id: int, conversation_id: str):
                 return await dose_status.for_conversation(conn, u_id, conversation_id)
         return await asyncio.wait_for(run(), DOSE_LOOKUP_TIMEOUT)
     return lookup
+
+
+async def _pill_look(conn, u_id: int, conversation_id: str, language: str) -> str:
+    """The answer to "what does it look like" during a dose's watch, for the visit's doses still to take."""
+    task_id = await conn.fetchval(dose_status.CONVERSATION_TASK_SQL, conversation_id, u_id)
+    ids = await conn.fetchval(dose_status.TASK_SQL, str(task_id), u_id) or []
+    doses = await reachy_tasks.visit_doses(conn, u_id, ids)
+    return conversation.pill_look([dose for dose in doses if dose["intake_stats"] in dose_status.OPEN], language)
 
 
 async def _open_dose_status(u_id: int, conversation_id: str, turn_id: int, language: str, opening: str) -> None:
@@ -1143,6 +1153,13 @@ async def _answer_turn(conversation_id: str, payload: ConversationTurnPayload, d
             except Exception:
                 log.exception("conversation %s: the memory block failed; replying without it", cid)
                 block = ""
+        look = ""
+        if row["watch"] and tool_intents.asks_pill_look(text):
+            try:
+                async with conn.transaction():   # a savepoint, as for the memory block
+                    look = await _pill_look(conn, device["u_id"], cid, language)
+            except Exception:
+                log.exception("conversation %s: the pill's look could not be read; the model replies", cid)
         dose = None
         if not (keyword or row["risk_flag"] or closing):
             record = None
@@ -1178,7 +1195,7 @@ async def _answer_turn(conversation_id: str, payload: ConversationTurnPayload, d
         classifying = asyncio.create_task(conversation.classify_risk(history, language))
         mood = (live_session.mood_note(language, emotion["label"], emotion["source"], emotion["confidence"])
                 if emotion["label"] in affect.AFFECTS else "")
-        replying = (None if closing else asyncio.create_task(
+        replying = (None if closing or look else asyncio.create_task(
             conversation.reply_with_metrics(history, language, block, dose=dose, mood=mood, watch=row["watch"])))
         kind, check = await classifying
         risk, end, source = kind is not None, True, "model" if kind else "none"
@@ -1191,8 +1208,10 @@ async def _answer_turn(conversation_id: str, payload: ConversationTurnPayload, d
                 await conversation.alert_family(conn, device["u_id"], cid,
                                                 conversation.safety_alert_text(device["name"], text, kind),
                                                 str(turn_id))
-        elif replying is None:
+        elif closing:
             reply = conversation.CLOSING[language]
+        elif look:
+            reply, end = look, False
         else:
             (reply, llm), end = await replying, False
     server = {"received_to_reply_ms": _ms_since(received), "consent_ms": consent_ms, "screen_ms": screen_ms,

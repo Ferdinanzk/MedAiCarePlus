@@ -260,21 +260,28 @@ def test_without_the_clips_nothing_is_said_and_nothing_is_removed(tmp_path):
 
 def test_a_failing_phrase_costs_nothing_but_a_log_line(tmp_path, caplog):
     voice, mic, vad, clock, said = acknowledged_listener(tmp_path, ["今天天气怎么样？"])
+    finished = threading.Event()
+
+    def run_phrase(task):
+        task()
+        finished.set()
 
     def broken():
         said.append("tried")
         raise OSError("speaker gone")
 
-    voice.think_aloud = broken
+    voice.think_aloud, voice._spawn = broken, run_phrase
     voice.start()
     try:
         voice.set_active(True, mode="chat")
         hear(voice, mic, vad, clock, 100.0, 1)
+        assert wait_for(lambda: voice.heard_pause() is not None)
         voice.note_ack(0.34)
         assert take_when_ready(voice)[0] == "今天天气怎么样？"
         clock[0] += THINK_AFTER_SECONDS
-        assert wait_for(lambda: said == ["tried"])
-        time.sleep(0.05)
+        # Starting the phrase doesn't mean its exception has been logged yet.
+        assert finished.wait(timeout=2.0), "thinking phrase task did not finish"
+        assert said == ["tried"]
         assert "thinking phrase failed" in caplog.text
     finally:
         voice.stop()

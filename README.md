@@ -20,7 +20,7 @@ Invoke-RestMethod http://localhost:8080/health
 
 Open **http://localhost:8080** on this PC. Docker publishes the web app on host port 8080 by default, which leaves host port 8000 free for the Reachy Mini daemon; inside its container the app still listens on port 8000. To publish another host port, set `WEB_PORT` in `.env` and update `MEDCARE_FRONTEND_URL` to the matching browser origin.
 
-The app and its PostgreSQL database run in the `medcareai2` Compose project. The first build can take several minutes. On a fresh copy, copy `.env.example` to `.env` and replace `SECRET_KEY` with a random value before starting. All models are in the repository; only `.env`, enrolled face photos and backups are not.
+The app and its PostgreSQL database run in the `medcareai2` Compose project. The first build can take several minutes. On a fresh copy, copy `.env.example` to `.env` and replace `SECRET_KEY` with a random value before starting. The models are in the repository (the face models in Git LFS: run `git lfs install` before cloning), except the speech models: run `python scripts/fetch_voice_models.py` before the first build, or 小慈's name does not wake her. `.env`, enrolled face photos and backups are never in the repository.
 
 The Compose services use `Asia/Taipei` as their local timezone. Database data is preserved when the services are rebuilt.
 

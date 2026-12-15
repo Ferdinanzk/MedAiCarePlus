@@ -1,8 +1,9 @@
+import { isoDate } from '../lib/scan';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { getFaceAuthHeaders } from '../lib/face-auth';
-import { blockLabel, blockOf } from '../lib/doses';
+import { clockTime, blockLabel, blockOf } from '../lib/doses';
 import { useNow } from '../hooks/useNow';
 import { useOverdoseProtection } from '../hooks/useOverdoseProtection';
 import { Pill, CalendarDays, CheckCircle2 } from 'lucide-react';
@@ -43,19 +44,12 @@ function getAuthHeaders(): Record<string, string> {
   return getFaceAuthHeaders();
 }
 
-function getLocalDateString(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
-
 export default function Schedule() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [selectedDate, setSelectedDate] = useState(() => getLocalDateString(new Date()));
+  const [selectedDate, setSelectedDate] = useState(() => isoDate(new Date()));
   const now = useNow();
   const protection = useOverdoseProtection();
 
@@ -106,7 +100,7 @@ export default function Schedule() {
     const d = new Date();
     d.setDate(d.getDate() + i);
     return {
-      date: getLocalDateString(d),
+      date: isoDate(d),
       label: i === 0 ? t('schedule.today') : d.toLocaleDateString(i18n.language === 'zh-TW' ? 'zh-TW' : 'en', { weekday: 'short' }),
       dayNum: d.getDate(),
     };
@@ -161,7 +155,7 @@ export default function Schedule() {
               {/* Time Column */}
               <div className="flex flex-col items-center min-w-[60px]">
                 <span className="text-lg font-bold text-[#0057B8]">
-                  {new Date(s.scheduled_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  {clockTime(s.scheduled_time)}
                 </span>
                 <span className="text-base text-gray-500">{s.slot_label}</span>
               </div>

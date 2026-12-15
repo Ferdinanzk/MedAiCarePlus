@@ -28,7 +28,7 @@ EMOTION_MODEL_PATH = Path(os.getenv(
 # Optional: without the file the mood note reads the words and the face only.
 VOICE_EMOTION_MODEL_PATH = Path(os.getenv(
     "VOICE_EMOTION_MODEL_PATH",
-    str(_HERE / "models" / "voice_emotion" / "model.onnx")
+    str(_HERE / "models" / "voice_emotion" / "ser_ecapa_v3.onnx")
 ))
 
 # MediaPipe face/hand/pose landmark models as ONNX, for camera frames the Reachy streams to the server.
@@ -98,6 +98,10 @@ FACE_LOGIN_FRAMES      = max(1, int(os.getenv("FACE_LOGIN_FRAMES", "5")))
 FACE_LOGIN_MIN_MATCHES = min(FACE_LOGIN_FRAMES, max(1, int(os.getenv("FACE_LOGIN_MIN_MATCHES", "3"))))
 # Lower-cased and trimmed; services.face_login.blocks_liveness / liveness_mode_problem say what a value means.
 FACE_LIVENESS_MODE     = os.getenv("FACE_LIVENESS_MODE", "log").strip().lower()
+# Demo booth, 9 Dec 2026 (the owner's choice): a robot camera session verifies the patient on any match, however many
+# faces are in view (monitor_service.vision: no 4-face limit, the closest of several patient matches, the check-in's
+# size rule instead of the MediaPipe gate). Off by default; on only through .env for the demo.
+ROBOT_CROWD_MATCH      = os.getenv("ROBOT_CROWD_MATCH", "").strip().lower() in ("1", "true", "yes")
 # Passive liveness model (services/liveness_service.py): MiniFASNetV2 of Silent-Face-Anti-Spoofing, models/liveness/
 # SOURCE.md. Its score is the probability the face is real. The source publishes no probability threshold: it calls a
 # face real when "real" is the most likely of its 3 classes (argmax). 0.5 is the lowest threshold that always means

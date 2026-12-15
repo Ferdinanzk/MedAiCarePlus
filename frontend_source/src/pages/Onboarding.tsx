@@ -2,7 +2,8 @@ import { useState, useRef, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { aiApi } from '../lib/ai-api';
-import { getFaceAuthHeaders, faceLogout } from '../lib/face-auth';
+import { getFaceAuthHeaders, getFaceSession, faceLogout } from '../lib/face-auth';
+import { LINE_BOT_QR } from '../lib/line-bot';
 import {
   Camera,
   Users,
@@ -416,8 +417,8 @@ export default function Onboarding() {
   const handleEnroll = async (photos: string[]) => {
     setEnrolling(true);
     setFaceError('');
-    const faceSession = JSON.parse(localStorage.getItem('face_auth_user') || '{}');
-    const faceLabel = faceSession.name || 'user';
+    const faceSession = getFaceSession();
+    const faceLabel = faceSession?.name || 'user';
     const files = photos.map((p, i) => dataUrlToFile(p, `face-${i}.jpg`));
     try {
       const result = await aiApi.enrollFace(faceLabel, files);
@@ -713,7 +714,7 @@ export default function Onboarding() {
                   1. Scan this QR code with your LINE to add the bot:
                 </p>
                 <img
-                  src="/line-bot-qr.png"
+                  src={LINE_BOT_QR}
                   alt="LINE Bot QR Code"
                   className="w-44 h-44 mx-auto rounded-xl border border-[#dce9ff] shadow-sm"
                 />

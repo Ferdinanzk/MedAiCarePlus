@@ -688,7 +688,9 @@ def test_family_hears_when_robot_reports_retry_limit(monkeypatch, tmp_path):
 
 
 
-def test_pill_watch_text_chat_starts_silently_and_ends(monkeypatch, tmp_path):
+@pytest.mark.parametrize("goodbye", ["我累了，下次再聊", "xiao晚安", "小次晚安",
+                                     "that's all, 小慈晚安", "that’s all, 小次晚安"])
+def test_pill_watch_text_chat_starts_silently_and_ends(monkeypatch, tmp_path, goodbye):
     """The new robot's watch request uses the existing authenticated text-chat routes."""
     from app.services import conversation
 
@@ -714,7 +716,7 @@ def test_pill_watch_text_chat_starts_silently_and_ends(monkeypatch, tmp_path):
                 assert await conn.fetchval(
                     "SELECT count(*) FROM conversation_turn WHERE conversation_id=$1::uuid", cid) == 0
             assert calls == []
-            answer = await flow.client.conversation_turn(cid, "我累了，下次再聊")
+            answer = await flow.client.conversation_turn(cid, goodbye)
             assert answer["end"] and not answer["risk"]
             await flow.client.conversation_end(cid, "goodbye")
             async with flow.pool.acquire() as conn:
@@ -757,8 +759,9 @@ def test_patient_talks_during_the_pill_watch_and_gets_a_short_reply(monkeypatch,
 
 
 
-def test_live_pause_drops_unheard_reply_and_stores_cut_turn(monkeypatch, tmp_path):
-    """A robot-started conversation keeps the dropped live reply out of playback and marks its stored turn."""
+@pytest.mark.parametrize("safety_hold", [True, False])
+def test_live_pause_preserves_reply_then_barge_in_stores_cut_turn(monkeypatch, tmp_path, safety_hold):
+    """A robot-started conversation preserves a held reply, plays it, then marks an accepted cut."""
     from app.services import live_session
     from tests.test_live_relay_chat import FakeRobot as LiveRobot, _pcm
 
@@ -777,26 +780,45 @@ def test_live_pause_drops_unheard_reply_and_stores_cut_turn(monkeypatch, tmp_pat
             relay._patient = live_session._Group(first=now[0], last=now[0], text="Let me tell you")
             relay._reachy = live_session._Group(first=now[0], last=now[0], text="Go ahead.")
 
-            async def no_face(*args):
+            async def no_face(*args, **kwargs):
                 pass
 
             monkeypatch.setattr(relay, "_mood_from_face", no_face)
             monkeypatch.setattr(relay, "_judge_later", lambda *args: None)
             monkeypatch.setattr(config, "LIVE_ENERGY_GATE", "shadow")
-            monkeypatch.setattr(live_session.live_reply_hold, "_hold", True)
+            monkeypatch.setattr(live_session.live_reply_hold, "_hold", safety_hold)
+            relay._features = {"barge_in"}
+            await relay._on_speech()
             await relay._on_audio(_pcm(3000))
             patient = relay._patient
-            now[0] += 0.4
+            if safety_hold:
+                now[0] += 0.4
+                await relay._on_speech()
+                await relay._on_audio(_pcm(3000))   # the rest of the premature reply
+                assert robot.audio() == [] and relay._patient is patient
+                assert not relay._segment.dropped and relay._segment.queue
+                now[0] += live_session.HOLD_SECONDS
+                # Becoming eligible is not a played reply: a fresh onset while another
+                # robot message holds the connection must preserve every queued frame.
+                await relay._send_lock.acquire()
+                draining = asyncio.create_task(relay._drain(relay._segment))
+                await asyncio.sleep(0)
+                assert relay._segment.released_at is None
+                await relay._on_speech()
+                relay._send_lock.release()
+                await draining
+            # It never waits for quiet (13 Dec 2026), and without the safety hold it plays at once.
+            assert robot.audio() == [_pcm(3000)] * (2 if safety_hold else 1)
+            assert not robot.json("flush") and not relay._segment.interrupted
             await relay._on_speech()
-            await relay._on_audio(_pcm(3000))   # the rest of the premature reply
-            assert robot.audio() == [] and relay._patient is patient and relay._armed
+            assert robot.json("flush")[-1]["reason"] == "barge_in"
             await relay._store_groups()
             async with flow.pool.acquire() as conn:
                 stored = await conn.fetchval(
                     "SELECT metrics FROM conversation_turn WHERE conversation_id=$1::uuid AND role='reachy'", cid)
                 stored = json.loads(stored) if isinstance(stored, str) else stored
-                assert stored["live"]["cut"] and stored["live"]["suppressed"]
-            assert relay._live_summary(None)["held_dropped"] == 1
+                assert stored["live"]["cut"] and not stored["live"].get("suppressed")
+            assert "held_dropped" not in relay._live_summary(None)
             await flow.client.conversation_end(cid, "stopped")
 
     asyncio.run(scenario())

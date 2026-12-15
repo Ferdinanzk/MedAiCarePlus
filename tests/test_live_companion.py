@@ -174,6 +174,21 @@ def _instructions(block=""):
 # ── the start: paused, with the opening for the robot to say ───────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("advertised", [True, False])
+def test_barge_in_ready_requires_the_robots_capability(companion, monkeypatch, advertised):
+    from app.services.live_barge_in import FEATURE
+
+    async def scenario():
+        monkeypatch.setitem(START, "features", [FEATURE] if advertised else [])
+        relay, running = await _start(companion)
+        ready = companion.robot.json("ready")[0]
+        assert ready.get(FEATURE) is True if advertised else FEATURE not in ready
+        companion.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
+        await _over(companion, running)
+
+    asyncio.run(scenario())
+
+
 def test_a_companion_start_is_paused_and_the_robot_says_the_opening(companion):
     async def scenario():
         relay, running = await _start(companion)

@@ -11,7 +11,7 @@ export type Slot = TimeSlot | MealSlot;
 export const TIME_SLOTS: TimeSlot[] = ['morning', 'noon', 'night', 'bedtime'];
 export const MEAL_SLOTS: MealSlot[] = ['before_meals', 'after_meals'];
 export const SLOTS: Slot[] = [...TIME_SLOTS, ...MEAL_SLOTS];
-/** The medication API's limit on dose times a day (app/services/schedule.py MAX_TIMES_PER_DAY). */
+/** The most dose times a day taken from a scanned paper; a medicine typed in by hand may have more (Medications.tsx). */
 export const MAX_TIMES = 8;
 // Same as the server's ocr_parsing.slots_for_count: 1 morning, 2 + night, 3 + noon, 4 + bedtime, then these.
 const COUNT_SLOTS: Record<number, TimeSlot[]> = {

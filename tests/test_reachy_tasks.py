@@ -21,7 +21,7 @@ import dose_facts  # noqa: E402
 
 from app import config  # noqa: E402
 from app.jobs import missed_dose_job, reachy_task_job  # noqa: E402
-from app.services import ai_settings, consent_service, dose_safety, line_pause, outbox, reachy_tasks, schedule  # noqa: E402
+from app.services import ai_settings, consent_service, dose_safety, line_pause, outbox, reachy_tasks, reminder_settings, schedule  # noqa: E402
 
 T0 = datetime(2026, 9, 30, 0, 0, tzinfo=timezone.utc)          # 08:00 in Taipei
 OPEN = ("queued", "leased", "searching", "in_progress")
@@ -1215,6 +1215,28 @@ def _run_at(monkeypatch, moment, rows, last_run=_A_MINUTE_BEFORE, held_now=(), t
     _capture_line_queue(monkeypatch, line)
     run(missed_dose_job.check_missed_doses())
     return calls, sent, family, conn
+
+
+AT_0709 = datetime(2026, 12, 13, 23, 9, tzinfo=timezone.utc)            # 07:09 in Taipei, in the 07:05 slot
+
+
+@pytest.mark.parametrize("before, seconds, comes", [
+    (0, -90, False), (0, -30, True), (0, 0, True),
+    (0, 90, True),                                  # the runs in the dose's own minute did not happen
+    (5, -330, False), (5, -270, True),              # 5 minutes before 07:09, not before the slot's 07:05
+    (reminder_settings.REMIND_BEFORE_OFF, -30, False), (reminder_settings.REMIND_BEFORE_OFF, 0, False),
+])
+def test_the_reminder_before_a_dose_keeps_the_time_the_patient_set(monkeypatch, before, seconds, comes):
+    rows = [{**row, "remind_before_minutes": before} for row in _reminder_rows(AT_0709)]
+    calls, sent, _, _ = _run_at(monkeypatch, AT_0709 + timedelta(seconds=seconds), rows)
+    assert calls == ([([101, 102], "upcoming")] if comes else [])
+    assert [("07:09" in text) for text in sent] == ([True] if comes else [])
+
+
+def test_a_dose_the_patient_just_started_by_hand_gets_no_on_time_reminder(monkeypatch):
+    started = AT_0709.replace(second=49, microsecond=435633)        # Take Now: the moment it was pressed
+    rows = [{**row, "remind_before_minutes": 0} for row in _reminder_rows(started)]
+    assert _run_at(monkeypatch, started + timedelta(seconds=20), rows)[:2] == ([], [])
 
 
 SLOT_20 = datetime(2026, 10, 16, 10, 5, tzinfo=timezone.utc)            # 18:05 in Taipei

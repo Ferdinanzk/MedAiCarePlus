@@ -35,7 +35,7 @@ import logging
 import time
 
 from app.database import get_pool
-from app.services import consent_service, dose_report, schedule
+from app.services import consent_service, dose_report, schedule, voice_emotion
 from app.services.emotion_service import LABELS
 
 log = logging.getLogger(__name__)
@@ -57,11 +57,11 @@ RESOLVE_FLOOR_SECONDS = 2.0
 
 # Voice and words around the dose (16 Nov 2026): one reading per listener segment, the last KEEP_SECONDS of them.
 BRANCH_CAP = 60
-# The voice is trusted for sadness only (voice_emotion.VOICE_MIN: its fear and happiness told nothing reliable on
+# The voice is trusted for sadness only (voice_emotion.VOICE_MIN: its fear and happiness are not trusted on
 # Mandarin), at the server model's measured threshold, and by its signal-to-noise ratio: none at VOICE_SNR_LOW dB or
 # below (the 8 Nov A/B: faint microphone noise read as sad at 0.8-0.98), fully from VOICE_SNR_HIGH. A reading without
 # a ratio (the robot's own voice model, an older server model) counts VOICE_UNKNOWN_WEIGHT.
-VOICE_SAD_MIN = 0.35
+VOICE_SAD_MIN = voice_emotion.VOICE_MIN["sad"]
 VOICE_SNR_LOW, VOICE_SNR_HIGH = 10.0, 20.0
 VOICE_UNKNOWN_WEIGHT = 0.5
 # The voice model's kinds (voice_emotion.KINDS) as the 7 labels; 'other' (disgust, surprise) is split between them.

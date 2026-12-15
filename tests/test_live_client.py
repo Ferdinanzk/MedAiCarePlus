@@ -470,6 +470,43 @@ def test_close_without_an_answer_returns_the_last_usage_update():
     assert rest == [LiveEvent("closed", reason="close_requested", usage_seconds=3.0)]
 
 
+@pytest.mark.parametrize("blocked_at", ["send_lock", "close_send"])
+def test_close_budget_includes_a_blocked_send(blocked_at):
+    """Backpressure must not keep a companion's shutdown waiting forever."""
+    async def run():
+        class BlockedCloseSocket(FakeSocket):
+            async def send(self, text):
+                if json.loads(text)["type"] == "session.close":
+                    await asyncio.Event().wait()
+                await super().send(text)
+
+        socket = BlockedCloseSocket(gpt_live) if blocked_at == "close_send" else BlockingSocket(gpt_live)
+        client = LiveClient(KEY, "gpt-live-1", "marin", "x", connect=connector(socket))
+        await client.start()
+        reader = client._reader
+        sender = None
+        if blocked_at == "send_lock":
+            sender = asyncio.create_task(client.send_audio(b"\x01\x00"))
+            await asyncio.wait_for(socket.entered.wait(), 1)
+        try:
+            await asyncio.wait_for(client.close(wait=0.02), 0.5)
+            assert socket.closed and reader.done()
+            assert client._socket is None and client._reader is None
+            events = [event async for event in client.events()]
+            assert [event.type for event in events] == ["started", "closed"]
+            assert await client.close() is None
+        finally:
+            if sender is not None:
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+            if not reader.done():
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+            await client._drop_socket()
+
+    asyncio.run(run())
+
+
 def test_a_moderation_cut_is_an_error_event_then_the_close_reason():
     async def run():
         socket = FakeSocket(gpt_live)

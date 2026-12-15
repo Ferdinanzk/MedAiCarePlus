@@ -388,8 +388,8 @@ class LiveClient:
                 future.set_exception(LiveError("live_closed"))
 
     async def close(self, wait: float = 2.0) -> float | None:
-        """End the session: send session.close, wait up to `wait` s for session.closed (it carries the billed
-        seconds), then close the socket. Never raises; a second call returns at once. Returns the billed seconds:
+        """End the session: allow up to `wait` s to send session.close and receive session.closed (it carries the
+        billed seconds), then close the socket. Never raises; a second call returns at once. Returns the billed seconds:
         from session.closed, else the last session.usage.updated, else None."""
         socket = self._socket
         if socket is None or self._closing:
@@ -397,9 +397,10 @@ class LiveClient:
         self._closing = True
         if not self._ended.is_set():
             try:
-                async with self._send_lock:
-                    await socket.send(json.dumps({"type": "session.close"}))
-                await asyncio.wait_for(self._ended.wait(), wait)
+                async with asyncio.timeout(wait):
+                    async with self._send_lock:
+                        await socket.send(json.dumps({"type": "session.close"}))
+                    await self._ended.wait()
             except (TimeoutError, OSError, WebSocketException):
                 pass
         self._finish("close_requested")

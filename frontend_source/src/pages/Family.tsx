@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { getFaceAuthHeaders } from '../lib/face-auth';
+import { notifyApi } from '../lib/notify-api';
+import { LINE_BOT_QR } from '../lib/line-bot';
 import DoseVideoCard from '../components/DoseVideoCard';
 import {
   Users,
@@ -197,19 +199,11 @@ export default function Family() {
 
   const generateCodeForContact = async (contactId: number, contactName: string) => {
     setGeneratingCode(contactId);
-    const headers = getAuthHeaders();
     try {
-      const resp = await fetch('/api/notify/generate-code', {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contact_id: contactId }),
-      });
-      if (resp.ok) {
-        const result = await resp.json();
-        if (result.code) {
-          setVerificationCode(result.code);
-          setCodeContactName(contactName);
-        }
+      const result = await notifyApi.generateCode(contactId);
+      if (result.code) {
+        setVerificationCode(result.code);
+        setCodeContactName(contactName);
       }
     } catch (e) {
       console.error('Failed to generate code:', e);
@@ -300,7 +294,7 @@ export default function Family() {
               <div className="p-5 space-y-4 text-center">
                 <p className="text-sm text-gray-600">Ask <strong>{codeContactName}</strong> to scan this QR code to add the LINE bot:</p>
                 <img
-                  src="/line-bot-qr.png"
+                  src={LINE_BOT_QR}
                   alt="LINE Bot QR Code"
                   className="w-44 h-44 mx-auto rounded-xl border border-gray-200 shadow-sm object-contain"
                 />
@@ -411,7 +405,7 @@ export default function Family() {
           {/* LINE Bot QR Code */}
           <div className="flex flex-col items-center gap-2 py-2">
             <img
-              src="/line-bot-qr.png"
+              src={LINE_BOT_QR}
               alt="LINE Bot QR Code"
               className="w-48 h-48 object-contain rounded-xl border border-gray-200 shadow-sm"
             />

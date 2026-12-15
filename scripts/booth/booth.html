@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小慈 示範攤位</title>
+<style>
+  :root { --ink: #1f2933; --muted: #5f6b7a; --line: #d9dee5; --bg: #f6f7f9; --ok: #1f7a4d; --bad: #b42318;
+          --accent: #2457c5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Noto Sans TC", "Microsoft JhengHei", system-ui, sans-serif; color: var(--ink);
+         background: var(--bg); font-size: 20px; line-height: 1.5; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px 24px; }
+  h1 { margin: 0; font-size: 32px; }
+  h2 { margin: 0 0 12px; font-size: 24px; }
+  small, .en { color: var(--muted); font-size: 15px; }
+  .chips { display: flex; gap: 10px; flex-wrap: wrap; }
+  .chip { padding: 4px 14px; border-radius: 999px; background: #fff; border: 1px solid var(--line); font-size: 18px; }
+  .chip.on { border-color: var(--ok); color: var(--ok); }
+  .chip.off { border-color: var(--bad); color: var(--bad); }
+  section { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+  .visitor { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; }
+  .cam { position: relative; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; background: #000; }
+  video { display: block; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  /* The photo guide: where the face goes, the step to do, the countdown */
+  .frame { position: absolute; left: 50%; top: 46%; width: 24%; aspect-ratio: 3 / 4; transform: translate(-50%, -50%);
+           border: 4px dashed rgba(255, 255, 255, .9); border-radius: 50%; pointer-events: none;
+           box-shadow: 0 0 0 999px rgba(0, 0, 0, .28); }
+  .prompt { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 14px; background: rgba(0, 0, 0, .65);
+            color: #fff; font-size: 28px; font-weight: 700; text-align: center; }
+  .prompt:empty { display: none; }
+  .count { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+           font-size: 120px; font-weight: 700; color: #fff; text-shadow: 0 2px 12px rgba(0, 0, 0, .7);
+           pointer-events: none; }
+  .guide { background: #f1f5fd; border: 1px solid #c9d7f2; border-radius: 10px; padding: 10px 14px; margin-top: 12px; }
+  .guide strong { font-size: 19px; }
+  .guide ol { margin: 6px 0 0; padding-left: 24px; font-size: 18px; }
+  label { display: block; font-weight: 600; margin-bottom: 6px; }
+  input[type=text] { width: 100%; font-size: 28px; padding: 10px 12px; border: 2px solid var(--line);
+                     border-radius: 8px; }
+  input[type=text]:focus { outline: none; border-color: var(--accent); }
+  .shots { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; min-height: 70px; }
+  .shots img { width: 100%; border-radius: 6px; transform: scaleX(-1); }
+  button { font: inherit; font-weight: 600; padding: 14px 20px; border-radius: 10px; border: 2px solid var(--accent);
+           background: #fff; color: var(--accent); cursor: pointer; width: 100%; margin-top: 10px; }
+  button.primary { background: var(--accent); color: #fff; }
+  button .en { color: inherit; opacity: .8; }
+  button:disabled { opacity: .45; cursor: default; }
+  .actions { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  .actions button { margin: 0; padding: 22px 12px; font-size: 24px; }
+  .actions button.wide { grid-column: 1 / -1; }
+  .actions button.muted { background: #fdecea; border-color: var(--bad); color: var(--bad); }
+  .family { border: 2px solid #e9b949; background: #fff8e6; }
+  .family p { margin: 0 0 12px; font-size: 22px; }
+  .dose-row { margin-bottom: 14px; }
+  .dose-row strong { display: block; font-size: 22px; margin-bottom: 8px; }
+  .history select { font: inherit; font-size: 18px; width: 100%; padding: 8px 10px; border: 2px solid var(--line);
+                    border-radius: 8px; background: #fff; }
+  .turns { max-height: 460px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 12px;
+           padding: 4px 2px; }
+  .turn { max-width: 80%; padding: 8px 12px; border-radius: 12px; font-size: 19px; }
+  .turn.patient { align-self: flex-end; background: #e8f0fe; }
+  .turn.reachy { align-self: flex-start; background: #f1f3f5; }
+  .turn .who { display: block; font-size: 14px; color: var(--muted); }
+  .empty { color: var(--muted); font-size: 17px; margin: 0; }
+  .memory .hint { color: var(--muted); font-size: 17px; margin: 0 0 12px; }
+  .mem { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; }
+  .mem-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .tag { font-size: 14px; padding: 2px 10px; border-radius: 999px; background: #eef1f5; color: var(--muted); }
+  .tag.base { background: #e6f4ec; color: var(--ok); }
+  .tag.learned { background: #fff3d6; color: #8a5a00; }
+  .mem-text { font-size: 21px; margin: 6px 0; }
+  .mem-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  button.small { width: auto; margin: 0; padding: 6px 18px; font-size: 17px; }
+  .mem textarea, .memory-add input[type=text], .memory-add select {
+    width: 100%; font: inherit; font-size: 20px; padding: 8px 10px; border: 2px solid var(--line); border-radius: 8px; }
+  .memory-row { display: grid; grid-template-columns: 140px 1fr; gap: 10px; margin-bottom: 10px; }
+  .check { display: flex; align-items: center; gap: 8px; font-weight: 400; margin: 10px 0 0; }
+  .check input { width: 22px; height: 22px; }
+  .memory-add { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 8px; }
+  .memory-add h3 { margin: 0 0 10px; font-size: 20px; }
+  /* Mark a problem: always in reach; the time is taken when the button is pressed */
+  #markOpen { position: fixed; right: 20px; bottom: 20px; width: auto; margin: 0; z-index: 10; padding: 16px 22px;
+              font-size: 22px; background: var(--bad); border-color: var(--bad); color: #fff;
+              box-shadow: 0 4px 14px rgba(0, 0, 0, .25); }
+  #markPanel { position: fixed; right: 20px; bottom: 20px; width: min(460px, calc(100vw - 40px)); z-index: 11;
+               background: #fff; border: 2px solid var(--bad); border-radius: 12px; padding: 16px;
+               box-shadow: 0 8px 28px rgba(0, 0, 0, .3); }
+  #markPanel h3 { margin: 0 0 4px; font-size: 22px; color: var(--bad); }
+  #markPanel textarea { width: 100%; font: inherit; font-size: 20px; padding: 8px 10px; border: 2px solid var(--line);
+                        border-radius: 8px; margin-top: 8px; }
+  #markPanel .row { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; }
+  #markPanel .row button { margin-top: 10px; }
+  #markList { margin: 12px 0 0; padding-left: 20px; font-size: 16px; color: var(--muted); max-height: 160px;
+              overflow-y: auto; }
+  #message { min-height: 64px; font-size: 22px; }
+  #message.ok { color: var(--ok); }
+  #message.bad { color: var(--bad); }
+  #message ul { margin: 0; padding-left: 24px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>小慈 示範攤位 <span class="en">Demo booth</span></h1>
+    <div class="chips" id="chips"><span class="chip">讀取中…</span></div>
+  </header>
+
+  <section>
+    <h2>1. 新的訪客 <span class="en">New visitor</span></h2>
+    <div class="visitor">
+      <div>
+        <div class="cam">
+          <video id="video" autoplay playsinline muted></video>
+          <div class="frame"></div>
+          <div class="count" id="count"></div>
+          <div class="prompt" id="prompt"></div>
+        </div>
+        <div class="guide">
+          <strong>拍照指引 <span class="en">Photo guide</span></strong>
+          <ol>
+            <li>一次只拍一位，後面的人請讓開</li>
+            <li>坐著拍，臉放進虛線框裡，和鏡頭距離約一個手臂</li>
+            <li>臉朝亮的地方，不要背對窗戶或燈</li>
+            <li>眼鏡、口罩：和等一下坐在小慈前面一樣</li>
+            <li>按「拍 3 張照片」後，照畫面提示：正面、頭往左一點、頭往右一點</li>
+          </ol>
+        </div>
+      </div>
+      <div>
+        <label for="name">小慈要怎麼稱呼？ <span class="en">Name 小慈 will use</span></label>
+        <input type="text" id="name" placeholder="例如：陳師姑" maxlength="20" autocomplete="off">
+        <button id="shoot">拍 3 張照片 <span class="en">Take 3 photos</span></button>
+        <div class="shots" id="shots"></div>
+        <button id="save" class="primary" disabled>完成註冊 <span class="en">Register</span></button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 和小慈互動 <span class="en">With 小慈</span></h2>
+    <div class="actions">
+      <button id="talk">和小慈聊天<br><span class="en">Talk</span></button>
+      <button id="end">結束對話<br><span class="en">End chat</span></button>
+      <button id="dose">示範吃藥<br><span class="en">Demo dose</span></button>
+      <button id="doseEnd">結束示範吃藥<br><span class="en">End demo dose</span></button>
+      <button id="mic" class="wide">關閉麥克風<br><span class="en">Mute microphone</span></button>
+    </div>
+  </section>
+
+  <section class="family" id="family" hidden>
+    <h2>家人確認 <span class="en">Family confirmation</span></h2>
+    <p>小慈在等家人確認這些藥有沒有吃：</p>
+    <div id="familyDoses"></div>
+  </section>
+
+  <section>
+    <div id="message">先輸入名字並拍照。</div>
+  </section>
+
+  <section class="history">
+    <h2>3. 對話紀錄 <span class="en">Chat history</span></h2>
+    <select id="chatList"><option value="">最新的對話（自動更新）</option></select>
+    <div class="turns" id="turns"><p class="empty">還沒有對話</p></div>
+  </section>
+
+  <section class="memory">
+    <h2>4. 小慈的記憶 <span class="en">Memories</span></h2>
+    <p class="hint">標「每位訪客」的記憶，每位新訪客都有；標「這次聊天學到」的，換下一位訪客時會清除。新增或修改後，小慈馬上就記得。</p>
+    <div id="memoryList"><p class="empty">讀取中…</p></div>
+    <div class="memory-add">
+      <h3>新增記憶 <span class="en">Add a memory</span></h3>
+      <div class="memory-row">
+        <select id="memKind"><option value="person">人物</option><option value="like">喜好</option><option value="routine">習慣</option></select>
+        <input type="text" id="memSubject" placeholder="關於（例如：兒子）" maxlength="60">
+      </div>
+      <input type="text" id="memText" placeholder="內容（例如：有一個兒子在高雄工作）" maxlength="160">
+      <label class="check"><input type="checkbox" id="memBase" checked> 每位訪客都記得 <span class="en">every visitor</span></label>
+      <button id="memAdd" class="primary">新增 <span class="en">Add</span></button>
+    </div>
+  </section>
+</main>
+
+<button id="markOpen">⚠ 標記問題 <span class="en">Mark a problem</span></button>
+<div id="markPanel" hidden>
+  <h3>標記問題 <span class="en">Mark a problem</span></h3>
+  <small id="markTime"></small>
+  <textarea id="markComment" rows="3" maxlength="500" placeholder="發生了什麼事？（例如：小慈沒有回答、聲音沙沙的、認錯人）"></textarea>
+  <div class="row">
+    <button id="markSave" class="primary">記下 <span class="en">Save</span></button>
+    <button id="markCancel">取消</button>
+  </div>
+  <ol id="markList"></ol>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+let photos = [];
+let busy = false;
+
+function show(kind, lines) {
+  const box = $("message");
+  box.className = kind;
+  box.innerHTML = Array.isArray(lines) ? "<ul>" + lines.map((l) => "<li>" + escapeHtml(l) + "</li>").join("") + "</ul>"
+                                       : escapeHtml(lines);
+}
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+}
+function setBusy(value) {
+  busy = value;
+  for (const id of ["shoot", "talk", "dose", "end", "doseEnd", "mic"]) $(id).disabled = value;
+  for (const button of $("familyDoses").querySelectorAll("button")) button.disabled = value;
+  $("save").disabled = value || photos.length !== 3 || !$("name").value.trim();
+}
+
+let pending = 0;   // requests still out: the buttons stay off until the last one is back
+async function post(path, body) {
+  pending += 1;
+  setBusy(true);
+  try {
+    const answer = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"},
+                                      body: JSON.stringify(body || {})});
+    const result = await answer.json();
+    if (result.ok) show("ok", result.done); else show("bad", result.error || "失敗");
+    return result.ok;
+  } catch (error) {
+    show("bad", "連不上攤位程式：" + error);
+    return false;
+  } finally {
+    pending -= 1;
+    setBusy(pending > 0);
+    refresh();
+  }
+}
+
+async function startCamera() {
+  try {
+    $("video").srcObject = await navigator.mediaDevices.getUserMedia(
+      {video: {width: {ideal: 1280}, height: {ideal: 720}}, audio: false});
+  } catch (error) {
+    show("bad", "打不開鏡頭：" + error);
+  }
+}
+
+function grab() {
+  const video = $("video");
+  const canvas = document.createElement("canvas");
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext("2d").drawImage(video, 0, 0);
+  return canvas.toDataURL("image/jpeg", 0.9);
+}
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+// The photo guide: one step per photo, read aloud by staff (left and right are the visitor's own)
+const READY = "請把臉放進虛線框裡";
+const STEPS = ["第 1 張：看著鏡頭", "第 2 張：頭往左轉一點點", "第 3 張：頭往右轉一點點"];
+
+$("shoot").onclick = async () => {
+  if (!$("video").videoWidth) { show("bad", "鏡頭還沒準備好"); return; }
+  setBusy(true);
+  photos = [];
+  $("shots").innerHTML = "";
+  for (const step of STEPS) {
+    $("prompt").textContent = step;
+    for (const n of [3, 2, 1]) { $("count").textContent = n; await wait(800); }
+    $("count").textContent = "📸";
+    const photo = grab();
+    photos.push(photo);
+    const img = document.createElement("img");
+    img.src = photo;
+    $("shots").appendChild(img);
+    await wait(500);
+  }
+  $("count").textContent = "";
+  $("prompt").textContent = READY;
+  setBusy(false);
+  show("", $("name").value.trim() ? "照片好了，按「完成註冊」。" : "照片好了，請輸入名字再按「完成註冊」。");
+};
+$("name").oninput = () => setBusy(busy);
+$("save").onclick = async () => {
+  show("", "註冊中…（如果上一段對話剛結束，可能要等一分鐘）");
+  if (await post("/visitor", {name: $("name").value.trim(), photos})) {
+    photos = [];
+    $("shots").innerHTML = "";
+  }
+};
+$("talk").onclick = () => post("/talk");
+$("dose").onclick = () => post("/dose");
+$("end").onclick = () => post("/end");
+$("doseEnd").onclick = () => post("/dose-end");
+// Mark a problem: the moment is the press, not the save (typing takes a while); saved beside that day's logs
+let markSeenAt = null;
+async function loadMarks() {
+  try {
+    const marks = (await (await fetch("/marks")).json()).marks || [];
+    $("markList").innerHTML = marks.slice().reverse().map((m) =>
+      `<li>${escapeHtml(m.local.slice(11))}　${escapeHtml(m.comment)}</li>`).join("") || "<li>今天還沒有標記</li>";
+  } catch (error) { /* the list is only a reminder */ }
+}
+$("markOpen").onclick = () => {
+  markSeenAt = new Date();
+  $("markTime").textContent = "時間：" + markSeenAt.toLocaleTimeString("zh-TW", {hour12: false});
+  $("markPanel").hidden = false;
+  $("markOpen").hidden = true;
+  $("markComment").focus();
+  loadMarks();
+};
+const closeMark = () => { $("markPanel").hidden = true; $("markOpen").hidden = false; $("markComment").value = ""; };
+$("markCancel").onclick = closeMark;
+$("markSave").onclick = async () => {
+  const comment = $("markComment").value.trim();
+  if (!comment) { $("markComment").focus(); return; }
+  if (await post("/mark", {comment, seen_at: markSeenAt.toISOString()})) closeMark();
+};
+
+// The microphone: the app's own switch (Reachy card); the button shows what a press does now
+let micMuted = false;
+$("mic").onclick = () => post("/mic", {muted: !micMuted});
+function showMic(muted) {
+  micMuted = muted;
+  $("mic").classList.toggle("muted", muted);
+  $("mic").innerHTML = muted ? '打開麥克風<br><span class="en">Unmute microphone</span>'
+                             : '關閉麥克風<br><span class="en">Mute microphone</span>';
+}
+$("prompt").textContent = READY;
+
+// Family's answer on the booth, one row per dose 小慈 sent to family (the dashboard's Taken / Not taken)
+$("familyDoses").onclick = (event) => {
+  const button = event.target.closest("button");
+  if (button && !busy) post("/confirm", {id: Number(button.dataset.id), answer: button.dataset.answer});
+};
+
+// Chat history: what the visitor said and what 小慈 answered
+let chatPick = "";      // "" follows the newest chat
+let shownTurns = "";
+const when = (iso) => iso ? new Date(iso).toLocaleTimeString("zh-TW", {hour: "2-digit", minute: "2-digit",
+                                                                       second: "2-digit", hour12: false}) : "";
+async function refreshChats() {
+  try {
+    const list = await (await fetch("/chats")).json();
+    if (list.error) return;
+    const options = ['<option value="">最新的對話（自動更新）</option>'].concat(list.chats.map((c) =>
+      `<option value="${escapeHtml(c.id)}">${when(c.started_at)}　${escapeHtml(c.first_words || "（還沒說話）")}` +
+      `${c.ended_at ? "" : "　● 進行中"}</option>`)).join("");
+    if ($("chatList").dataset.options !== options) {
+      $("chatList").innerHTML = options;
+      $("chatList").dataset.options = options;
+      $("chatList").value = chatPick;
+    }
+    const id = chatPick || (list.chats[0] && list.chats[0].id);
+    if (!id) return;
+    const chat = await (await fetch("/chat?id=" + encodeURIComponent(id))).json();
+    if (chat.error) return;
+    const html = chat.turns.map((t) => `<div class="turn ${t.role === "patient" ? "patient" : "reachy"}">` +
+      `<span class="who">${t.role === "patient" ? "訪客" : "小慈"}　${when(t.at)}</span>${escapeHtml(t.text || "")}</div>`
+    ).join("") || '<p class="empty">這段對話還沒有內容</p>';
+    if (html !== shownTurns) {
+      $("turns").innerHTML = html;
+      shownTurns = html;
+      $("turns").scrollTop = $("turns").scrollHeight;
+    }
+  } catch (error) { /* the next round tries again */ }
+}
+$("chatList").onchange = () => { chatPick = $("chatList").value; shownTurns = ""; refreshChats(); };
+
+// 小慈's memory: the app's memory notes, base ones kept for every visitor
+const KINDS = {person: "人物", like: "喜好", routine: "習慣", event: "事件"};
+let editing = false;    // no redraw while a note is being edited
+async function loadMemory(force) {
+  if (editing && !force) return;
+  try {
+    const result = await (await fetch("/memory")).json();
+    if (result.error) { $("memoryList").innerHTML = `<p class="empty">${escapeHtml(result.error)}</p>`; return; }
+    const off = result.enabled ? "" : '<p class="empty">記憶功能沒有開（先執行 setup）</p>';
+    $("memoryList").innerHTML = off + (result.items.map((item) =>
+      `<div class="mem" data-kind="${escapeHtml(item.kind)}" data-subject="${escapeHtml(item.subject)}" ` +
+      `data-text="${escapeHtml(item.text)}" data-base="${item.base ? 1 : ""}">` +
+      `<div class="mem-head"><span class="tag">${KINDS[item.kind] || item.kind}</span>` +
+      `<strong>${escapeHtml(item.subject.replace(/_/g, " "))}</strong>` +
+      (item.base ? '<span class="tag base">每位訪客</span>'
+                 : item.source === "chat" ? '<span class="tag learned">這次聊天學到</span>' : "") + "</div>" +
+      `<div class="mem-text">${escapeHtml(item.text)}</div>` +
+      '<div class="mem-actions">' + (item.kind === "event" ? "" : '<button class="small" data-act="edit">編輯</button>') +
+      '<button class="small" data-act="delete">刪除</button></div></div>').join("")
+      || '<p class="empty">小慈現在沒有記憶</p>');
+    editing = false;
+  } catch (error) { /* the next round tries again */ }
+}
+$("memoryList").onclick = async (event) => {
+  const button = event.target.closest("button");
+  const note = event.target.closest(".mem");
+  if (!button || !note) return;
+  const {kind, subject, text, base} = note.dataset;
+  if (button.dataset.act === "delete") {
+    if (confirm(`刪除這個記憶？\n${text}`) && await post("/memory/delete", {kind, subject})) loadMemory(true);
+  } else if (button.dataset.act === "edit") {
+    editing = true;
+    note.querySelector(".mem-text").innerHTML = `<textarea rows="2" maxlength="160">${escapeHtml(text)}</textarea>` +
+      `<label class="check"><input type="checkbox" ${base ? "checked" : ""}> 每位訪客都記得</label>`;
+    note.querySelector(".mem-actions").innerHTML =
+      '<button class="small primary" data-act="save">儲存</button><button class="small" data-act="cancel">取消</button>';
+  } else if (button.dataset.act === "save") {
+    const changed = {kind, subject, text: note.querySelector("textarea").value.trim(),
+                     base: note.querySelector("input[type=checkbox]").checked};
+    if (await post("/memory/edit", changed)) loadMemory(true);
+  } else if (button.dataset.act === "cancel") {
+    loadMemory(true);
+  }
+};
+$("memAdd").onclick = async () => {
+  const note = {kind: $("memKind").value, subject: $("memSubject").value.trim(), text: $("memText").value.trim(),
+                base: $("memBase").checked};
+  if (!note.text) { show("bad", "請寫記憶的內容"); return; }
+  if (await post("/memory/add", note)) { $("memSubject").value = ""; $("memText").value = ""; loadMemory(true); }
+};
+
+async function refresh() {
+  try {
+    const state = await (await fetch("/state")).json();
+    const chips = [];
+    if (state.error) chips.push(["off", "讀不到小慈的狀態"]);
+    else {
+      chips.push(state.online ? ["on", "小慈在線"] : ["off", "小慈離線"]);
+      if (state.chatting) chips.push(["on", "聊天中"]);
+      if (state.call_name) chips.push(["", "小慈現在叫：" + state.call_name]);
+      if (state.mic_muted) chips.push(["off", "麥克風已關閉"]);
+      showMic(!!state.mic_muted);
+      const waiting = state.waiting || [];
+      $("family").hidden = !waiting.length;
+      const rows = waiting.map((dose) => `<div class="dose-row"><strong>${escapeHtml(dose.name)}</strong>` +
+        '<div class="actions">' +
+        `<button class="primary" data-id="${Number(dose.id)}" data-answer="taken">已經吃了<br><span class="en">Taken</span></button>` +
+        `<button data-id="${Number(dose.id)}" data-answer="not_taken">還沒吃<br><span class="en">Not taken</span></button>` +
+        "</div></div>").join("");
+      if ($("familyDoses").dataset.rows !== rows) {   // redrawn only when the doses change
+        $("familyDoses").innerHTML = rows;
+        $("familyDoses").dataset.rows = rows;
+      }
+    }
+    $("chips").innerHTML = chips.map(([k, t]) => `<span class="chip ${k}">${escapeHtml(t)}</span>`).join("");
+  } catch (error) {
+    $("chips").innerHTML = '<span class="chip off">攤位程式沒有回應</span>';
+  }
+}
+startCamera();
+refresh();
+setInterval(refresh, 3000);
+refreshChats();
+setInterval(refreshChats, 4000);
+loadMemory(true);
+setInterval(loadMemory, 8000);
+</script>
+</body>
+</html>

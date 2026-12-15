@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 import requests
 
 from app import config
-from app.services import ai_crypto, ai_profile, ai_settings, ai_store, context_info, dose_status, outbox
+from app.services import ai_crypto, ai_profile, ai_settings, ai_store, context_info, dose_status, outbox, reachy_names
 from app.services.phrase_match import compile_english_phrase
 
 log = logging.getLogger(__name__)
@@ -80,14 +80,28 @@ HELPLINE = {"zh-TW": "聽起來您現在很不好受。如果有立即的危險�
             "en": "It sounds like you're going through something hard. If you are in danger, please call 119 now. "
                   "You can also call 1925, free, 24 hours. I'm letting your family know so they can check on you."}
 
-GOODBYES = ("拜拜", "掰掰", "再見", "先這樣", "不聊了", "不用了", "晚安", "下次再聊", "改天再聊", "再聊",
+GOODBYES = ("拜拜", "掰掰", "再見", "先這樣", "不聊了", "不用了", "下次再聊", "改天再聊", "再聊",
             "聊到這裡", "今天就聊到這裡", "我要去睡了", "我去睡了", "我要睡了", "我要去休息了", "我要休息了",
             "我先去休息", "你去休息吧", "我先去忙了", "我去忙了", "我要去煮飯了", "我要去洗澡了",
             "我不聊了", "我先這樣", "我先走了", "我走了", "我去睡覺了", "我要去睡覺了", "我要睡覺了",
             "bye", "bye bye", "goodbye", "good night", "that's all", "see you", "talk to you later")
 _GOODBYE_FILLERS = ("嗯", "好", "好啦", "好了", "那", "喔", "啦", "啊", "吧", "呢", "了",
-                    "囉", "唷", "哦", "喲", "耶", "欸", "ok", "okay", "小慈", "日希", "reachy")
+                    "囉", "唷", "哦", "喲", "耶", "欸", "ok", "okay")
+# Her names, as the name owner lists them (services/reachy_names.py): fillers around a closing, and what makes a
+# farewell said to her (_FAREWELLS)
+_GOODBYE_NAMES = reachy_names.CHINESE + reachy_names.LATIN + reachy_names.USER_CALLS
+_FAREWELL_NAMES = _GOODBYE_NAMES + reachy_names.FAREWELL_FORMS
 _GOODBYE_THANKS = ("謝謝", "謝謝你")
+# A farewell said to 小慈 by name ends the chat wherever it stands in the utterance (7 Dec 2026: 「小慈拜拜下次不要了」
+# and 「你回家吧 小慈晚安小慈拜拜」 kept the chat going): her name, then (fillers, spaces, punctuation) one of these;
+# or one of these first in its clause, then her name. Only words that never mean anything else after her name:
+# 不用了, 再聊 or 先這樣 there go on (「小慈不用了，陪我聊天」, 「小慈再聊一下」).
+_FAREWELLS = ("拜拜", "掰掰", "再見", "bye", "bye bye", "goodbye", "good night", "see you")
+_GOODNIGHT = "晚安"
+_GOODNIGHT_PREAMBLES = ("我累了",)
+_GOODNIGHT_RETURNS = ("我明天再來", "明天見", "明天再聊", "明天聊")
+# Apostrophes inside English words are contractions, not quoted goodnights.
+_GOODNIGHT_QUESTION_OR_QUOTE = re.compile(r'''[?？"“”‘「」『』]|(?<![a-zA-Z])['’]|['’](?![a-zA-Z])''')
 _GOODBYE_REFUSAL = "不用了"
 _GOODBYE_CLAUSES = re.compile(r"[，,。.!！?？;；、\r\n]+")
 # Written in Traditional Chinese: screen() converts what it checks to Traditional first, because the robot's
@@ -437,8 +451,21 @@ def _goodbye_key(word: str) -> str:
 
 
 _GOODBYE_PIECES = sorted({_goodbye_key(word): kind for kind, words in (
-    ("filler", _GOODBYE_FILLERS + _GOODBYE_THANKS), ("closing", GOODBYES)) for word in words}.items(),
+    ("filler", _GOODBYE_FILLERS + _GOODBYE_NAMES + _GOODBYE_THANKS), ("closing", GOODBYES)) for word in words}.items(),
     key=lambda item: -len(item[0])) + [(" ", "space")]
+# The farewell scan's pieces (_farewell_said_to_her): a closing that is no farewell (不用了, 再聊...) is other words there
+_FAREWELL_PIECES = sorted({_goodbye_key(word): kind for kind, words in (
+    ("closing", GOODBYES), ("filler", _GOODBYE_FILLERS + _GOODBYE_THANKS), ("name", _FAREWELL_NAMES),
+    ("farewell", _FAREWELLS)) for word in words}.items(), key=lambda item: -len(item[0])) + [(" ", "space")]
+# Goodnight covers the complete utterance: unknown narrative, negation or a
+# question cannot be hidden before/after a recognized name. Return phrases are
+# permitted only after the actual goodnight. Other farewells retain their rule.
+_GOODNIGHT_PIECES = sorted(_GOODBYE_PIECES + [(_GOODNIGHT, "goodnight")]
+                         + [(word, "filler") for word in _FAREWELL_NAMES]
+                         + [(word, "preamble") for word in _GOODNIGHT_PREAMBLES]
+                         + [(word, "return") for word in _GOODNIGHT_RETURNS], key=lambda item: -len(item[0]))
+_GOODNIGHT_ADDRESS = re.compile(
+    rf"{reachy_names.FAREWELL_ADDRESS}(?=$|{'|'.join(re.escape(word) for word, _ in _GOODNIGHT_PIECES)})")
 
 
 def _goodbye_piece_at(text: str, at: int, piece: str) -> bool:
@@ -474,13 +501,61 @@ def _goodbye_cover(text: str, refusal_ok: bool) -> bool:
     return closing or (refusal and not after_refusal)
 
 
+def _goodnight_cover(text: str) -> bool:
+    """A complete goodnight, optionally addressed to a garbled/truncated 小慈."""
+    if _GOODNIGHT not in text or len(text) > _GOODBYE_MAX:
+        return False
+    at, goodnight = 0, False
+    while at < len(text):
+        for piece, kind in _GOODNIGHT_PIECES:
+            if _goodbye_piece_at(text, at, piece):
+                if kind == "return" and not goodnight or kind == "preamble" and goodnight:
+                    return False
+                goodnight = goodnight or kind == "goodnight"
+                at += len(piece)
+                break
+        else:
+            address = _GOODNIGHT_ADDRESS.match(text, at)
+            if address is None or not _goodbye_piece_at(text, at, address[0]):
+                return False
+            at = address.end()
+    return goodnight
+
+
+def _farewell_said_to_her(clauses: list[str]) -> bool:
+    """A farewell said to 小慈 by name (_FAREWELLS), anywhere in the utterance's clauses (_goodbye_key each): her name,
+    then (fillers, spaces, clause breaks) a farewell; or a farewell first in its clause, then her name. One left-to-right
+    pass over the pieces, linear like _goodbye_cover."""
+    last = None   # the last piece that was no filler or space: "name", "farewell" (first in its clause) or "other"
+    for clause in clauses:
+        at, first = 0, True
+        while at < len(clause):
+            for piece, kind in _FAREWELL_PIECES:
+                if _goodbye_piece_at(clause, at, piece):
+                    at += len(piece)
+                    break
+            else:
+                kind, at = "other", at + 1
+            if kind in ("filler", "space"):
+                continue
+            if (kind, last) in (("farewell", "name"), ("name", "farewell")):
+                return True
+            last = kind if kind == "name" or (kind == "farewell" and first) else "other"
+            first = False
+    return False
+
+
 def wants_to_end(text: str) -> bool:
-    """Only a closing utterance or last clause ends chat; a bare refusal (不用了) must end the utterance."""
+    """Only a closing utterance or last clause ends chat; a bare refusal (不用了) must end the utterance. A farewell said
+    to 小慈 by name ends it wherever it stands (_farewell_said_to_her). 晚安 instead covers the complete utterance,
+    allowing a short mistranscribed address without accepting a quoted, questioned or reported goodnight."""
     clauses = [_goodbye_key(part) for part in _GOODBYE_CLAUSES.split(_traditional(text))]
     clauses = [part for part in clauses if part]
     if not clauses:
         return False
-    return _goodbye_cover(" ".join(clauses), refusal_ok=True) or _goodbye_cover(clauses[-1], refusal_ok=False)
+    return (not _GOODNIGHT_QUESTION_OR_QUOTE.search(text) and _goodnight_cover(" ".join(clauses))
+            or _goodbye_cover(" ".join(clauses), refusal_ok=True) or _goodbye_cover(clauses[-1], refusal_ok=False)
+            or _farewell_said_to_her(clauses))
 
 
 _MARKUP = re.compile(r"[*_#`>\[\]()（）【】]|[\U0001F000-\U0001FAFF☀-➿️]")
@@ -837,6 +912,26 @@ WATCH_NOTE = {
            "prescribed and to ask the doctor or pharmacist. Do not discuss effects or side effects. "
            "If they say they have finished, just offer brief encouragement."),
 }
+
+
+PILL_LOOK = {
+    "zh-TW": ("{name}的樣子是{look}。", "{name}我沒有外觀資料，請看一下藥袋。", "請跟您手上的比一比，不一樣就先不要吃。", "這顆藥"),
+    "en": ("{name} looks like this: {look}. ", "I have no description of {name}; please look at the medicine bag. ",
+           "Please compare it with the one in your hand, and do not take it if it is different.", "This medicine"),
+}
+
+
+def pill_look(doses: list, language: str) -> str:
+    """What the medicines of this visit look like, from the patient's own records and never from a model."""
+    known, unknown, compare, this_one = PILL_LOOK[language]
+    said = []
+    for dose in doses:
+        look = re.sub(r"\s*[/／]+\s*", "，" if language == "zh-TW" else ", ", dose["pill_description"] or "").strip(" ，,。.")
+        name = dose["med_name"] if len(doses) > 1 else this_one
+        said.append(known.format(name=name, look=look) if look else unknown.format(name=name))
+    if any(dose["pill_description"] for dose in doses):
+        said.append(compare)
+    return "".join(said)
 
 
 async def reply_with_metrics(history: list[dict], language: str, memory: str = "",
