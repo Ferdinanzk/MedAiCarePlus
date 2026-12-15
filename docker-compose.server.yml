@@ -1,0 +1,67 @@
+# The server's differences from docker-compose.yml (docs/SERVER.md). In the server's .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.server.yml
+#   COMPOSE_PROFILES=line
+#   DOCKER_SOCK=/run/user/<our user id>/docker.sock   our own rootless Docker, never the shared one
+services:
+  app:
+    # Built and tested by GitHub (.github/workflows/deploy.yml). To go back: MEDCARE_TAG=<commit> in .env, then up -d
+    build: !reset null
+    image: ghcr.io/ferdinanzk/medcareplus:${MEDCARE_TAG:-latest}
+    # No port at all: only the tunnel's proxy reaches the app, not even the other people on this server.
+    ports: !reset []
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+
+  # Its second name, the one this server's tunnel routes use (docs/SERVER.md); the first one still works.
+  line-webhook-proxy:
+    networks:
+      default:
+        aliases: [door-proxy]
+
+  # Updates the labelled container only (the app; never postgres), at 04:10: after the 02:30 backup and the app's own
+  # 03:30 clean-up.
+  watchtower:
+    image: nickfedor/watchtower:1.25.0
+    environment:
+      TZ: Asia/Taipei
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_SCHEDULE: "0 10 4 * * *"
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_INCLUDE_RESTARTING: "true"   # a repair also reaches an app that cannot start
+    volumes:
+      - ${DOCKER_SOCK:?set DOCKER_SOCK in .env}:/var/run/docker.sock
+      - ${HOME}/.docker/config.json:/config.json:ro   # the read-only key for ghcr.io (docker login)
+    restart: unless-stopped
+
+  # Docker restarts an app that stopped, but not one that hangs. This does: three failed health checks in a row (about two
+  # minutes), then a restart. Its own log says when.
+  restart-helper:
+    image: docker:29-cli
+    command:
+      - sh
+      - -c
+      - |
+        while sleep 20; do
+          for c in $$(docker ps -q --filter health=unhealthy --filter label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-medcareai2} --filter label=com.docker.compose.service=app); do
+            echo "$$(date '+%F %T') the app hangs: restarting it"; docker restart "$$c"
+          done
+        done
+    environment:
+      TZ: Asia/Taipei
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - ${DOCKER_SOCK:?set DOCKER_SOCK in .env}:/var/run/docker.sock
+    restart: unless-stopped
+
+  # To look at logs and restart. Reached only over SSH: ssh -L 9000:127.0.0.1:9000 <server>, then http://localhost:9000
+  portainer:
+    image: portainer/portainer-ce:lts
+    ports:
+      - "127.0.0.1:${PORTAINER_PORT:-9000}:9000"
+    volumes:
+      - ${DOCKER_SOCK:?set DOCKER_SOCK in .env}:/var/run/docker.sock
+      - portainer:/data
+    restart: unless-stopped
+
+volumes:
+  portainer:

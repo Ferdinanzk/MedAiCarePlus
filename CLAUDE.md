@@ -52,6 +52,7 @@ Small changes kept undoing other fixes, because they were built from old copies 
 - **Install with `bash scripts/install.sh server`**, or `bash scripts/install.sh robot --watching` with a person next to the robot. It installs only committed code of `live`, runs the whole medicine flow (`scripts/whole-flow-test.sh`) and every test first, refuses when one fails or a visit is running, and puts the previous version back when the new one does not start. `--check` runs the tests and installs nothing.
 - **Never** `docker compose up --build`, a hand-made image or a hand copy to the robot: they skip all of that. `scripts/rebuild-app.ps1` is only for a change of packages or models (then tag the result `medcareai2-app:base` and set `base_commit` in `install.sh`).
 - **When a step of the flow changes on purpose**, change `tests/test_whole_flow.py` in the same commit.
+- **The shared Linux server is different:** there a push to the branch `deploy` is the install, after GitHub ran the same tests (`docs/SERVER.md`).
 
 App: http://localhost:8080 · Health: http://localhost:8080/health. The host port is `WEB_PORT`, default 8080, because the Reachy Mini daemon owns 8000. The robot's device API is host port 8001, bound to `DEVICE_BIND`.
 
@@ -626,7 +627,7 @@ The Dockerfile installs `requirements.txt` and nothing else.
 - Frontend memory UI: `frontend_source/tests/reachy.spec.ts` covers the memory switch and notice, withdrawal from the switch, check-ins and the camera (with and without deleting the notes), and `MemoryPanel` on `/conversations`.
 
 ## LINE Notifications
-- **Channel:** "Care Bot" (`@331ealnq`). Its QR is `frontend_source/public/line-bot-qr.png` (committed; `.gitignore` excludes `*.png` except this one). Keys go in `.env` as `LINE_CHANNEL_ACCESS_TOKEN` and `LINE_CHANNEL_SECRET`.
+- **Channel:** 小慈 (`@387xlhde`, since 15 Dec 2026). Its QR is the file named in `frontend_source/src/lib/line-bot.ts` (committed; `.gitignore` excludes `*.png` except `line-bot-qr*.png`). A new bot: a new picture under a new name, and that one line. Keys go in `.env` as `LINE_CHANNEL_ACCESS_TOKEN` and `LINE_CHANNEL_SECRET`.
 - **Webhook:** `scripts/line-tunnel.ps1` starts the `line` compose profile:
   - `line-webhook-proxy` (nginx) forwards **only** `POST /api/notify/webhook/line` and `GET`/`HEAD` of dose-video links (`/api/media/line/<43-char token>.mp4|.jpg`, which also carries this server's link probe, see Dose videos), and returns 404 for everything else. After editing `scripts/line-webhook/nginx.conf`, reload with `docker exec medcareai2-line-webhook-proxy-1 nginx -s reload` (no tunnel restart, so the address stays). Since 19 Oct it finds the app through Docker's DNS at each request (`resolver 127.0.0.11`), so a recreated app needs no proxy reload.
   - `line-tunnel` is a Cloudflare quick tunnel to that proxy.

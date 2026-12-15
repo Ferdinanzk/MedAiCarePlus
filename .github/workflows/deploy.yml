@@ -1,0 +1,127 @@
+# A push to the branch `deploy` builds the app image and tests it in two steps. The server's Watchtower installs only
+# `latest`, at night (docker-compose.server.yml, docs/SERVER.md), and only the last job can set it.
+name: Build the server image
+
+on:
+  push:
+    branches: [deploy]
+
+concurrency:
+  group: deploy
+
+permissions: {}   # each job asks for what it needs
+
+env:
+  IMAGE: ghcr.io/ferdinanzk/medcareplus
+
+jobs:
+  # Build, run the server tests in the image, store it under the commit's own tag (nothing installs that by itself).
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The face models (Git LFS)
+        run: git lfs pull --include "models/face_recognition/**"
+
+      - name: The models that are not in git, each checked by its SHA-256
+        run: |
+          python3 scripts/fetch_voice_models.py
+          curl -fsSL --retry 3 -o models/depth/depth_anything_v2_small.onnx \
+            https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx
+          curl -fsSL --retry 3 -o models/objects/yolox_s.onnx \
+            https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx
+          sha256sum --check <<'EOF'
+          afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c  models/depth/depth_anything_v2_small.onnx
+          c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063  models/objects/yolox_s.onnx
+          EOF
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build (the web app's type check is part of it)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: The server tests, inside the image that will run, with a real PostgreSQL beside it
+        run: |
+          docker network create tests
+          docker run -d --name pg --network tests -e POSTGRES_PASSWORD=tests -e POSTGRES_DB=tests postgres:16-alpine
+          timeout 60 sh -c 'until docker exec pg psql -h 127.0.0.1 -U postgres -d tests -c "SELECT 1" >/dev/null 2>&1; do sleep 1; done'
+          docker exec -i pg psql -h 127.0.0.1 -U postgres -d tests -q -v ON_ERROR_STOP=1 < sql/init.sql
+          docker run --rm --network tests -v "$PWD:/src" -w /src -e PYTHONPATH=/src -e PYTHONDONTWRITEBYTECODE=1 \
+            -e RUN_DEMO_DB_TESTS=1 -e DATABASE_URL=postgresql://postgres:tests@pg:5432/tests "$IMAGE:$GITHUB_SHA" \
+            sh -c "pip install -q httpx pytest~=9.2 && python -m pytest tests -q -p no:cacheprovider"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Store it under the commit's tag (it stays, to go back to)
+        run: docker push "$IMAGE:$GITHUB_SHA"
+
+  # The whole medicine flow runs the robot app's code, from another repository: this job can read and never publish.
+  flow:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The robot app's code, one exact commit (0.18.44; change it when the robots get a newer app)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Pearlyjam21/medcare-reachy-bridge
+          ref: b0b56679ab5e8ef9420182897ffc4eb6312a34da
+          path: robot-app
+          persist-credentials: false
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: The whole medicine flow, server and robot app together
+        run: |
+          docker pull -q "$IMAGE:$GITHUB_SHA"
+          docker logout ghcr.io
+          APP_IMAGE="$IMAGE:$GITHUB_SHA" ROBOT_DIR="$PWD/robot-app" bash scripts/whole-flow-test.sh
+
+  # Runs no code of either repository: it only names the tested image `latest`.
+  release:
+    needs: flow
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    timeout-minutes: 10
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: The server installs this one
+        run: |
+          # A repeated run of an old commit must not bring that commit back
+          [ "$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/deploy | cut -f1)" = "$GITHUB_SHA" ] ||
+            { echo "deploy has a newer commit: latest stays as it is"; exit 1; }
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$GITHUB_SHA"

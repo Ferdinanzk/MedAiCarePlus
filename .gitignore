@@ -28,7 +28,7 @@ ollama_models/
 Thumbs.db
 *.png
 # The LINE bot's add-friend QR, shown on the Family and onboarding pages
-!frontend_source/public/line-bot-qr.png
+!frontend_source/public/line-bot-qr*.png
 
 # IDE
 .vscode/
