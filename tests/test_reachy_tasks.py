@@ -217,8 +217,8 @@ class FakeDB:
         raise AssertionError(query)
 
     async def fetchrow(self, query, *args):
-        if query == 'SELECT name, line_id FROM "user" WHERE u_id = $1':
-            return {"name": self.users.get(args[0]), "line_id": None}
+        if query == 'SELECT name, line_id, face_label FROM "user" WHERE u_id = $1':
+            return {"name": self.users.get(args[0]), "line_id": None, "face_label": None}
         if "SET status = 'leased'" in query:
             assert "FOR UPDATE SKIP LOCKED" in query
             assert "AND NOT EXISTS (SELECT 1 FROM intake i" in query
