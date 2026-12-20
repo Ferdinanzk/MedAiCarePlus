@@ -24,7 +24,7 @@ EXPORT_TABLES = (
     "notification_settings", "notification", "login_log", "monitor_event", "consent",
     "conversation", "conversation_turn", "patient_memory", "patient_memory_deleted",
     "dose_confirmation", "monitor_extra_event", "reachy_device", "reachy_task", "notification_outbox",
-    "dose_video", "dose_video_link", "dose_emotion", "line_photo_draft",
+    "dose_video", "dose_video_link", "dose_emotion", "line_photo_draft", "saved_request",
 )
 # Tables without a u_id column, read through the row that owns them.
 EXPORT_QUERIES = {
@@ -72,15 +72,19 @@ async def export_account(user: dict = Depends(get_current_user)):
                 rows = await conn.fetch(query, user["u_id"])
                 account[table] = [dict(row) for row in rows]
             # Face vectors are biometric numbers: the export says only how many there are and when they were made.
-            summary = await conn.fetchrow(
+            # old_model: the previous model's, kept but used for nothing (face_vectors).
+            vectors = {name: await conn.fetchrow(
                 "SELECT count(*) AS count, min(created_at) AS first, max(created_at) AS last "
-                "FROM face_vector WHERE u_id=$1", user["u_id"])
-    account["face_vectors"] = {
-        "count": summary["count"],
-        "first": summary["first"].isoformat() if summary["first"] else None,
-        "last": summary["last"].isoformat() if summary["last"] else None}
+                f"FROM {table} WHERE u_id=$1", user["u_id"])
+                for name, table in (("face_vectors", "arcface_vector"), ("face_vectors_old_model", "face_vector"))}
+    for name, summary in vectors.items():
+        account[name] = {
+            "count": summary["count"],
+            "first": summary["first"].isoformat() if summary["first"] else None,
+            "last": summary["last"].isoformat() if summary["last"] else None}
     if not account["user"]:
         raise HTTPException(404, "account_not_found")
+    account["user"][0]["face_enrolled"] = account["face_vectors"]["count"] > 0   # now, not "at some time"
     face_label = account["user"][0].get("face_label")
     _strip_secrets(account)
     archive = io.BytesIO()

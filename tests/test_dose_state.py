@@ -100,7 +100,8 @@ RULES = {
     "camera_saw_it": (("pending", "missed"), ("taken",)),
     "camera_undone": (("taken",), ("pending", "missed")),
     "by_hand_taken": (("pending", "missed", "skipped"), ("taken",)),
-    "by_hand_not_taken": (("pending", "missed", "skipped", "taken"), ("pending", "missed", "skipped")),
+    "by_hand_skipped": (("pending", "missed"), ("skipped",)),   # never from taken: an old page must not undo a record
+    "by_hand_not_taken": (("pending", "missed", "skipped", "taken"), ("pending", "missed")),
     "name_call": (("pending", "missed", "skipped"), ("pending",)),
     "demo_reset": (("taken", "pending_confirmation", "skipped", "missed"), ("pending",)),
 }
@@ -180,7 +181,7 @@ def test_moves_and_all_columns(reason, target, status):
                 expected["intake_stats"] = target
                 if reason == "missed":
                     expected["notify_stats"] = "sent"
-                if reason in ("camera_undone", "by_hand_not_taken", "demo_reset"):
+                if reason in ("camera_undone", "by_hand_skipped", "by_hand_not_taken", "demo_reset"):
                     expected.update(CLEARED)
                 if reason in ("camera_undone", "demo_reset"):
                     expected["emot_id"] = None

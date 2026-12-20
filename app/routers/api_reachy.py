@@ -15,7 +15,7 @@ from app.database import get_pool
 from app.dependencies import get_consented_user
 from app.jobs.missed_dose_job import _slot_key
 from app.routers import api_device
-from app.services import (after_chat, consent_service, dose_confirmation, dose_safety, live_session, memory,
+from app.services import (after_chat, consent_service, dose_confirmation, dose_safety, live_web_end, memory,
                           reachy_tasks, robot_control, schedule, visits, voice_lines)
 from app.services.device_auth import hash_token, issue_token
 from app.services.monitor_service import registry
@@ -126,6 +126,9 @@ async def _status(conn, u_id: int) -> dict:
         "SELECT COUNT(*) FROM family_contacts WHERE u_id = $1 AND verified = TRUE AND line_id IS NOT NULL "
         "AND relationship IS DISTINCT FROM 'user'", u_id)
     chat = await conn.fetchval(RUNNING_CHAT_SQL, u_id)
+    relay = api_device._live_chats.get(u_id)
+    if relay is not None and relay.web_end is not None and relay.conversation_id == str(chat):
+        chat = None   # End conversation ended it: only its last words are still being stored
     return {
         "alert_contacts": int(alert_contacts or 0),
         "demo_mode": config.REACHY_DEMO_MODE,
@@ -279,44 +282,37 @@ async def checkin_task(user: dict = Depends(get_consented_user)):
 @router.post("/checkin/end")
 async def end_checkin(payload: EndChatPayload, user: dict = Depends(get_consented_user)):
     """The Reachy card's 「結束對話」 / "End conversation" (16 Nov 2026), for when 小慈 missed the patient's goodbye:
-    the running check-in chat ends as after a goodbye, with end reason live_session.WEB_END_REASON. It records, skips
-    or aborts no dose and alerts nobody by itself; the post-chat work (summary, its risk backstop, memory) runs as after
-    any ending.
-    - The live chat (the patient's relay in api_device._live_chats): LiveRelay.end_on_web, at once; the robot says its
-      usual closing and rests. 409 chat_ending when the relay already decided how the chat ends or falls back (its
-      wrap-up still stores the last turns; a chat that falls back is then today's text chat, which a press a moment
-      later ends), 409 medicine_in_progress while a medicine step or a reminder runs in it (LiveRelay.medicine_busy),
-      409 patient_speaking while the patient may be in the middle of words the chat has not handled yet
-      (LiveRelay.patient_speaking): an ending would drop them unscreened.
-    - Today's text chat, or a live chat that fell back to it: the conversation ends here, as
+    the running check-in chat ends as after a goodbye, with end reason live_web_end.REASON, at the first press whatever
+    goes on in it (19 Dec 2026). It records, skips or aborts no dose and alerts nobody by itself; the post-chat work
+    (summary, its risk backstop, memory) runs as after any ending.
+    - The live chat (the patient's relay in api_device._live_chats): live_web_end.press. 小慈 is hushed at once, told to
+      end within live_web_end.ROBOT_END_SECONDS, says her usual closing and rests; the words said before the press are
+      screened and stored after it.
+    - Today's text chat, or a live chat just handed to it: the conversation ends here, as
       /api/device/conversations/{id}/end ends it. The robot learns it at its next turn: the patient's words are still
       screened, a risk gets the help line (api_device._turn_after_web_end), anything else 409, and the robot ends its
       chat as stopped, says its closing and rests. Until the patient speaks again (or its rest rule), it keeps
       listening: no server message reaches a text chat sooner. A turn still being answered is waited for by the
       post-chat work (after_chat.turn_running).
     409 no_chat_running when that conversation is not the patient's running chat (status chat_id): it ended meanwhile,
-    or a newer one began. The answer: {ended: true, live: whether it was the live chat}."""
+    or a newer one began. The answer: {ended: true, live: whether it was the live chat}. One INFO line per press (the
+    live chat's once it has ended, with how long that took: live_web_end)."""
     u_id, conversation_id = user["u_id"], str(payload.conversation_id)
     relay = api_device._live_chats.get(u_id)
-    if relay is not None and relay.conversation_id == conversation_id:
-        if relay.outcome is not None:
-            raise HTTPException(409, "chat_ending")
-        if relay.medicine_busy():
-            raise HTTPException(409, "medicine_in_progress")
-        if relay.patient_speaking():
-            raise HTTPException(409, "patient_speaking")
-        relay.end_on_web()   # decides the ending: nothing was awaited since the outcome was read
-        log.info("check-in chat %s of patient %s: ended on the web page (live chat)", conversation_id, u_id)
+    if relay is not None and relay.conversation_id == conversation_id and live_web_end.press(relay):
         return {"ended": True, "live": True}
     async with get_pool().acquire() as conn, conn.transaction():
         running = await conn.fetchval(RUNNING_CHAT_SQL, u_id)
-        if running is None or str(running) != conversation_id:
-            raise HTTPException(409, "no_chat_running")
-        ended = await conn.fetchval(END_CHAT_SQL, conversation_id, live_session.WEB_END_REASON)
+        ended = (await conn.fetchval(END_CHAT_SQL, conversation_id, live_web_end.REASON)
+                 if running is not None and str(running) == conversation_id else None)
+    if running is None or str(running) != conversation_id:
+        log.info("End conversation pressed on chat %s of patient %s: refused (no_chat_running: %s)", conversation_id,
+                 u_id, "it has ended" if running is None else "a newer one runs")
+        raise HTTPException(409, "no_chat_running")
     if ended is not None:   # after the commit, as /end starts it
         _in_background(after_chat.process(conversation_id, u_id))
-    log.info("check-in chat %s of patient %s: ended on the web page (text chat: the robot stops at its next turn)",
-             conversation_id, u_id)
+    log.info("End conversation pressed on chat %s of patient %s: taken (text chat), it ended at once; the robot stops "
+             "at the patient's next words", conversation_id, u_id)
     return {"ended": True, "live": False}
 
 

@@ -1,219 +1,136 @@
-import { isoDate } from '../lib/scan';
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
-import { getFaceAuthHeaders } from '../lib/face-auth';
-import { clockTime, blockLabel, blockOf } from '../lib/doses';
+import DoseBadge from '../components/DoseBadge';
+import DoseEmotionChip from '../components/DoseEmotionChip';
+import Badge from '../components/ui/Badge';
+import Button from '../components/ui/Button';
+import Card, { Panel } from '../components/ui/Card';
+import { PageTitle } from '../components/ui/Heading';
+import Icon from '../components/ui/Icon';
+import { Empty, Failed, Loading } from '../components/ui/States';
+import { DayPick } from '../components/ui/Week';
 import { useNow } from '../hooks/useNow';
 import { useOverdoseProtection } from '../hooks/useOverdoseProtection';
-import { Pill, CalendarDays, CheckCircle2 } from 'lucide-react';
-import DoseEmotionChip from '../components/DoseEmotionChip';
-import type { DoseEmotion } from '../lib/dose-emotion';
+import { useTodayDoses, type TodayMedication } from '../hooks/useTodayDoses';
+import { dayPart, dayPlan, type PlannedDose, type TimeSlot } from '../lib/day-plan';
+import { doseAmount, doseWords } from '../lib/dose-words';
+import { clockTime } from '../lib/doses';
+import { getExpiryStatus } from '../lib/expiry';
+import { PART_ICON } from '../lib/part-look';
+import { isoDate } from '../lib/scan';
+import { mealLine } from '../lib/when-words';
 
-interface ScheduleItem {
-  id: number;
-  med_id: number;
-  name: string;
-  dosage: string | null;
-  scheduled_time: string;
-  due_from: string | null;
-  expires_at?: string | null;
-  status: string;
-  slot_label: string;
-  use_before_warning: string | null;
-  emotion: DoseEmotion | null;
-}
-
-interface RawScheduleItem {
-  id?: number;
-  intk_id?: number;
-  intake_id?: number;
-  med_id?: number;
-  name?: string;
-  dosage?: string | null;
-  scheduled_time?: string;
-  due_from?: string | null;
-  expires_at?: string | null;
-  status?: string;
-  slot_label?: string;
-  use_before_warning?: string | null;
-  emotion?: DoseEmotion | null;
-}
-
-function getAuthHeaders(): Record<string, string> {
-  return getFaceAuthHeaders();
-}
-
-export default function Schedule() {
+/** One medicine of a time: how much, what became of it today, and the way to its own times. */
+function Medicine({ planned, today }: { planned: PlannedDose<TodayMedication>; today: boolean }) {
   const { t, i18n } = useTranslation();
-  const navigate = useNavigate();
-  const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [selectedDate, setSelectedDate] = useState(() => isoDate(new Date()));
-  const now = useNow();
-  const protection = useOverdoseProtection();
-
-  const handleTakeEarly = async (medId: number) => {
-    navigate(`/intake?med=${medId}`);
-  };
-
-  const fetchSchedule = useCallback(async () => {
-    setLoading(true);
-    try {
-      const headers = getAuthHeaders();
-      const response = await fetch(`/api/medications/today?date=${selectedDate}`, {
-        headers,
-      });
-      if (!response.ok) {
-        console.error('Failed to fetch schedule:', response.status);
-        setSchedules([]);
-        setLoading(false);
-        return;
-      }
-      const data = await response.json() as RawScheduleItem[];
-      const mapped = data.map((item: RawScheduleItem) => ({
-        id: item.id ?? item.intk_id ?? item.intake_id ?? 0,
-        med_id: item.med_id ?? 0,
-        name: item.name || '',
-        dosage: item.dosage ?? null,
-        scheduled_time: item.scheduled_time || '',
-        due_from: item.due_from ?? null,
-        expires_at: item.expires_at,
-        status: item.status || 'pending',
-        slot_label: item.slot_label || '',
-        use_before_warning: item.use_before_warning ?? null,
-        emotion: item.emotion ?? null,
-      }));
-      setSchedules(mapped);
-    } catch (error) {
-      console.error('Error fetching schedule:', error);
-      setSchedules([]);
-    }
-    setLoading(false);
-  }, [selectedDate]);
-
-  useEffect(() => {
-    fetchSchedule();
-  }, [selectedDate, fetchSchedule]);
-
-  const weekDays = Array.from({ length: 7 }, (_, i) => {
-    const d = new Date();
-    d.setDate(d.getDate() + i);
-    return {
-      date: isoDate(d),
-      label: i === 0 ? t('schedule.today') : d.toLocaleDateString(i18n.language === 'zh-TW' ? 'zh-TW' : 'en', { weekday: 'short' }),
-      dayNum: d.getDate(),
-    };
-  });
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-medical-600"></div>
-      </div>
-    );
-  }
-
+  const { dose, state, canStart, main } = planned;
+  const words = state === 'awaiting' ? { title: t('intake.pendingConfirmation'), help: t('today.doNotRepeat') } : doseWords(planned, t, i18n.language);
+  const expiry = getExpiryStatus(dose.expiring);
   return (
-    <div className="space-y-6">
-      <h2 className="text-lg font-semibold text-gray-900">{t('schedule.title')}</h2>
-
-      {/* Date Selector */}
-      <div className="flex gap-2 overflow-x-auto pb-2">
-        {weekDays.map((d) => (
-          <button
-            key={d.date}
-            onClick={() => setSelectedDate(d.date)}
-            className={`flex flex-col items-center justify-center min-w-[64px] h-20 rounded-xl border transition-colors ${
-              d.date === selectedDate
-                ? 'bg-medical-600 text-white border-medical-600'
-                : 'bg-white text-gray-600 border-gray-200 hover:border-medical-300'
-            }`}
-          >
-            <span className="text-base font-medium">{d.label}</span>
-            <span className="text-lg font-bold">{d.dayNum}</span>
-          </button>
-        ))}
+    <Panel white>
+      <h3 className="font-title text-title-md text-on-surface [overflow-wrap:anywhere]">{dose.name}</h3>
+      <div className="flex flex-wrap items-center justify-between gap-x-gutter-sm">
+        <p className="min-w-0 flex-[1_1_8rem] font-body text-body-md text-on-surface-variant [word-break:keep-all]">
+          {[doseAmount(dose, t), mealLine(t, dose.schedule_time, dose.dose_form ?? 'solid_oral')].filter(Boolean).join(' · ')}
+        </p>
+        <Button look="link" to="/medications" state={{ times: dose.med_id }} end="chevron_right" aria-label={`${t('when.change')}: ${dose.name}`}
+          className="-mx-gutter-sm -my-gutter-sm">{t('when.change')}</Button>
       </div>
-
-      {/* Schedule List */}
-      {schedules.length === 0 ? (
-        <div className="bg-gray-50 rounded-xl p-8 text-center">
-          <CalendarDays className="w-12 h-12 text-gray-300 mx-auto mb-3" />
-          <p className="text-gray-500 text-base">{t('schedule.noSchedule')}</p>
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {schedules.map((s) => {
-            // Not due yet, missed past halfway to the next dose (not made up), or just refused by the server.
-            const block = blockOf(s, schedules, now, protection !== false);
-            return (
-            <div
-              key={s.id}
-              className="flex items-center gap-4 p-5 bg-white rounded-2xl border border-gray-100 shadow-sm hover:shadow-md transition-all"
-            >
-              {/* Time Column */}
-              <div className="flex flex-col items-center min-w-[60px]">
-                <span className="text-lg font-bold text-[#0057B8]">
-                  {clockTime(s.scheduled_time)}
-                </span>
-                <span className="text-base text-gray-500">{s.slot_label}</span>
-              </div>
-
-              {/* Divider */}
-              <div className="w-px h-12 bg-gray-200" />
-
-              {/* Medication Info */}
-              <div className="flex-1 min-w-0">
-                <p className="font-semibold text-gray-900 text-base flex items-center gap-2">
-                  <Pill className="w-5 h-5 text-[#0057B8]" />
-                  {s.name}
-                </p>
-                {s.dosage && (
-                  <p className="text-base text-gray-600 mt-1">{s.dosage}</p>
-                )}
-                {s.use_before_warning && (
-                  <p className="text-sm text-orange-600 mt-1">{s.use_before_warning}</p>
-                )}
-                {s.emotion?.dominant && (
-                  <div className="mt-1">
-                    <DoseEmotionChip dominant={s.emotion.dominant} score={s.emotion.score}
-                      occluded={s.emotion.mostly_occluded} uncertain={s.emotion.uncertain} />
-                  </div>
-                )}
-              </div>
-
-              {/* Status / Take Action: only a dose the server would start now */}
-              {s.status === 'pending' && !block ? (
-                <button
-                  onClick={() => handleTakeEarly(s.med_id)}
-                  className="flex items-center justify-center min-w-[48px] min-h-[48px] rounded-full border-2 border-[#0057B8] text-[#0057B8] hover:bg-blue-50 active:scale-95 transition-all"
-                  title={t('intake.take')}
-                  aria-label={`${t('intake.take')}: ${s.name}`}
-                >
-                  <CheckCircle2 className="w-6 h-6" />
-                </button>
-              ) : block && block.reason !== 'not_due' ? (
-                <div className={`px-3 py-1.5 rounded-full text-base font-medium text-center ${
-                  block.reason === 'expired' ? 'bg-red-50 text-red-600' : 'bg-amber-50 text-amber-800'}`}>
-                  {blockLabel(block, t)}
-                </div>
-              ) : (
-                <div className={`px-3 py-1.5 rounded-full text-base font-medium ${
-                  s.status === 'taken' ? 'bg-green-50 text-green-600' :
-                  s.status === 'missed' ? 'bg-red-50 text-red-600' :
-                  'bg-blue-50 text-blue-600'
-                }`}>
-                  {s.status === 'taken' ? t('intake.taken') :
-                   s.status === 'missed' ? t('intake.missed') :
-                   t('intake.pending')}
-                </div>
-              )}
-            </div>
-            );
-          })}
+      {today && state !== 'later' && (
+        <div className="flex flex-col items-start gap-gutter-xs">
+          <DoseBadge state={state} small>{words.title}</DoseBadge>
+          {words.help && <p className="whitespace-pre-line font-body text-body-md text-on-surface [overflow-wrap:anywhere]">{words.help}</p>}
         </div>
       )}
+      {dose.expiring && (
+        <Badge tone="look" icon="warning" small className="self-start">
+          {expiry.status === 'expired' ? t('medications.expiredOn', { date: expiry.iso })
+            : expiry.daysLeft === 0 ? t('medications.expiresToday', { date: expiry.iso })
+              : expiry.iso ? t('medications.expiresInDays', { days: expiry.daysLeft, date: expiry.iso }) : t('medications.useBefore', { date: dose.expiring })}
+        </Badge>
+      )}
+      {dose.emotion?.dominant && (
+        <div>
+          <DoseEmotionChip dominant={dose.emotion.dominant} score={dose.emotion.score} occluded={dose.emotion.mostly_occluded} uncertain={dose.emotion.uncertain} />
+        </div>
+      )}
+      {/* Only a dose the server would start now */}
+      {today && canStart && (
+        <Button look={main ? 'dose' : 'outlined'} icon="check_circle" to={`/intake?med=${dose.med_id}`} aria-label={`${t('intake.take')}: ${dose.name}`}
+          className="mt-gutter-sm min-h-[56px] w-full">{t('intake.take')}</Button>
+      )}
+      {today && state === 'awaiting' && <Button icon="help" to="/today" className="mt-gutter-sm w-full">{t('today.answer')}</Button>}
+    </Panel>
+  );
+}
+
+/** A time of the day with its medicines. */
+function Time({ slot, today, next }: { slot: TimeSlot<TodayMedication>; today: boolean; next: boolean }) {
+  const { t } = useTranslation();
+  const part = slot.at ? dayPart(slot.at) : null;
+  return (
+    <Card as="article" soft edge={next ? 'info' : 'none'}>
+      <div className="flex flex-wrap items-center justify-between gap-x-gutter-sm">
+        <h2 className="flex items-center gap-gutter-sm font-title text-title-lg text-on-surface">
+          {part && <Icon name={PART_ICON[part]} className={`text-headline-md ${part === 'morning' ? 'text-primary' : 'text-tertiary'}`} />}
+          {part ? t(`today.parts.${part}`) : t('today.noTime')}
+        </h2>
+        {slot.at && <span className="font-display text-display-lg-mobile tabular-nums text-primary">{clockTime(slot.at)}</span>}
+      </div>
+      {slot.doses.map((planned) => <Medicine key={planned.dose.id} planned={planned} today={today} />)}
+    </Card>
+  );
+}
+
+/** The timetable of one day. Only today's doses have a state: a later day says when, and nothing more. */
+function Day({ date, today, onRetry }: { date: string; today: boolean; onRetry: () => void }) {
+  const { t } = useTranslation();
+  // Ticks, so a dose that becomes due while the page is open is offered without a reload.
+  const now = useNow();
+  const protection = useOverdoseProtection();
+  const { medications, loading, failed } = useTodayDoses(date);
+  if (loading) return <Loading />;
+  if (failed) return <Failed title={t('schedule.failed')} onRetry={onRetry}>{today ? t('home.unknownHelp') : t('medications.failedHelp')}</Failed>;
+  if (medications.length === 0) {
+    return <Empty icon="schedule" title={t('schedule.noSchedule')} action={<Button icon="medication" to="/medications">{t('nav.medications')}</Button>} />;
+  }
+  const plan = dayPlan(medications, now, protection !== false);
+  const next = today ? plan.find(({ kind }) => kind === 'now') ?? plan.find(({ kind }) => kind !== 'closed') : undefined;
+  return (
+    <>
+      <p className="font-body text-body-md text-pretty text-on-surface-variant">{t('schedule.help', { count: plan.length })}</p>
+      <div className="grid grid-cols-1 items-start gap-gutter-md lg:grid-cols-2">
+        {plan.map((slot) => <Time key={slot.at ?? 'none'} slot={slot} today={today} next={slot === next} />)}
+      </div>
+      {medications.some(({ emotion }) => emotion?.dominant) && (
+        <p className="font-body text-body-md text-on-surface-variant">{t('doseEmotion.disclaimer')}</p>
+      )}
+    </>
+  );
+}
+
+/** Which medicines at which time, for today and the six days after it. */
+export default function Schedule() {
+  const { t, i18n } = useTranslation();
+  const now = useNow();
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const today = isoDate(new Date(now));
+  const date = chosen ?? today;
+  const days = Array.from({ length: 7 }, (_, ahead) => {
+    const day = new Date(now);
+    day.setDate(day.getDate() + ahead);
+    return {
+      date: isoDate(day), number: day.getDate(),
+      name: ahead === 0 ? t('schedule.today') : t('when.weekday', { day: t(`medications.weekday.${day.getDay() || 7}`) }),
+      words: day.toLocaleDateString(i18n.language, { month: 'long', day: 'numeric', weekday: 'long' }),
+    };
+  });
+  return (
+    <div className="flex flex-col gap-gutter-md">
+      <PageTitle>{t('schedule.title')}</PageTitle>
+      <DayPick label={t('schedule.days')} days={days} value={date} onChange={setChosen} />
+      <Day key={`${date} ${attempt}`} date={date} today={date === today} onRetry={() => setAttempt(attempt + 1)} />
     </div>
   );
 }

@@ -892,6 +892,18 @@ def test_risk_words_never_reach_the_model_and_alert_every_contact(robot):
     assert [t["flagged"] for t in robot.db.turns if t["role"] == "patient"] == [True]
 
 
+def test_words_the_robot_writes_in_simplified_are_kept_and_quoted_as_taiwan_reads_them(robot):
+    """19 Dec 2026: the robot's own recogniser (SenseVoice) writes Simplified only; the patient reads their chats, and
+    family an alert that quotes them."""
+    cid = _start(robot)["conversation_id"]
+    _turn(robot, cid, "我今天头有点晕，OK吗？")
+    _turn(robot, cid, "我豁不下去了。")
+    assert [t["text"] for t in robot.db.turns if t["role"] == "patient"] == ["我今天頭有點暈，OK嗎？", "我豁不下去了。"]
+    assert "頭有點暈" in robot.prompts[0][-1]["text"]
+    _turn(robot, cid := _start(robot)["conversation_id"], "我的药吃太多了")
+    assert "我的藥吃太多了" in robot.alerts[-1]["messages"][0]["text"]
+
+
 def test_a_safety_alert_with_no_family_contact_is_recorded_not_lost(robot):
     robot.state["family_contacts"] = 0   # e.g. the only LINE contact is the patient's own
     cid = _start(robot)["conversation_id"]
@@ -969,6 +981,17 @@ def test_a_text_chat_ended_on_the_web_page_stops_at_the_robots_next_turn(robot, 
     assert stopped.json() == {"ended": True} and robot.db.conversations[cid]["end_reason"] == "ended_on_web"
     assert web.post("/api/reachy/checkin/end", json={"conversation_id": cid}).json()["detail"] == "no_chat_running"
     assert robot.alerts == [] and len(robot.summaries) == 1   # nobody alerted, one post-chat run
+
+
+def test_a_visit_whose_chat_the_web_page_ended_opens_no_other_companion_chat(robot):
+    """A live chat that had just dropped when End conversation was pressed would go on as a new one, or as today's text
+    chat (LEASED_TASK_SQL's ended_on_web; the robot takes the 409 as no check-in and rests). The talk during a pill
+    watch is no companion chat: it may start."""
+    robot.db.task["ended_on_web"] = True
+    body = {"task_id": TASK_ID, "language": "zh-TW"}
+    refused = robot.client.post("/api/device/conversations", json={**body, "companion": True})
+    assert refused.status_code == 409 and robot.db.conversations == {}
+    assert robot.client.post("/api/device/conversations", json={**body, "watch": True}).status_code == 200
 
 
 @pytest.mark.parametrize("layer", ["keyword", "model", "earlier"])

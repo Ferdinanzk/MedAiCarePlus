@@ -1,11 +1,26 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Brain, Loader2, Pencil, Plus, Trash2 } from 'lucide-react';
-import { MEMORY_KINDS, noteDay, addMemory, deleteMemoryFact, fetchMemory, updateMemory, type MemoryFact, type MemoryGraphData, type MemoryKind } from '../lib/memory-api';
-import MemoryGraph from './MemoryGraph';
+import { MEMORY_KINDS, eventDay, noteDay, addMemory, deleteMemoryFact, fetchMemory, updateMemory, type MemoryFact, type MemoryGroup, type MemoryKind } from '../lib/memory-api';
+import { factKey, type Remembered } from '../lib/memory-groups';
+import { orGone } from '../lib/gone';
+import { useStillHere } from '../hooks/useStillHere';
+import MemoryPicture from './MemoryPicture';
+import Button from './ui/Button';
+import { Panel } from './ui/Card';
+import Dialog, { ConfirmWindow } from './ui/Dialog';
+import { Field, TextField } from './ui/Field';
+import FoldCard from './ui/FoldCard';
+import type { IconName } from './ui/icons';
+import { INPUT } from './ui/input';
+import Notice from './ui/Notice';
+import { Empty, Failed, Loading } from './ui/States';
+import { Choices } from './ui/Steps';
+import { useQuestion } from './ui/useQuestion';
 
-const ORDER: readonly MemoryKind[] = MEMORY_KINDS;
+/** How many notes fit without folding, and how many a group shows before "show all". */
+const FEW = 5;
 const ERRORS: Record<string, string> = { invalid_fact: 'memory.invalid', memory_consent_required: 'memory.consentRequired' };
+const DRAWINGS: Record<MemoryKind, IconName> = { name: 'chat_bubble', event: 'event_available', person: 'group', like: 'favorite', routine: 'wb_sunny' };
 
 const localDay = (value?: string | null) => {
   if (!value) return null;
@@ -14,25 +29,46 @@ const localDay = (value?: string | null) => {
   return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 };
 
+/** When a note was said, how often, and where it comes from. */
+function Origin({ fact }: { fact: MemoryFact }) {
+  const { t } = useTranslation();
+  const parts = [
+    fact.event_date && t('memory.eventOn', { date: eventDay(fact.event_date) }),
+    fact.last_said_at && t('memory.saidOn', { date: noteDay(fact.last_said_at) }),
+    fact.last_said_at && fact.mentions && fact.mentions > 1 && t('memory.mentions', { count: fact.mentions }),
+    fact.last_said_at && fact.first_said_at && localDay(fact.first_said_at) !== localDay(fact.last_said_at)
+      && t('memory.firstSaid', { date: noteDay(fact.first_said_at) }),
+    fact.source === 'patient' ? t('memory.youAdded') : t('memory.fromChats', { count: fact.conversation_ids.length }),
+  ];
+  return <p className="font-label text-label-sm text-on-surface-variant">{parts.filter(Boolean).join(' · ')}</p>;
+}
+
+/** What 小慈 remembers: the picture of people and topics, or every note as a sentence that can be changed and deleted. */
 export default function MemoryPanel() {
   const { t } = useTranslation();
   const [items, setItems] = useState<MemoryFact[]>([]);
-  const [enabled, setEnabled] = useState(false);
+  const [enabled, setEnabled] = useState<boolean | null>(null);   // null: not read yet
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<MemoryFact | null>(null);
   const [form, setForm] = useState<{ kind: MemoryKind; text: string; event_date: string } | null>(null);
-  const [view, setView] = useState<'list' | 'map'>('list');
-  const [graph, setGraph] = useState<MemoryGraphData | null>(null);
+  const removing = useQuestion<MemoryFact>(fact => factKey(fact.kind, fact.subject));
+  const [view, setView] = useState<'people' | 'list'>('people');
+  const [openKinds, setOpenKinds] = useState<MemoryKind[] | null>(null);   // null: nobody opened or closed one yet
+  const [allOf, setAllOf] = useState<MemoryKind | null>(null);
+  const [groups, setGroups] = useState<MemoryGroup[]>([]);
+  // Come from a person or topic of the picture: its notes stand first in the list
+  const [first, setFirst] = useState<string[]>([]);
+  const box = useRef<HTMLElement>(null);
 
   const load = useCallback(async () => {
     try {
       const list = await fetchMemory();
       setItems(list.items);
       setEnabled(list.enabled);
-      setGraph(list.graph ?? null);
-      setError('');
+      setGroups(list.groups ?? []);
+      setError(now => (now === 'memory.loadFailed' ? '' : now));
     } catch {
       setError('memory.loadFailed');
     } finally {
@@ -45,130 +81,168 @@ export default function MemoryPanel() {
     return () => window.clearTimeout(timer);
   }, [load]);
 
-  const run = async (action: () => Promise<unknown>) => {
+  const closeForm = () => { setForm(null); setEditing(null); setBusy(false); setError(''); };
+  // An answer that comes after the form was closed touches no other note's form
+  const stillHere = useStillHere(form ? `form ${editing ? factKey(editing.kind, editing.subject) : ''}` : 'list');
+
+  const save = async () => {
+    if (!form) return;
+    const here = stillHere();
     setBusy(true);
     setError('');
-    try {
-      await action();
-      setForm(null);
-      setEditing(null);
-      await load();
-    } catch (cause) {
-      setError(ERRORS[cause instanceof Error ? cause.message : ''] ?? 'memory.saveFailed');
-    } finally {
+    const problem = await (editing ? updateMemory(editing.kind, editing.subject, { text: form.text, event_date: form.event_date || null })
+      : addMemory({ kind: form.kind, text: form.text, event_date: form.event_date || null }))
+      .then(() => '', cause => ERRORS[cause instanceof Error ? cause.message : ''] ?? 'memory.saveFailed');
+    if (here()) {
+      if (!problem) closeForm();
+      setError(problem);
       setBusy(false);
     }
+    if (!problem) await load();
   };
 
-  const save = () => form && run(() => (editing
-    ? updateMemory(editing.kind, editing.subject, { text: form.text, event_date: form.event_date || null })
-    : addMemory({ kind: form.kind, text: form.text, event_date: form.event_date || null })));
-
-  const remove = (fact: MemoryFact) => {
-    if (!confirm(t('memory.deleteConfirm'))) return;
-    void run(() => deleteMemoryFact(fact.kind, fact.subject));
+  const remove = async (fact: MemoryFact) => {
+    if (await removing.send(() => deleteMemoryFact(fact.kind, fact.subject).catch(orGone).then(() => true)) === 'done') await load();
   };
+
+  const changeNotesOf = (group: Remembered) => {
+    setFirst(group.notes.map(fact => factKey(fact.kind, fact.subject)));
+    setOpenKinds([group.kind]);
+    setAllOf(group.kind);
+    setView('list');
+  };
+  // After the list is there: before, it would scroll for the picture it replaces
+  useEffect(() => {
+    if (first.length === 0) return;
+    box.current?.scrollIntoView({ block: 'start' });
+    box.current?.querySelector<HTMLElement>('[role="group"] [aria-pressed="true"]')?.focus({ preventScroll: true });
+  }, [first]);
 
   const startEdit = (fact: MemoryFact) => {
+    setError('');
     setEditing(fact);
     setForm({ kind: fact.kind, text: fact.text, event_date: fact.event_date ?? '' });
   };
+  const startAdding = () => {
+    setError('');
+    setEditing(null);
+    setForm({ kind: 'person', text: '', event_date: '' });
+  };
 
-  if (loading) return <p role="status" className="flex items-center gap-2 text-base text-gray-600 dark:text-gray-300"><Loader2 className="w-4 h-4 animate-spin" />{t('common.loading')}</p>;
+  if (loading) return <Loading />;
+  if (enabled === null) return <Failed title={t('memory.loadFailed')} onRetry={() => { setLoading(true); void load(); }} />;
+
+  const folded = items.length > FEW;
+  const opened = openKinds ?? (folded ? [] : [...MEMORY_KINDS]);
+  const picture = groups.length > 0 && view === 'people';
+  const isFirst = (fact: MemoryFact) => Number(first.includes(factKey(fact.kind, fact.subject)));
+  const problem = error && <Notice role="alert" icon="error" tone="error">{t(error)}</Notice>;
 
   return (
-    <section aria-labelledby="memory-title" className="bg-white dark:bg-gray-900 rounded-xl border border-gray-100 dark:border-gray-700 shadow-sm p-4 space-y-4">
-      <div className="flex items-start gap-3">
-        <div className="w-10 h-10 bg-blue-50 rounded-full flex items-center justify-center shrink-0"><Brain className="w-5 h-5 text-[#0057B8]" /></div>
-        <div>
-          <h3 id="memory-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">{t('memory.title')}</h3>
-          <p className="text-base text-gray-600 dark:text-gray-300">{enabled ? t('memory.subtitle') : t('memory.off')}</p>
-        </div>
-      </div>
-
-      {error && <p role="alert" className="rounded-xl bg-red-50 dark:bg-red-950 p-3 text-base text-red-700 dark:text-red-200">{t(error)}</p>}
-
-      <div className="flex gap-2" role="group" aria-label={t('memory.viewLabel')}>
-        <button type="button" onClick={() => setView('list')} aria-pressed={view === 'list'} className={`min-h-12 flex-1 rounded-xl border px-4 py-2 text-base font-semibold ${view === 'list' ? 'border-[#0057B8] bg-blue-50 dark:bg-blue-950 text-[#0057B8] dark:text-blue-200' : 'border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200'}`}>
-          {t('memory.listView')}
-        </button>
-        <button type="button" onClick={() => setView('map')} aria-pressed={view === 'map'} className={`min-h-12 flex-1 rounded-xl border px-4 py-2 text-base font-semibold ${view === 'map' ? 'border-[#0057B8] bg-blue-50 dark:bg-blue-950 text-[#0057B8] dark:text-blue-200' : 'border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200'}`}>
-          {t('memory.mapView')}
-        </button>
-      </div>
-
-      {view === 'map' ? <MemoryGraph graph={graph} items={items} /> : <>
-      {items.length === 0 && <p className="text-base text-gray-600 dark:text-gray-300">{t('memory.empty')}</p>}
-
-      {ORDER.map(kind => {
-        const group = items.filter(item => item.kind === kind);
-        if (group.length === 0) return null;
-        return (
-          <div key={kind} className="space-y-2">
-            <h4 className="text-base font-semibold text-gray-700 dark:text-gray-200">{t(`memory.kind.${kind}`)}</h4>
-            <ul className="space-y-2">
-              {group.map(fact => (
-                <li key={`${fact.kind}:${fact.subject}`} className="flex items-start gap-3 rounded-xl bg-gray-50 dark:bg-gray-800 p-3">
-                  <div className="flex-1 min-w-0">
-                    <p className="text-base text-gray-900 dark:text-gray-100 break-words">{fact.text}</p>
-                    {fact.last_said_at && <p className="text-base text-gray-600 dark:text-gray-300 mt-1">
-                      {t('memory.saidOn', { date: noteDay(fact.last_said_at) })}
-                      {fact.mentions && fact.mentions > 1 ? ` · ${t('memory.mentions', { count: fact.mentions })}` : ''}
-                      {fact.first_said_at && localDay(fact.first_said_at) !== localDay(fact.last_said_at)
-                        ? ` · ${t('memory.firstSaid', { date: noteDay(fact.first_said_at) })}` : ''}
-                    </p>}
-                    <p className="text-base text-gray-600 dark:text-gray-300 mt-1">
-                      {fact.event_date && <span className="mr-2">{fact.event_date}</span>}
-                      {fact.source === 'patient' ? t('memory.youAdded') : t('memory.fromChats', { count: fact.conversation_ids.length })}
-                    </p>
-                  </div>
-                  {enabled && (
-                    <button onClick={() => startEdit(fact)} disabled={busy} aria-label={t('memory.edit')} className="min-h-12 min-w-12 flex items-center justify-center rounded-lg text-gray-600 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700">
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                  )}
-                  <button onClick={() => remove(fact)} disabled={busy} aria-label={t('common.delete')} className="min-h-12 min-w-12 flex items-center justify-center rounded-lg text-red-600 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950">
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        );
-      })}
-
-      {enabled && !form && (
-        <button onClick={() => { setEditing(null); setForm({ kind: 'person', text: '', event_date: '' }); }} className="min-h-12 px-4 py-2 rounded-xl border border-[#0057B8] text-[#0057B8] font-medium flex items-center gap-2">
-          <Plus className="w-4 h-4" />{t('memory.add')}
-        </button>
+    <section ref={box} aria-label={t('memory.title')} className="flex flex-col gap-gutter-md">
+      {enabled ? <p className="font-body text-body-lg text-on-surface-variant">{t('memory.subtitle')}</p> : (
+        <Notice icon="pause_circle" action={<Button look="link" to="/settings/robot" end="chevron_right">{t('memory.toSettings')}</Button>}>{t('memory.off')}</Notice>
       )}
-      </>}
+      {!form && problem}
+
+      {groups.length > 0 && (
+        <div className="lg:max-w-md">
+          <Choices label={t('memory.viewLabel')} value={view} onChange={next => { setView(next); setFirst([]); }}
+            options={[{ value: 'people', label: t('memory.peopleView'), icon: 'group' },
+              { value: 'list', label: `${t('memory.listView')} (${items.length})`, icon: 'description' }]} />
+        </div>
+      )}
+
+      {picture && <MemoryPicture groups={groups} items={items} onChange={changeNotesOf} />}
+
+      {!picture && (
+        <>
+          {items.length === 0 ? enabled && (
+            <Empty icon="psychology" title={t('memory.empty')} action={<Button look="filled" icon="add" onClick={startAdding}>{t('memory.add')}</Button>}>
+              {t('memory.emptyHelp')}
+            </Empty>
+          ) : enabled && <Button look="filled" icon="add" onClick={startAdding} className="sm:self-start">{t('memory.add')}</Button>}
+
+          <div className="flex flex-col gap-gutter-sm">
+            {MEMORY_KINDS.map(kind => {
+              const group = items.filter(item => item.kind === kind).sort((a, b) => isFirst(b) - isFirst(a));
+              if (group.length === 0) return null;
+              const notes = folded && allOf !== kind ? group.slice(0, FEW) : group;
+              return (
+                <FoldCard key={kind} icon={DRAWINGS[kind]} title={`${t(`memory.kind.${kind}`)} (${group.length})`} open={opened.includes(kind)}
+                  onOpen={() => {
+                    setOpenKinds(opened.includes(kind) ? opened.filter(one => one !== kind) : [...opened, kind]);
+                    setAllOf(null);
+                  }}>
+                  <ul className="flex flex-col gap-gutter-sm">
+                    {notes.map(fact => (
+                      <li key={factKey(fact.kind, fact.subject)}>
+                        <Panel className="lg:flex-row lg:items-center lg:gap-gutter-md">
+                          <div className="flex min-w-0 flex-1 flex-col gap-gutter-xs">
+                            <p className="font-body text-body-lg text-on-surface [overflow-wrap:anywhere]">{fact.text}</p>
+                            <Origin fact={fact} />
+                          </div>
+                          <div className="mt-gutter-xs flex flex-wrap justify-end gap-gutter-sm border-t border-outline-variant/40 pt-gutter-sm lg:mt-0 lg:border-0 lg:pt-0">
+                            {enabled && <Button look="small" icon="edit" disabled={busy} onClick={() => startEdit(fact)}>{t('memory.edit')}</Button>}
+                            <Button look="small" icon="delete" disabled={busy} onClick={() => { setError(''); removing.ask(fact); }}>{t('common.delete')}</Button>
+                          </div>
+                        </Panel>
+                      </li>
+                    ))}
+                  </ul>
+                  {notes.length < group.length && (
+                    <Button end="expand_more" onClick={() => setAllOf(kind)} className="mt-gutter-sm w-full">{t('memory.showAll', { count: group.length })}</Button>
+                  )}
+                </FoldCard>
+              );
+            })}
+          </div>
+          {items.length > 0 && <p className="font-body text-body-md text-on-surface-variant">{t('memory.deleteNote')}</p>}
+        </>
+      )}
 
       {form && (
-        <div className="space-y-3 rounded-xl border border-gray-200 dark:border-gray-700 p-3">
-          {!editing && (
-            <label className="block text-base text-gray-700 dark:text-gray-200">{t('memory.kindLabel')}
-              <select value={form.kind} onChange={event => setForm({ ...form, kind: event.target.value as MemoryKind })} className="mt-1 block w-full min-h-12 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3">
-                {ORDER.map(kind => <option key={kind} value={kind}>{t(`memory.kind.${kind}`)}</option>)}
-              </select>
-            </label>
-          )}
-          <label className="block text-base text-gray-700 dark:text-gray-200">{form.kind === 'name' ? t('memory.nameLabel') : t('memory.textLabel')}
-            <input value={form.text} maxLength={160} onChange={event => setForm({ ...form, text: event.target.value })} className="mt-1 block w-full min-h-12 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3" />
-          </label>
-          {form.kind === 'event' && (
-            <label className="block text-base text-gray-700 dark:text-gray-200">{t('memory.dateLabel')}
-              <input type="date" value={form.event_date} onChange={event => setForm({ ...form, event_date: event.target.value })} className="mt-1 block w-full min-h-12 rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3" />
-            </label>
-          )}
-          <div className="flex gap-3">
-            <button onClick={() => void save()} disabled={busy || !form.text.trim()} className="min-h-12 px-5 py-2 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('memory.save')}</button>
-            <button onClick={() => { setForm(null); setEditing(null); }} className="min-h-12 px-5 py-2 rounded-xl bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-100 font-medium">{t('common.cancel')}</button>
+        <Dialog title={t(editing ? 'memory.editTitle' : 'memory.add')} onClose={closeForm} buttons={(
+          <>
+            <Button onClick={closeForm}>{t('common.cancel')}</Button>
+            <Button look="filled" busy={busy} disabled={!form.text.trim()} onClick={() => void save()}>{t('memory.save')}</Button>
+          </>
+        )}>
+          <div className="flex flex-col gap-gutter-md">
+            {!editing && (
+              <Field label={t('memory.kindLabel')}>
+                {control => (
+                  <select {...control} value={form.kind} onChange={event => setForm({ ...form, kind: event.target.value as MemoryKind })} className={INPUT}>
+                    {MEMORY_KINDS.map(kind => <option key={kind} value={kind}>{t(`memory.kind.${kind}`)}</option>)}
+                  </select>
+                )}
+              </Field>
+            )}
+            {form.kind === 'name' ? (
+              <TextField label={t('memory.nameLabel')} value={form.text} maxLength={160} onChange={event => setForm({ ...form, text: event.target.value })} />
+            ) : (
+              <Field label={t('memory.textLabel')}>
+                {control => (   // a note is one line for the server: longer ones only wrap here
+                  <textarea {...control} rows={3} value={form.text} maxLength={160} className={INPUT}
+                    onChange={event => setForm({ ...form, text: event.target.value.replace(/\n/g, ' ') })} />
+                )}
+              </Field>
+            )}
+            {form.kind === 'event' && (
+              <TextField label={t('memory.dateLabel')} type="date" value={form.event_date} onChange={event => setForm({ ...form, event_date: event.target.value })} />
+            )}
+            {problem}
           </div>
-        </div>
+        </Dialog>
       )}
 
-      <p className="text-base text-gray-600 dark:text-gray-300">{t('memory.deleteNote')}</p>
+      {removing.about && (
+        <ConfirmWindow danger question={removing} title={t('memory.deleteConfirm')} yes={t('memory.deleteYes')} no={t('memory.keep')}
+          failed={t('conversations.deleteFailed')} onYes={() => void remove(removing.about!)}>
+          <Panel className="mb-gutter-sm"><p className="text-on-surface">{removing.about.text}</p></Panel>
+          {t('memory.deleteHelp')}
+        </ConfirmWindow>
+      )}
     </section>
   );
 }

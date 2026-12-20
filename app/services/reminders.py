@@ -372,6 +372,15 @@ async def said_by_robot(reminder_id: str, via: str, *, conn=None) -> None:
     await _mark(reminder_id, "fired", via, conn=conn)
 
 
+async def chat_ended_first(reminder_id: str) -> None:
+    """End conversation on the web page ended a check-in chat before the robot said the reminder it came for
+    (live_web_end): the reminder goes by LINE now, not only once the sweep gives up on the robot. Without LINE it waits
+    for the sweep, as any reminder never said."""
+    row = await take_for_robot(reminder_id)
+    if row is not None and await _line_if_allowed(reminder_id, row["u_id"], row["text"]):
+        await _mark(reminder_id, "fired", "line")
+
+
 # ── the sweep (every minute) and the start ──
 
 async def sweep() -> dict:

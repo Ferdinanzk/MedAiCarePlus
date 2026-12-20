@@ -1,4 +1,4 @@
-"""Date and relationship views derived from the patient's existing memory rows."""
+"""The dates of the patient's memory notes, and searching them."""
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -36,11 +36,6 @@ async def fact_dates(conn, u_id: int) -> dict[tuple[str, str], dict]:
 
 def _relation_words(text: str) -> set[str]:
     return {match.group(0) for match in memory._RELATION.finditer(memory._fold(text))}
-
-
-def _first_relation_word(text: str) -> str:
-    match = memory._RELATION.search(memory._fold(text))
-    return match.group(0) if match else ""
 
 
 _GENERIC_CHILD_WORDS = {"孩子", "小孩", "子女", "兒女", "kid", "kids", "child", "children"}
@@ -127,76 +122,3 @@ async def recall(conn, u_id: int, query: str, *, limit: int = 5) -> list[dict]:
             history[(item["kind"], item["subject"])].append(item)
     dates = await fact_dates(conn, u_id)
     return rank(candidates, history, dates, query, memory.local_today())[:max(0, limit)]
-
-
-async def graph(conn, u_id: int) -> dict:
-    facts = [fact for fact in await memory.usable_facts(conn, u_id) if fact["kind"] != "name"]
-    facts.sort(key=lambda fact: _timestamp(fact.get("created_at")), reverse=True)
-    # Bound graph payload size: facts after the newest 40 are omitted, along with their fact links.
-    facts = facts[:40]
-    dates = await fact_dates(conn, u_id)
-    rows = await conn.fetch(
-        "SELECT kind, subject, text, source, conversation_id, created_at FROM patient_memory "
-        "WHERE u_id = $1 AND conversation_id IS NOT NULL ORDER BY created_at DESC", u_id)
-    by_chat = defaultdict(list)
-    for row in rows:
-        item = dict(row)
-        if item["kind"] != "name" and memory.in_use(item):
-            by_chat[item["conversation_id"]].append((item["kind"], item["subject"]))
-
-    persons = [fact for fact in facts if fact["kind"] == "person"]
-    person_relation = {}
-    nodes = [{"id": "me", "kind": "me"}]
-    links = []
-    hubs = {}
-    for fact in persons:
-        subject = fact["subject"]
-        relation = _first_relation_word(fact["text"])
-        hub_id = f"person:{subject}"
-        hubs[("person", subject)] = hub_id
-        person_relation[subject] = relation
-        nodes.append({"id": hub_id, "kind": "person_hub",
-                      "label": relation or subject.replace("_", " ")})
-        links.append({"source": "me", "target": hub_id, "type": "has"})
-    if any(fact["kind"] in ("like", "routine") for fact in facts):
-        hubs[("group", "likes")] = "group:likes"
-        nodes.append({"id": "group:likes", "kind": "group"})
-        links.append({"source": "me", "target": "group:likes", "type": "has"})
-    if any(fact["kind"] == "event" for fact in facts):
-        hubs[("group", "events")] = "group:events"
-        nodes.append({"id": "group:events", "kind": "group"})
-        links.append({"source": "me", "target": "group:events", "type": "has"})
-
-    fact_ids = {}
-    for fact in facts:
-        key = (fact["kind"], fact["subject"])
-        memory_id = str(fact["memory_id"])
-        fact_ids[key] = memory_id
-        detail = dates.get(key, {})
-        nodes.append({"id": memory_id, "kind": fact["kind"], "subject": fact["subject"],
-                      "label": fact["text"], "first_said_at": _iso(detail.get("first_said_at")),
-                      "last_said_at": _iso(detail.get("last_said_at") or fact.get("created_at")),
-                      "mentions": int(detail.get("mentions") or 1),
-                      "event_date": _iso(fact.get("event_date"))})
-        hub = hubs.get(("person", fact["subject"])) if fact["kind"] == "person" else None
-        if fact["kind"] in ("like", "routine"):
-            hub = hubs.get(("group", "likes"))
-        elif fact["kind"] == "event":
-            hub = hubs.get(("group", "events"))
-        if hub:
-            links.append({"source": hub, "target": memory_id, "type": "about"})
-        text_relations = _relation_words(fact["text"])
-        for subject, relation in person_relation.items():
-            if relation and relation in text_relations and subject != fact["subject"]:
-                links.append({"source": memory_id, "target": hubs[("person", subject)], "type": "mentions"})
-
-    pairs = set()
-    for keys in by_chat.values():
-        active = sorted({fact_ids[key] for key in keys if key in fact_ids})
-        for index, left in enumerate(active):
-            for right in active[index + 1:]:
-                pair = (left, right)
-                if pair not in pairs:
-                    pairs.add(pair)
-                    links.append({"source": left, "target": right, "type": "same_chat"})
-    return {"nodes": nodes, "links": links}

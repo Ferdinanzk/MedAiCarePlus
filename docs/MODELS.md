@@ -20,7 +20,7 @@ This document lists every model and decision algorithm in MedAiCarePlus: what ea
 |---|---|---|---|---|---|---|---|---|
 | 1a | face-detection-adas-0001 | Find faces | MobileNet + SSD head (ext) | 1×3×384×672 BGR | ≤ 200 boxes × 7 | OpenVINO CPU | laptop | `models/face_recognition/intel/face-detection-adas-0001/FP32/` |
 | 1b | landmarks-regression-retail-0009 | 5 face points for alignment | small CNN, 8 conv layers | 1×3×48×48 | 10 values (5 points) | OpenVINO CPU | laptop | `…/landmarks-regression-retail-0009/FP32/` |
-| 1c | face-reidentification-retail-0095 | Face descriptor for identity | MobileNetV2-based (ext), 63 conv layers | 1×3×128×128, aligned | 256-d vector | OpenVINO CPU | laptop | `…/face-reidentification-retail-0095/FP32/` |
+| 1c | ArcFace w600k_r50 (since 19 Dec 2026) | Face descriptor for identity | ResNet-50, trained on WebFace600K (ext) | 1×3×112×112 RGB, aligned from the full frame | 512-d vector | OpenVINO CPU | laptop | `models/face_recognition/arcface/` (not committed, see its SOURCE.md) |
 | 2 | Emotion seed43 | 7-class facial expression | torchvision MobileNetV3-Large, head 1280→7 | 1×3×112×112 grey-as-RGB | 7 logits | ONNX Runtime CPU, 1 thread | laptop (and robot in on-robot mode) | `models/emotion_seed43/model_fp32.onnx` |
 | 3 | Haar cascade (legacy) | Find a face for the old emotion routes | OpenCV Viola-Jones | grey image | boxes | OpenCV | laptop | `app/services/emotion_service.py:76-84` |
 | 4a | face_detector.onnx | Face detection for landmarks | BlazeFace short-range (ext) | 1×128×128×3 | 896 anchors × 16 + scores | ONNX Runtime CPU | laptop (robot frames) | `models/landmarks/` |
@@ -70,30 +70,31 @@ flowchart LR
 
 ## 1. Face detection, landmarks and re-identification
 
-Three Intel Open Model Zoo (OMZ) networks run in a chain on OpenVINO. Paths are at `app/config.py:13-15`, and the service is `app/services/face_recognition_service.py`.
+Two Intel Open Model Zoo (OMZ) networks and InsightFace's ArcFace run in a chain on OpenVINO. Until 19 Dec 2026 the third was Intel's face-reidentification-retail-0095 (256 numbers), which took look-alikes for the same person ([SOURCE.md](../models/face_recognition/arcface/SOURCE.md)). Paths are at `app/config.py:13-15`, and the service is `app/services/face_recognition_service.py`.
 
 | | 1a Detection | 1b Landmarks | 1c Re-identification |
 |---|---|---|---|
-| File (FP32 IR) | `face-detection-adas-0001.xml/.bin` (242,166 + 4,212,072 B) | `landmarks-regression-retail-0009` (45,336 + 762,464 B) | `face-reidentification-retail-0095` (246,600 + 4,427,256 B) |
-| Graph | net `mobilenet_ssd_672x384`, 49 Convolution layers | 8 Conv layers | 63 Conv layers |
-| Input | `data` 1×3×384×672 (N,C,H,W), BGR (ext) | 1×3×48×48 face crop | 1×3×128×128 aligned face |
-| Output | 1×1×200×7: image_id, label, conf, x1, y1, x2, y2 | 1×10×1×1: 5 points normalised to the crop | 1×256×1×1 descriptor |
-| Infer requests | 1, not reshaped (`input_size=(0,0)`) | up to 10 | up to 10 |
+| File | `face-detection-adas-0001.xml/.bin` (242,166 + 4,212,072 B) | `landmarks-regression-retail-0009` (45,336 + 762,464 B) | `w600k_r50.onnx` (174,383,860 B) |
+| Graph | net `mobilenet_ssd_672x384`, 49 Convolution layers | 8 Conv layers | ResNet-50 (ext) |
+| Input | `data` 1×3×384×672 (N,C,H,W), BGR (ext) | 1×3×48×48 face crop | 1×3×112×112 aligned face, RGB, (x − 127.5) / 127.5 |
+| Output | 1×1×200×7: image_id, label, conf, x1, y1, x2, y2 | 1×10×1×1: 5 points normalised to the crop | 1×512 descriptor |
+| Infer requests | 1, not reshaped (`input_size=(0,0)`) | up to 12 (`CROWD_MAX_FACES`) | 1, a frame's faces in one batch |
 
-Loading is at `face_recognition_service.py:45-72`. The wrapper code is Intel's sample code under Apache-2.0, per the file headers (`models/face_recognition/face_detector.py:1-15`). `models.lst` also names arcface, facenet and face-detection-retail, but those files are absent and unused.
+Loading is in `FaceRecognitionService.__init__`; ArcFace is `app/services/arcface.py`, checked against its SHA-256. The wrapper code of 1a and 1b is Intel's sample code under Apache-2.0, per the file headers (`models/face_recognition/face_detector.py:1-15`). `models.lst` is that sample's list and names models that are absent and unused.
 
 **Preprocessing**
 - Frames are BGR uint8, stretch-resized to the model input with `cv2.resize`, then HWC → CHW. There is no normalisation in Python (`models/face_recognition/utils.py:20-52`).
 
 **Post-processing**
 - Detection (`face_detector.py:91-106`): stop at confidence < `FACE_DET_CONFIDENCE` (0.6, `app/config.py:45`). Scale boxes to pixels, enlarge by `roi_scale_factor` 1.15 (line 52), and clip to the frame.
-- Alignment (`face_identifier.py:27-32,118-143`): the 5 landmarks are mapped to fixed reference points by an SVD similarity transform (`warpAffine`), then the face is resized to 128×128.
+- Alignment (`arcface.face_input`): a turn, a scale and a shift (`estimateAffinePartial2D`) move the 5 landmarks onto ArcFace's reference points, and the 112×112 face is cut out of the full frame with it (`warpAffine`).
 - Matching (`faces_database.py:37-46,150-179`):
   - distance = cosine distance × 0.5, giving a range of [0, 1];
   - each identity's distance is its closest gallery photo (`MIN_DIST`), and the identity with the smallest distance wins;
-  - a distance above `FACE_MATCH_THRESHOLD` (0.3, `app/config.py:46`) gives `Unknown` (`face_identifier.py:100-102`).
+  - a distance above `FACE_MATCH_THRESHOLD` (0.3, `app/config.py:46`) gives `Unknown` (`ArcFace.postprocess`).
 
 **Gallery**
+- **Since 8 Nov 2026 the gallery is built from vectors in the database** (table `arcface_vector` since 19 Dec), and registration keeps no photo: see "Face vectors" in `CLAUDE.md`. What follows here describes 4 Oct.
 - Photos are `models/face_recognition/face_gallery/<label>-<i>.jpg`. The whole image is the ROI (`face_detector=None`), and the label drops the `-<n>` suffix (`faces_database.py:76-78,197-209`). Today it holds 2 labels × 3 photos.
 - Enrolment takes exactly 3 photos. It is refused (409) when any photo matches another label within the threshold (`match_enrollment_face`, `face_recognition_service.py:200-251`; `app/routers/api_face.py:107-269`). The detected face crop is saved and the gallery reloaded (`reload_gallery`, lines 80-90).
 
@@ -102,27 +103,30 @@ Loading is at `face_recognition_service.py:45-72`. The wrapper code is Intel's s
 | Function | Use | Source |
 |---|---|---|
 | `identify_frame` | Face login: best match over all faces → `"user".face_label` → 8 h token | `face_recognition_service.py:166-198`; `app/routers/api_face.py:51-79` |
-| `identify_faces` | Monitor: a label per face. 4 or more faces → `saturated`, no faces returned | `face_recognition_service.py:253-276` |
+| `identify_faces` | Monitor: a label per face, for the faces `crowd.Room.choose` picks: at most 5 a check until everybody near enough was looked at, then 3; the check that credits a dose matches every face in the frame, small ones too, up to 10 (until 19 Dec 2026: nobody at all with 4 or more faces) | `face_recognition_service.py`; `app/services/crowd.py` |
 | `get_face_direction` | Enrolment wizard: yaw = (nose_x − eye-centre_x) / eye width; ±0.12 means turned left or right ("roughly 15-20°") | `face_recognition_service.py:92-164` |
 
 **Monitor identity gate** (`app/services/monitor_service.py:485-545`)
 - Identity runs on every vision call while the patient is unverified or a candidate is pending, and otherwise at most every 0.5 s (line 505).
 - A frame counts as a hit only if:
-  - exactly one face carries the patient's `face_label`, with no error and no saturation (lines 519-523);
-  - its box overlaps a landmark face box with IoU ≥ 0.20, and fewer than 4 faces are visible (lines 528-532).
-- `identity_hits` resets to 0 on a mismatch or saturation (line 521), on ambiguity (line 530), and when the box jumps (IoU < 0.20 with the previous box, line 534).
+  - exactly one face carries the patient's `face_label`, with no error: two faces within the limit are nobody, however much closer one is, and for `DOUBLED_SECONDS` (3 s) after;
+  - the second hit, which verifies, also needs everybody at least 6.5% of the frame wide to have been looked at (`crowd.Room`), or 5 s of one match alone among people who keep moving;
+  - its box overlaps a landmark face box with IoU ≥ 0.20 (four landmark faces that are all other people's are a `mismatch`: a crowd).
+- `identity_hits` resets to 0 on a mismatch, on ambiguity, and when the box jumps (IoU < 0.20 with the previous box). A jump while an event waits for its face check, with another face in view, holds that event for family (`face_moved`); so does any face the deciding check could not match (`crowd`): more than 10 faces in the frame, or one without a descriptor. In a full room the camera therefore never records a dose by itself: family confirms it.
+- That deciding check runs only on a frame that can release the event (the patient verified, the mouth uncovered), and the event is released only by that very frame's check; until then the ordinary checks go on.
+- While the patient is not found, the answer says which of 小慈's lines fits: `stranger_frame_seq` (one other person) or `crowd_frame_seq` (several).
 - `verified()` = `identity_hits ≥ 2` and the latest hit no more than 1.5 s old (lines 202-203). The hits themselves can be spread over a longer time, since only those resets clear the count.
 
 **Calibration and latency**
 - The thresholds 0.6 and 0.3 are defaults. No calibration data for this patient is in the repo (unverified).
-- Latency is not measured in the repo (unverified).
+- Latency: measured for ArcFace only, 36 / 92 / 152 ms for 1 / 3 / 5 faces in a frame ([SOURCE.md](../models/face_recognition/arcface/SOURCE.md), "Speed"), plus 10 to 17 ms for 1a and 1b
 - All public methods hold one `threading.RLock`, so face inference is serialised (lines 17-22, 46).
 
 **Limitations**
 - No liveness or anti-spoofing check anywhere in `app/` (research grep). A photo of the patient may pass face login (inferred).
 - `/api/face/identify` returns the matched label without auth (`api_face.py:33-48`).
 
-**Source / licence:** Intel OMZ (ext: OMZ models are Apache-2.0; the repo states the licence only for the wrapper code). Source revision `562d558a5769a72e26822e39a1295db32ff8e791`, Git LFS (`README.md:53`).
+**Source / licence:** ArcFace: InsightFace release v0.7, **non-commercial research only**, see [SOURCE.md](../models/face_recognition/arcface/SOURCE.md). 1a and 1b: Intel OMZ (ext: OMZ models are Apache-2.0; the repo states the licence only for the wrapper code). Source revision `562d558a5769a72e26822e39a1295db32ff8e791`, Git LFS (`README.md:53`).
 
 ## 2. Facial expression model "seed43"
 

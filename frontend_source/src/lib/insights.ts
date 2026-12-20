@@ -67,7 +67,7 @@ export const fetchInsights = (days: number) =>
   call<Insights>(`/api/history/insights?days=${days}`, { cache: 'no-store' });
 
 /** A weekday's name in the page's language (1 = Monday), from a known Monday. */
-export function weekdayName(weekday: number, language: string, width: 'long' | 'short' = 'long'): string {
+export function weekdayName(weekday: number, language: string, width: 'long' | 'short' | 'narrow' = 'long'): string {
   const date = new Date(2026, 0, 4 + weekday);   // 5 Jan 2026 is a Monday
   return new Intl.DateTimeFormat(language, { weekday: width }).format(date);
 }

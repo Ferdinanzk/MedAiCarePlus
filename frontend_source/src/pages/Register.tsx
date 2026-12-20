@@ -1,60 +1,109 @@
-import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router-dom';
 import { setFaceSession } from '../lib/face-auth';
 import { legalLanguage, useLegalDocument, type LegalResponse } from '../lib/consent-api';
-import LanguageSwitcher from '../components/LanguageSwitcher';
 import LegalDocument from '../components/LegalDocument';
-import { Loader2, UserPlus, Mail, Lock, User, CheckCircle2, ChevronRight, FileText } from 'lucide-react';
+import Button from '../components/ui/Button';
+import Card from '../components/ui/Card';
+import Disc from '../components/ui/Disc';
+import { TextField } from '../components/ui/Field';
+import FormEnd from '../components/ui/FormEnd';
+import Frame from '../components/ui/Frame';
+import { PageTitle } from '../components/ui/Heading';
+import Notice from '../components/ui/Notice';
+import { Failed, Loading } from '../components/ui/States';
+import { Steps } from '../components/ui/Steps';
+import Tick from '../components/ui/Tick';
+import { useConfirm } from '../components/ui/useConfirm';
 
-type RegStep = 1 | 2;
+const EMPTY = { name: '', email: '', password: '', confirmPassword: '' };
+type Values = typeof EMPTY;
+type Problems = Partial<Record<keyof Values, string>>;
 
+/** What is missing or wrong in the form, each said under its own line. */
+function problemsOf(values: Values, emailWrong: boolean): Problems {
+  const problems: Problems = {};
+  if (!values.name.trim()) problems.name = 'register.missingName';
+  if (!values.email.trim()) problems.email = 'register.missingEmail';
+  else if (emailWrong) problems.email = 'register.wrongEmail';
+  if (values.password.length < 6) problems.password = 'register.shortPassword';
+  else if (values.password !== values.confirmPassword) problems.confirmPassword = 'register.differentPasswords';
+  return problems;
+}
+
+/** A name or an email that another account has (the server answers with the database's own words) belongs to its line. */
+function takenProblem(answer: unknown): Problems | null {
+  const text = typeof answer === 'string' ? answer : '';
+  return text.includes('user_email_key') ? { email: 'register.emailTaken' }
+    : text.includes('user_face_label_key') ? { name: 'register.nameTaken' } : null;
+}
+
+/** A new account in three steps: who it is for, the notice to agree to, done. One request, at the end of the second. */
 export default function Register() {
   const { t, i18n } = useTranslation();
+  const navigate = useNavigate();
+  const { ask, confirmWindow } = useConfirm();
   const { legal, loading: legalLoading, failed: legalFailed, reload: reloadLegal } = useLegalDocument(i18n.language);
-  const [step, setStep] = useState<RegStep>(1);
+  const [step, setStep] = useState<0 | 1 | 2>(0);
+  const [values, setValues] = useState(EMPTY);
+  const [problems, setProblems] = useState<Problems>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [agreedDocument, setAgreedDocument] = useState<LegalResponse | null>(null);
-  const [showTerms, setShowTerms] = useState(false);
   const agreed = !!legal && agreedDocument === legal;
 
-  const validate = () => {
-    if (!name.trim()) return 'Please enter your name';
-    if (!email.trim()) return 'Please enter your email';
-    if (password.length < 6) return 'Password must be at least 6 characters';
-    if (password !== confirmPassword) return 'Passwords do not match';
-    if (!agreed) return t('register.terms.mustAgree');
-    return '';
+  const go = (next: 0 | 1 | 2) => {
+    setStep(next);
+    window.scrollTo(0, 0);
+  };
+  const line = (key: keyof Values) => ({
+    value: values[key],
+    error: problems[key] && t(problems[key]),
+    onChange: (event: { target: { value: string } }) => {
+      setValues({ ...values, [key]: event.target.value });
+      setProblems({ ...problems, [key]: undefined });
+    },
+  });
+
+  const toTerms = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const email = event.currentTarget.elements.namedItem('email') as HTMLInputElement;
+    const found = problemsOf(values, email.validity.typeMismatch);
+    setProblems(found);
+    setError('');
+    const first = Object.keys(EMPTY).find((key) => found[key as keyof Values]);
+    if (first) (event.currentTarget.elements.namedItem(first) as HTMLInputElement).focus();
+    else go(1);
   };
 
-  const handleRegister = async (e: { preventDefault: () => void }) => {
-    e.preventDefault();
+  const leave = async () => {
+    const typed = Object.values(values).some((value) => value !== '');
+    if (!typed || await ask(t('register.leaveConfirm'), { yes: t('register.leave'), no: t('register.stay') })) navigate('/login');
+  };
+
+  const handleRegister = async (event: FormEvent) => {
+    event.preventDefault();
     if (loading) return;
     if (!legal || legal.language !== legalLanguage(i18n.language)) {
       reloadLegal();
       setAgreedDocument(null);
-      setShowTerms(true);
       return;
     }
-    const err = validate();
-    if (err) { setError(err); return; }
+    if (!agreed) { setError('register.terms.mustAgree'); return; }
     setLoading(true);
     setError('');
 
     try {
+      const name = values.name.trim();
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: name.trim(),
-          face_label: name.trim(),
-          email: email.trim().toLowerCase(),
-          password,
+          name,
+          face_label: name,
+          email: values.email.trim().toLowerCase(),
+          password: values.password,
           consent: {
             terms_version: legal.terms_version,
             language: legal.language,
@@ -67,205 +116,96 @@ export default function Register() {
       const data = await res.json();
 
       if (!res.ok || !data.success) {
-        if (res.status === 409 || ['stale_terms_version', 'document_hash_mismatch'].includes(data.error || data.detail)) {
+        const answer = data.error || data.detail;
+        const taken = takenProblem(answer);
+        if (res.status === 409 || ['stale_terms_version', 'document_hash_mismatch'].includes(answer)) {
           reloadLegal();
           setAgreedDocument(null);
-          setShowTerms(true);
-          setError(t('legal.documentChanged'));
-          setLoading(false);
-          return;
+          setError('legal.documentChanged');
+        } else if (taken) {
+          setProblems(taken);
+          go(0);
+        } else {
+          setError('register.failed');
         }
-        setError(data.error || data.detail || 'Registration failed. Please try again.');
         setLoading(false);
         return;
       }
 
       // Set face session using the token returned by the backend
-      setFaceSession({ name: name.trim(), loginAt: new Date().toISOString(), u_id: data.u_id }, data.token);
-
+      setFaceSession({ name, loginAt: new Date().toISOString(), u_id: data.u_id }, data.token);
       setLoading(false);
-      setStep(2);
-      setTimeout(() => { window.location.href = '/onboarding'; }, 1500);
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Registration failed. Please try again.');
+      go(2);
+    } catch {
+      setError('register.failed');
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-[#F8F9FA] flex flex-col">
-      <header className="bg-white border-b border-gray-100 safe-area-top">
-        <div className="max-w-md mx-auto px-4 h-14 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 bg-[#0057B8] rounded-lg flex items-center justify-center">
-              <span className="text-white font-bold text-sm">M+</span>
-            </div>
-            <span className="font-semibold text-gray-900">MedAiCarePlus</span>
-          </div>
-          <LanguageSwitcher />
+    <Frame back={step === 2 ? undefined : { to: '/login', label: t('register.loginLink') }}>
+      <div className="flex flex-col gap-section">
+        <div className="flex flex-col gap-gutter-md">
+          <PageTitle>{t('register.title')}</PageTitle>
+          <Steps label={t('register.title')} now={step}
+            steps={[{ label: t('register.stepDetails') }, { label: t('register.stepTerms') }, { label: t('register.step3Done') }]} />
         </div>
-      </header>
 
-      <div className="flex-1 flex flex-col items-center justify-center px-4 py-8">
-        <div className="w-full max-w-sm mx-auto">
-          <div className="text-center mb-8">
-            <img src="/healsmart-logo.png" alt="HealSmart" className="w-60 max-w-[75%] mx-auto mb-4" />
-            <h1 className="text-2xl font-bold text-gray-900">{t('register.title')}</h1>
-            <p className="text-gray-500 mt-1">{t('register.subtitle')}</p>
-          </div>
-
-          {/* Step indicator */}
-          <div className="flex justify-center gap-8 mb-6">
-            {[{ num: 1, label: t('register.step1Account') }, { num: 2, label: t('register.step3Done') }].map(({ num, label }) => (
-              <div key={num} className={`flex flex-col items-center gap-1 ${step >= num ? 'text-[#0057B8]' : 'text-gray-300'}`}>
-                <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold ${step > num ? 'bg-[#0057B8] text-white' : step === num ? 'bg-[#0057B8] text-white' : 'bg-gray-100 border border-gray-200 text-gray-400'}`}>
-                  {step > num ? <CheckCircle2 className="w-4 h-4" /> : num}
+        {step === 0 && (
+          <div className="mx-auto flex w-full max-w-xl flex-col gap-gutter-md">
+            <Card as="div" soft raised>
+              <form noValidate onSubmit={toTerms} className="flex flex-col gap-gutter-md">
+                <h2 className="font-headline text-headline-md text-on-surface">{t('register.detailsTitle')}</h2>
+                <TextField name="name" label={t('register.name')} autoComplete="name" placeholder={t('register.namePlaceholder')} {...line('name')} />
+                <TextField name="email" type="email" label={t('register.email')} autoComplete="email" placeholder="your@email.com" {...line('email')} />
+                <TextField name="password" type="password" label={t('register.passwordLabel')} autoComplete="new-password" placeholder="••••••••" {...line('password')} />
+                <TextField name="confirmPassword" type="password" label={t('register.confirmPassword')} autoComplete="new-password" placeholder="••••••••" {...line('confirmPassword')} />
+                <div className="flex flex-col gap-gutter-sm pt-gutter-xs sm:flex-row">
+                  <Button look="filled" type="submit" className="sm:flex-1">{t('register.toTerms')}</Button>
+                  <Button onClick={() => void leave()}>{t('common.cancel')}</Button>
                 </div>
-                <span className="text-sm font-medium">{label}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
-            {step === 1 && (
-              <form onSubmit={handleRegister} className="space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">{t('register.name')}</label>
-                  <div className="relative">
-                    <User className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <input type="text" value={name} onChange={(e) => setName(e.target.value)}
-                      className="w-full pl-10 pr-4 py-4 rounded-xl bg-gray-50 border border-gray-200 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#0057B8]/30 focus:border-[#0057B8] transition-all min-h-[48px]"
-                      placeholder={t('register.namePlaceholder')} required />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">{t('register.email')}</label>
-                  <div className="relative">
-                    <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <input type="email" value={email} onChange={(e) => setEmail(e.target.value)}
-                      className="w-full pl-10 pr-4 py-4 rounded-xl bg-gray-50 border border-gray-200 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#0057B8]/30 focus:border-[#0057B8] transition-all min-h-[48px]"
-                      placeholder="your@email.com" required />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">{t('register.password')}</label>
-                  <div className="relative">
-                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
-                      className="w-full pl-10 pr-4 py-4 rounded-xl bg-gray-50 border border-gray-200 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#0057B8]/30 focus:border-[#0057B8] transition-all min-h-[48px]"
-                      placeholder="••••••••" required minLength={6} />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1.5">{t('register.confirmPassword')}</label>
-                  <div className="relative">
-                    <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                    <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)}
-                      className="w-full pl-10 pr-4 py-4 rounded-xl bg-gray-50 border border-gray-200 text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#0057B8]/30 focus:border-[#0057B8] transition-all min-h-[48px]"
-                      placeholder="••••••••" required />
-                  </div>
-                </div>
-
-                {/* Terms Agreement Checkbox */}
-                <div className="flex items-start gap-3">
-                  <input
-                    type="checkbox"
-                    id="agree-terms"
-                    checked={agreed}
-                    onChange={(e) => setAgreedDocument(e.target.checked ? legal : null)}
-                    disabled={!legal || loading}
-                    className="mt-1 w-5 h-5 rounded border-gray-300 text-[#0057B8] focus:ring-[#0057B8]"
-                  />
-                  <label htmlFor="agree-terms" className="text-sm text-gray-600">
-                    {t('register.terms.checkboxLabel')}
-                    <button type="button" onClick={() => setShowTerms(true)} className="text-[#0057B8] hover:text-[#003D82] font-medium underline">
-                      {t('register.terms.termsLink')}
-                    </button>
-                    {t('register.terms.and')}
-                    <button type="button" onClick={() => setShowTerms(true)} className="text-[#0057B8] hover:text-[#003D82] font-medium underline">
-                      {t('register.terms.privacyLink')}
-                    </button>
-                  </label>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading || !agreed || !legal}
-                  onClick={(e) => { e.preventDefault(); handleRegister(e); }}
-                  className="w-full py-4 rounded-xl bg-[#0057B8] text-white text-base font-semibold hover:bg-[#003D82] active:scale-95 transition-all flex items-center justify-center gap-2 touch-target-large disabled:opacity-50"
-                >
-                  {loading ? <><Loader2 className="w-5 h-5 animate-spin" />{t('common.loading')}</> : <><UserPlus className="w-5 h-5" />{t('register.next')}<ChevronRight className="w-4 h-4" /></>}
-                </button>
-                {error && <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-base text-red-600">{error}</div>}
-                {legalLoading && <p role="status" className="text-sm text-gray-500">{t('common.loading')}</p>}
-                {legalFailed && <div role="alert" className="space-y-2 text-red-700"><p>{t('legal.loadFailed')}</p><button type="button" onClick={reloadLegal} className="min-h-12 text-[#0057B8] font-medium">{t('legal.retry')}</button></div>}
               </form>
-            )}
+            </Card>
+            <Notice icon="face" action={<Button look="link" to="/login" end="chevron_right">{t('register.haveAccount')}</Button>}>
+              {t('register.faceOnce')}
+            </Notice>
+          </div>
+        )}
 
-            {step === 2 && (
-              <div className="text-center py-8">
-                <div className="w-16 h-16 bg-[#0057B8] rounded-full flex items-center justify-center mx-auto mb-4 shadow-lg">
-                  <CheckCircle2 className="w-8 h-8 text-white" />
+        {step === 1 && (
+          <form onSubmit={handleRegister} className="mx-auto flex w-full max-w-2xl flex-col gap-gutter-md">
+            {legalLoading && <Loading />}
+            {legalFailed && <Failed title={t('legal.loadFailed')} onRetry={reloadLegal} />}
+            {legal && <Card soft raised><LegalDocument document={legal.document} /></Card>}
+            <FormEnd page show={!!error}>
+              {error && <Notice role="alert" icon="error" tone="error">{t(error)}</Notice>}
+              {legal && (
+                <div className="flex">
+                  <Tick checked={agreed} onChange={(on) => { setAgreedDocument(on ? legal : null); setError(''); }}>
+                    {t('register.terms.checkboxLabel')}{t('register.terms.termsLink')}{t('register.terms.and')}{t('register.terms.privacyLink')}
+                  </Tick>
                 </div>
-                <h2 className="text-xl font-bold text-gray-900 mb-2">{t('register.success')}</h2>
-                <p className="text-gray-500">{t('register.redirecting')}</p>
+              )}
+              <div className="flex flex-col gap-gutter-sm sm:flex-row">
+                <Button look="filled" type="submit" disabled={!agreed} busy={loading} className="sm:flex-1">
+                  {t(loading ? 'register.creatingAccount' : 'register.submit')}
+                </Button>
+                <Button disabled={loading} onClick={() => go(0)}>{t('register.back')}</Button>
               </div>
-            )}
-          </div>
+            </FormEnd>
+          </form>
+        )}
 
-          {step === 1 && (
-            <>
-              <p className="text-center text-base text-gray-500 mt-6">
-                {t('register.haveAccount')}{' '}
-                <Link to="/login" className="text-[#0057B8] hover:text-[#003D82] font-medium transition-colors">{t('register.loginLink')}</Link>
-              </p>
-              <p className="text-center text-sm text-gray-500 mt-2">{t('register.faceOnce')}</p>
-            </>
-          )}
-        </div>
+        {step === 2 && (
+          <Card raised className="mx-auto w-full max-w-xl items-center text-center">
+            <Disc icon="check_circle_fill" tone="full" size="lg" />
+            <h2 className="font-headline text-headline-lg text-balance text-on-surface">{t('register.success')}</h2>
+            <p className="font-body text-body-lg text-pretty text-on-surface-variant">{t('register.nextSetup')}</p>
+            <Button look="filled" end="arrow_forward" className="w-full" onClick={() => { window.location.href = '/onboarding'; }}>{t('register.goOn')}</Button>
+          </Card>
+        )}
       </div>
-
-      {/* Terms & Conditions Modal */}
-      {showTerms && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div role="dialog" aria-modal="true" aria-labelledby="register-terms-title" className="bg-white rounded-2xl w-full max-w-2xl max-h-[80vh] flex flex-col shadow-2xl">
-            {/* Header */}
-            <div className="p-6 border-b border-gray-100 flex items-center justify-between">
-              <h2 id="register-terms-title" className="text-lg font-bold text-gray-900 flex items-center gap-2">
-                <FileText className="w-5 h-5 text-[#0057B8]" />
-                {t('register.terms.modalTitle')}
-              </h2>
-              <button onClick={() => setShowTerms(false)} aria-label={t('register.terms.closeButton')} className="p-2 hover:bg-gray-100 rounded-lg">
-                ✕
-              </button>
-            </div>
-
-            {/* Scrollable Content */}
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-6">
-              {legalLoading && <p role="status">{t('common.loading')}</p>}
-              {legalFailed && <div role="alert"><p>{t('legal.loadFailed')}</p><button onClick={reloadLegal} className="min-h-12 text-[#0057B8] font-medium">{t('legal.retry')}</button></div>}
-              {legal && <LegalDocument document={legal.document} />}
-            </div>
-
-            {/* Footer */}
-            <div className="p-6 border-t border-gray-100 space-y-3">
-              <button
-                onClick={() => { setAgreedDocument(legal); setShowTerms(false); }}
-                disabled={!legal || loading}
-                className="w-full py-4 bg-[#0057B8] text-white text-base rounded-xl font-medium hover:bg-[#003D82] active:scale-95 transition-all touch-target-large disabled:opacity-50"
-              >
-                {t('register.terms.agreeButton')}
-              </button>
-              <button
-                onClick={() => setShowTerms(false)}
-                className="w-full py-4 bg-gray-100 text-gray-700 text-base rounded-xl font-medium hover:bg-gray-200 active:scale-95 transition-all touch-target-large"
-              >
-                {t('register.terms.closeButton')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+      {confirmWindow}
+    </Frame>
   );
 }

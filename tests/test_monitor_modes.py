@@ -57,9 +57,9 @@ class _Detector:
 
 
 class _Faces:
-    def identify_faces(self, frame):
+    def identify_faces(self, frame, choose):
         return {"faces": [{"label": "pearl", "distance": 0.2, "box": [10, 10, 40, 40]}],
-                "error": None, "saturated": False}
+                "error": None, "boxes": [[10, 10, 40, 40]]}
 
 
 class _Emotion:

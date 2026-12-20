@@ -65,6 +65,11 @@ class FakeSide:
         events, self.events = self.events, []
         return events
 
+    async def finish(self):
+        """The chat ended on the web page: what it was still hearing ends here."""
+        self.busy = False
+        return self.poll()
+
     def close(self):
         self.closed = True
 
@@ -824,11 +829,11 @@ def test_a_named_risk_while_paused_and_out_of_view_is_still_screened(gated, capl
     assert SIDE_RISK not in caplog.text
 
 
-def test_the_cards_end_conversation_waits_until_the_servers_listener_has_screened_side_talk(gated):
+def test_a_reminder_waits_until_the_servers_listener_has_screened_side_talk(gated):
     """Side talk reaches GPT-Live as silence: only the server's listener screens it, once its segment comes
-    (_on_side_segment). So the card's End conversation waits (patient_speaking: 409 patient_speaking) from the robot's
-    speech signal, side talk too, while the listener still hears or transcribes it, and until its segment was polled; a
-    risk in it then still makes 小慈 step in. Side talk is still no patient speech for the quiet pause."""
+    (_on_side_segment). So a reminder waits (patient_speaking) from the robot's speech signal, side talk too, while the
+    listener still hears or transcribes it, and until its segment was polled; a risk in it then still makes 小慈 step
+    in. Side talk is still no patient speech for the quiet pause."""
     async def scenario():
         gated.look = TURNED
         relay, running = await _start(gated)
@@ -837,7 +842,7 @@ def test_the_cards_end_conversation_waits_until_the_servers_listener_has_screene
         assert relay._phase == "paused" and relay._last_patient_at == quiet_since
         assert relay.patient_speaking() is True                    # the listener may not have heard it start yet
         gated.side.busy = True                                     # it hears the utterance, then transcribes it
-        gated.clock.now += live_session.WEB_END_SPEECH_GAP_SECONDS + 5.0
+        gated.clock.now += live_session.SPEECH_GAP_SECONDS + 5.0
         assert relay.patient_speaking() is True
         gated.side.busy = False
         now = gated.clock.now
@@ -847,31 +852,6 @@ def test_the_cards_end_conversation_waits_until_the_servers_listener_has_screene
         await _step(gated, relay)                                  # screened: a risk, 小慈 steps in
         await _over(gated, running)
         assert gated.db.chat()["end_reason"] == "risk" and len(gated.alerts) == 1
-
-    asyncio.run(scenario())
-
-
-def test_talk_that_never_pauses_holds_the_cards_end_conversation_at_most_its_limit(gated):
-    """A TV or family chatting near the robot: the listener hears on and on. The press waits at most
-    WEB_END_TALK_MAX_SECONDS from the first press it held, then ends the chat as the card asked; a press long after
-    the last held one counts afresh."""
-    async def scenario():
-        gated.look = TURNED
-        relay, running = await _start(gated)
-        gated.side.busy = True                                     # the TV goes on and on
-        assert relay.patient_speaking() is True                    # the first press it holds
-        gated.clock.now += live_session.WEB_END_TALK_MAX_SECONDS - 0.1
-        assert relay.patient_speaking() is True
-        gated.clock.now += live_session.WEB_END_RETRY_SECONDS + 1.0   # nobody pressed for a while: counts afresh
-        assert relay.patient_speaking() is True
-        held = []
-        for _ in range(4):                                         # pressed again every 5 s
-            gated.clock.now += 5.0
-            held.append(relay.patient_speaking())
-        assert held == [True, True, True, False]                   # 20 s after this try's first press
-        assert relay.medicine_busy() is False and relay.end_on_web() is True
-        await _over(gated, running)
-        assert gated.db.chat()["end_reason"] == live_session.WEB_END_REASON and gated.alerts == []
 
     asyncio.run(scenario())
 

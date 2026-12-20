@@ -74,6 +74,12 @@ export function doseRefusal(body: unknown): DoseRefusal | null {
   return typeof detail === 'string' && REFUSALS.includes(detail) ? body as DoseRefusal : null;
 }
 
+/** The server's `detail` when a dose is not open any more as the page still showed it, and the sentence that says so. */
+export const CHANGED_SINCE: Record<string, string> = {
+  awaiting_caregiver_confirmation: 'intake.pendingConfirmation',
+  already_taken: 'intake.alreadyTaken',
+};
+
 /** The dose_not_due_yet body with both times (the Reachy card names them in its own words). */
 export interface NotDueYet {
   detail: 'dose_not_due_yet';
@@ -176,9 +182,10 @@ export function nextDose<T extends DoseTiming>(doses: T[], now = Date.now()): T 
     .sort((a, b) => scheduledAt(a) - scheduledAt(b))[0];
 }
 
+/** 20:05, whatever the browser's own habit: the medicine form and the server's sentences write it the same way. */
 export function clockTime(value: string | number | null | undefined): string {
   return value == null || value === '' ? ''
-    : new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    : new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }
 
 /**

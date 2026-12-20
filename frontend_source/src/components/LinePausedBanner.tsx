@@ -1,17 +1,21 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { clockTime } from '../lib/doses';
 import { getLineReminders, type LineReminders } from '../lib/line-admin-api';
+import Notice from './ui/Notice';
 
 const REFRESH_MS = 60_000;
 
 export function formatSince(since: string | null, language: string): string {
   if (!since) return '';
   const date = new Date(since);
-  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString(language, { dateStyle: 'medium', timeStyle: 'short' });
+  return Number.isNaN(date.getTime()) ? ''
+    : `${date.toLocaleDateString(language, { month: 'long', day: 'numeric' })} ${clockTime(since)}`;
 }
 
-/** An amber strip while the admin has paused LINE medication reminders. Errors show nothing. */
-export default function LinePausedBanner() {
+/** A notice while the admin has paused LINE medication reminders: on the first page also what goes on (`full`). Errors show
+ *  nothing. */
+export default function LinePausedBanner({ full = false }: { full?: boolean }) {
   const { t, i18n } = useTranslation();
   const [state, setState] = useState<LineReminders | null>(null);
 
@@ -25,8 +29,8 @@ export default function LinePausedBanner() {
 
   if (!state?.paused) return null;
   return (
-    <div role="status" className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 break-words">
-      {t('lineAdmin.banner', { time: formatSince(state.since, i18n.language) })}
-    </div>
+    <Notice role="status" icon="notifications_paused">
+      {t('lineAdmin.banner', { time: formatSince(state.since, i18n.language) })}{full && t('lineAdmin.bannerMore')}
+    </Notice>
   );
 }

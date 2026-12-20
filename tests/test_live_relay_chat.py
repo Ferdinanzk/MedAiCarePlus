@@ -178,6 +178,9 @@ class LiveDB:
         if "UPDATE conversation_turn SET text" in query:
             turn_id, text, metrics = args
             self.turns[turn_id - 1].update(text=text, metrics=json.loads(metrics))
+        elif "'{\"last_words\": \"unread\"}'" in query:   # live_web_end: the mark joins what the end wrote
+            row = self.conversations[args[0]]
+            row["live"] = {**(row["live"] or {}), "last_words": "unread"}
         elif "UPDATE conversation SET live" in query:
             row = self.conversations[args[0]]
             if row["ended_at"] is None:

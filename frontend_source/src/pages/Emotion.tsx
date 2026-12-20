@@ -1,326 +1,265 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useSearchParams } from 'react-router-dom';
+import MoodCamera, { type CameraMood } from '../components/MoodCamera';
+import MoodReadings from '../components/MoodReadings';
+import Badge from '../components/ui/Badge';
+import Button from '../components/ui/Button';
+import Card, { Fact } from '../components/ui/Card';
+import Disc from '../components/ui/Disc';
+import { Field } from '../components/ui/Field';
+import { PageTitle, SectionTitle } from '../components/ui/Heading';
+import Icon from '../components/ui/Icon';
+import { INPUT } from '../components/ui/input';
+import Notice from '../components/ui/Notice';
+import { useSettled } from '../hooks/useSettled';
+import { useStillHere } from '../hooks/useStillHere';
+import { fetchConsentStatus } from '../lib/consent-api';
+import { fetchMedicationEmotions, type EmotionClass } from '../lib/dose-emotion';
 import { getFaceAuthHeaders } from '../lib/face-auth';
-import { aiApi } from '../lib/ai-api';
-import MedicationEmotions from '../components/MedicationEmotions';
-import { Smile, Frown, Meh, Angry, TrendingUp, Camera, ScanFace, Loader2, AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
+import { moodDays, moodOf, moodOfDay, moodSummary, recentDays, type EmotionRecord, type MoodDay } from '../lib/mood-days';
+import { moodLook } from '../lib/mood-look';
+import { isoDate } from '../lib/scan';
 
-interface EmotionRecord {
-  id: number;
-  emotion_type: 'Angry' | 'Disgust' | 'Fear' | 'Happy' | 'Sad' | 'Surprise' | 'Neutral';
-  emotion_score: number;
-  recorded_at: string;
+/** The moods somebody can choose, by the server's names, each with the score stored when no camera gave one. */
+const MOODS = [
+  ['Happy', 0.9], ['Neutral', 0.5], ['Sad', 0.25], ['Fear', 0.35], ['Angry', 0.1], ['Disgust', 0.2], ['Surprise', 0.75],
+] as const;
+/** Days like these get a kind word about talking to somebody. */
+const LOW = ['sad', 'fear', 'angry'];
+
+const readRecords = async (): Promise<EmotionRecord[]> => {
+  const response = await fetch('/api/emotion/history', { headers: getFaceAuthHeaders() });
+  if (!response.ok) throw new Error('request_failed');
+  return response.json();
+};
+const readDoses = () => fetchMedicationEmotions(20);
+
+type List<T> = T[] | 'loading' | 'failed';
+
+/** A list that loads by itself, whatever happens to the others; only the newest answer counts. */
+function useList<T>(read: () => Promise<T[]>) {
+  const [list, setList] = useState<List<T>>('loading');
+  const asked = useRef(0);
+  const load = useCallback(async () => {
+    const request = ++asked.current;
+    const answer = await read().catch((): List<T> => 'failed');
+    if (request === asked.current) setList(answer);
+  }, [read]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void load(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [load]);
+  return { list, load, again: () => { setList('loading'); void load(); } };
 }
 
-function getAuthHeaders(): Record<string, string> {
-  return getFaceAuthHeaders();
-}
-
-const emotions = [
-  { type: 'Happy' as const, label: 'happy', icon: Smile, color: 'bg-green-50 text-green-600 border-green-200', bar: 'bg-green-400' },
-  { type: 'Neutral' as const, label: 'neutral', icon: Meh, color: 'bg-gray-50 text-gray-600 border-gray-200', bar: 'bg-gray-400' },
-  { type: 'Sad' as const, label: 'sad', icon: Frown, color: 'bg-blue-50 text-blue-600 border-blue-200', bar: 'bg-blue-400' },
-  { type: 'Angry' as const, label: 'angry', icon: Angry, color: 'bg-red-50 text-red-600 border-red-200', bar: 'bg-red-400' },
-  { type: 'Disgust' as const, label: 'disgust', icon: Frown, color: 'bg-lime-50 text-lime-700 border-lime-200', bar: 'bg-lime-400' },
-  { type: 'Fear' as const, label: 'fear', icon: Frown, color: 'bg-purple-50 text-purple-700 border-purple-200', bar: 'bg-purple-400' },
-  { type: 'Surprise' as const, label: 'surprise', icon: Smile, color: 'bg-yellow-50 text-yellow-700 border-yellow-200', bar: 'bg-yellow-400' },
-];
-
+/** How has the mood been lately? One sentence, a face for each day, and a way to note how today feels. Choosing, the
+ *  camera and the note each have a screen of their own (?view=, so the phone's back key goes one back). */
 export default function Emotion() {
-  const { t } = useTranslation();
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const [history, setHistory] = useState<EmotionRecord[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
+  const { t, i18n } = useTranslation();
+  const [params, setParams] = useSearchParams();
+  const recordList = useList(readRecords);
+  const doseList = useList(readDoses);
+  /** 小慈's camera consent was given once and taken back. */
+  const [cameraOff, setCameraOff] = useState(false);
+  const [chosen, setChosen] = useState<CameraMood | null>(null);
   const [note, setNote] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
-  const [aiMode, setAiMode] = useState(false);
-  const [cameraOn, setCameraOn] = useState(false);
-  const [aiLoading, setAiLoading] = useState(false);
-  const [aiError, setAiError] = useState('');
-  const [aiResult, setAiResult] = useState<{ emotion_type?: string; emotion_score?: number; probabilities?: Record<string, number> } | null>(null);
-  const [alertStatus, setAlertStatus] = useState<'sent' | 'failed' | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  /** How the last note went; 'failed' only when the answer came after the person had left that screen. */
+  const [saved, setSaved] = useState<'saved' | 'savedLow' | 'saveFailed' | null>(null);
 
   useEffect(() => {
-    fetchHistory();
-    return () => {
-      stopCamera();
-    };
+    fetchConsentStatus().then(status => setCameraOff(status.scopes?.robot_camera?.granted === false)).catch(() => undefined);
   }, []);
 
-  useEffect(() => {
-    if (aiMode && !cameraOn) {
-      startCamera();
-    } else if (!aiMode) {
-      stopCamera();
-    }
-  }, [aiMode, cameraOn]);
+  const wanted = params.get('view');
+  const view = wanted === 'choose' || wanted === 'camera' || (wanted === 'note' && chosen) ? wanted : null;
+  useEffect(() => { window.scrollTo(0, 0); }, [view]);
+  // After a reload no mood is chosen any more: the days are shown, and the address says so too
+  useEffect(() => { if (wanted && !view) setParams({}, { replace: true }); }, [wanted, view, setParams]);
+  const stillHere = useStillHere(view ?? 'days');
+  // "Save" can come up under the mood that was pressed
+  const settled = useSettled(view ?? 'days');
 
-  const startCamera = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
-      setCameraOn(true);
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
-    } catch {
-      setAiError('Camera access denied or not available');
-    }
+  const keep = (mood: CameraMood) => {
+    setChosen(mood);
+    setSaveFailed(false);
+    setParams({ view: 'note' });
   };
 
-  const stopCamera = () => {
-    const stream = videoRef.current?.srcObject as MediaStream | null;
-    stream?.getTracks().forEach((t) => t.stop());
-    setCameraOn(false);
-  };
-
-  const handleAiDetect = async () => {
-    if (!videoRef.current || !cameraOn) return;
-    setAiLoading(true);
-    setAiError('');
-    setAiResult(null);
-
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width = videoRef.current.videoWidth;
-      canvas.height = videoRef.current.videoHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas not available');
-      ctx.drawImage(videoRef.current, 0, 0);
-
-      const blob = await new Promise<Blob>((resolve) =>
-        canvas.toBlob((b) => resolve(b!), 'image/jpeg', 0.9)
-      );
-      const file = new File([blob], 'emotion.jpg', { type: 'image/jpeg' });
-      const result = await aiApi.analyzeEmotion(file);
-
-      if (result.error) {
-        setAiError(result.error);
-      } else if (result.detected && result.emotion_type) {
-        setAiResult(result);
-        setSelected(result.emotion_type);
-      } else {
-        setAiError('No face detected. Please try again.');
-      }
-    } catch (e: unknown) {
-      setAiError(e instanceof Error ? e.message : 'Emotion detection failed');
-    }
-    setAiLoading(false);
-  };
-
-  const fetchHistory = async () => {
-    setLoading(true);
-    const res = await fetch('/api/emotion/history', { headers: getAuthHeaders() });
-    if (res.ok) {
-      const data = await res.json() as EmotionRecord[];
-      setHistory(data.map((r) => ({ ...r, recorded_at: r.recorded_at || new Date().toISOString() })));
-    }
-    setLoading(false);
-  };
-
-  const handleSubmit = async () => {
-    if (!selected) return;
-    setSubmitting(true);
-    setAlertStatus(null);
-    const score = aiResult?.emotion_score ?? ({
-      Happy: 0.9,
-      Neutral: 0.5,
-      Surprise: 0.75,
-      Fear: 0.35,
-      Sad: 0.25,
-      Disgust: 0.2,
-      Angry: 0.1,
-    }[selected] || 0.5);
-    const res = await fetch('/api/emotion/log', {
+  const submit = async () => {
+    if (!chosen) return;
+    const here = stillHere();
+    setSaving(true);
+    setSaveFailed(false);
+    const score = chosen.emotion_score ?? MOODS.find(([type]) => type === chosen.emotion_type)?.[1] ?? 0.5;
+    const response = await fetch('/api/emotion/log', {
       method: 'POST',
-      headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ emotion_type: selected, emotion_score: score, note: note || '' }),
-    });
-    if (!res.ok) {
-      setAlertStatus('failed');
-    } else {
-      // Backend handles LINE notifications server-side
-      setAlertStatus(selected === 'Sad' || selected === 'Angry' ? 'sent' : null);
+      headers: { ...getFaceAuthHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ emotion_type: chosen.emotion_type, emotion_score: score, note: note || '' }),
+    }).catch(() => null);
+    setSaving(false);
+    if (!response?.ok) {
+      if (here()) setSaveFailed(true);
+      else setSaved('saveFailed');
+      return;
     }
-    setSelected(null);
+    setSaved(chosen.emotion_type === 'Sad' || chosen.emotion_type === 'Angry' ? 'savedLow' : 'saved');
+    void recordList.load();
+    if (!here()) return;
+    setChosen(null);
     setNote('');
-    setAiResult(null);
-    setAiMode(false);
-    fetchHistory();
-    setSubmitting(false);
+    setParams({}, { replace: true });
   };
 
-  if (loading) {
+  if (view) {
+    const mood = chosen && moodOf(chosen.emotion_type);
     return (
-      <div className="flex flex-col items-center justify-center h-64 gap-3">
-        <Loader2 className="w-8 h-8 animate-spin text-[#0057B8]" />
-        <span className="text-gray-500 text-base">{t('common.loading')}</span>
+      <div className={`mx-auto flex max-w-xl flex-col gap-gutter-lg ${view === 'camera' ? 'low:max-w-4xl' : ''}`}>
+        <PageTitle>{t(`emotion.${view}Title`)}</PageTitle>
+        {view === 'choose' && (
+          <>
+            <ul className="grid grid-cols-2 gap-gutter-sm lg:grid-cols-4">
+              {MOODS.map(([type]) => (
+                <li key={type} className="flex min-w-0 last:col-span-2">
+                  <Card as="button" tight className="items-center" onClick={() => keep({ emotion_type: type })}>
+                    <Disc {...moodLook(moodOf(type))} size="lg" face />
+                    <span className="max-w-full text-center font-title text-title-md text-on-surface [overflow-wrap:anywhere]">{t(`emotion.${moodOf(type)}`)}</span>
+                  </Card>
+                </li>
+              ))}
+            </ul>
+            <Button icon="photo_camera" onClick={() => setParams({ view: 'camera' })}>{t('emotion.useCamera')}</Button>
+          </>
+        )}
+        {view === 'camera' && <MoodCamera onKeep={keep} />}
+        {view === 'note' && mood && (
+          <Card raised>
+            <div className="flex flex-wrap items-center gap-gutter-md">
+              <Disc {...moodLook(mood)} size="lg" face />
+              <p className="font-headline text-headline-md text-on-surface">{t(`emotion.${mood}`)}</p>
+            </div>
+            <Field label={t('emotion.note')}>
+              {control => <textarea {...control} value={note} onChange={event => setNote(event.target.value)} rows={3} className={INPUT} />}
+            </Field>
+            {saveFailed && <Notice role="alert" icon="error" tone="error">{t('emotion.saveFailed')}</Notice>}
+            <Button look="filled" icon="check_circle" busy={saving} asleep={!settled} onClick={() => void submit()}>{t('emotion.save')}</Button>
+          </Card>
+        )}
       </div>
     );
   }
 
+  const records = Array.isArray(recordList.list) ? recordList.list : [];
+  const doses = Array.isArray(doseList.list) ? doseList.list : [];
+  const loading = recordList.list === 'loading' || doseList.list === 'loading';
+  const missing = [recordList, doseList].filter(({ list }) => list === 'failed');
+  const complete = !loading && missing.length === 0;
+  const days = recentDays(moodDays(records, doses));
+  const summary = moodSummary(days);
+  const sentence = () => {
+    if (summary.kind === 'none') return t('emotion.none');
+    if (summary.kind === 'few') return t('emotion.few', { count: summary.count });
+    const start = summary.kind === 'mixed' ? t('emotion.mixed') : t(`emotion.mostly.${summary.mood}`);
+    return `${start}${summary.sad > 0 ? t('emotion.sadDays', { count: summary.sad }) : ''}${t('emotion.stop')}`;
+  };
+
+  const today = isoDate(new Date());
+  const dayName = ({ day }: MoodDay) => {
+    if (day === today) return t('emotion.today');
+    const [year, month, date] = day.split('-').map(Number);
+    return new Date(year, month - 1, date).toLocaleDateString(i18n.language, { month: 'short', day: 'numeric', weekday: 'short' });
+  };
+
+  const list = (moods: EmotionClass[]) => moods.map(mood => t(`emotion.${mood}`)).join(t('emotion.comma'));
+  // What somebody noted comes first and says so; what the camera and the voice suggested follows.
+  const besides = ({ said, looked }: MoodDay) => {
+    const others = (said.length > 0 ? said : looked).slice(1);
+    return [others.length > 0 ? t('emotion.also', { moods: list(others) }) : '',
+      said.length > 0 && looked.length > 0 ? t('emotion.looked', { moods: list(looked) }) : ''].filter(Boolean).join(t('emotion.then'));
+  };
+
+  // The sentence about how it has been needs both lists. Without one of them the page says which part is missing.
+  let headline: ReactNode;
+  if (loading) {
+    headline = (
+      <p role="status" className="flex min-h-[60px] items-center gap-gutter-sm font-body text-body-lg text-on-surface-variant">
+        <Icon name="progress_activity" className="animate-spin text-headline-md text-primary" />{t('common.loading')}
+      </p>
+    );
+  } else if (missing.length > 0) {
+    headline = (
+      <>
+        <div className="flex items-start gap-gutter-sm">
+          <Icon name="cloud_off" className="mt-[0.1875rem] text-headline-md text-error" />
+          <p role="alert" className="min-w-0 font-headline text-headline-md text-on-surface">
+            {t(missing.length > 1 ? 'emotion.unread' : recordList.list === 'failed' ? 'emotion.unreadNotes' : 'emotion.unreadDoses')}
+          </p>
+        </div>
+        {missing.length === 1 && <p className="font-body text-body-lg text-on-surface-variant">{t(days.length > 0 ? 'emotion.onlyPart' : 'emotion.restEmpty')}</p>}
+        <Button icon="refresh" onClick={() => missing.forEach(({ again }) => again())}>{t('home.tryAgain')}</Button>
+      </>
+    );
+  } else {
+    headline = (
+      <>
+        <p className="font-headline text-headline-md text-pretty text-on-surface">{sentence()}</p>
+        {days.length === 0 && <p className="font-body text-body-lg text-on-surface-variant">{t(cameraOff ? 'emotion.noneCameraOff' : 'emotion.noneHelp')}</p>}
+      </>
+    );
+  }
+
   return (
-    <div className="space-y-6">
-      <h2 className="text-2xl font-bold text-gray-900">{t('emotion.title')}</h2>
-
-      {/* Mode Toggle */}
-      <div className="flex gap-2">
-        <button
-          onClick={() => { setAiMode(false); setAiError(''); setAiResult(null); }}
-          className={`flex-1 py-3 rounded-xl text-base font-medium transition-all ${
-            !aiMode ? 'bg-[#0057B8] text-white' : 'bg-white border border-gray-200 text-gray-600'
-          }`}
-        >
-          {t('emotion.manual')}
-        </button>
-        <button
-          onClick={() => { setAiMode(true); setSelected(null); setAiError(''); }}
-          className={`flex-1 py-3 rounded-xl text-base font-medium transition-all flex items-center justify-center gap-2 ${
-            aiMode ? 'bg-[#0057B8] text-white' : 'bg-white border border-gray-200 text-gray-600'
-          }`}
-        >
-          <ScanFace className="w-4 h-4" />
-          {t('emotion.aiDetect')}
-        </button>
+    <div className="flex flex-col gap-section">
+      <PageTitle>{t('emotion.title')}</PageTitle>
+      {saved && (
+        <Notice role={saved === 'saveFailed' ? 'alert' : 'status'} icon={saved === 'saveFailed' ? 'error' : 'check_circle'} tone={saved === 'saveFailed' ? 'error' : 'fine'}>
+          {t(`emotion.${saved}`)}
+        </Notice>
+      )}
+      {/* On a wide screen the days stand beside the sentence, every reading under it */}
+      <div className="grid grid-cols-1 items-start gap-section lg:grid-cols-2 lg:grid-rows-[auto_1fr] lg:gap-x-gutter-lg">
+        <Card raised className="min-w-0">
+          {headline}
+          {/* Beside every low day that is shown, whatever else could not be read */}
+          {days.some(day => [moodOfDay(day), ...day.said].some(mood => LOW.includes(mood))) && (
+            <p className="font-body text-body-lg text-on-surface-variant">{t('emotion.talk')}</p>
+          )}
+          <Button look="filled" icon="edit_note" onClick={() => { setSaved(null); setChosen(null); setParams({ view: 'choose' }); }}>{t('emotion.noteToday')}</Button>
+          {(complete || days.length > 0) && (
+            <Fact icon="info"><span className="text-on-surface-variant">{t(days.some(day => day.said.length > 0) ? 'emotion.disclaimerNoted' : 'emotion.disclaimer')}</span></Fact>
+          )}
+        </Card>
+        {days.length > 0 && (
+          <section aria-labelledby="days-title" className="flex min-w-0 flex-col gap-gutter-sm lg:col-start-2 lg:row-span-2 lg:row-start-1">
+            <SectionTitle id="days-title">{t('emotion.byDay')}</SectionTitle>
+            <ul aria-labelledby="days-title" className="divide-y divide-outline-variant/40 rounded-xl border border-outline-variant/50 bg-surface-container-lowest px-gutter-md shadow-sm">
+              {days.map(day => (
+                <li key={day.day} className="flex flex-wrap items-center gap-x-gutter-md gap-y-gutter-xs py-gutter-sm">
+                  <Disc {...moodLook(moodOfDay(day))} face />
+                  <div className="min-w-0 flex-[1_1_11rem]">
+                    <div className="flex flex-wrap items-center justify-between gap-x-gutter-sm">
+                      <p>
+                        <span className="block font-label text-label-sm text-on-surface-variant">{dayName(day)}</span>
+                        <span className="block font-title text-title-md text-on-surface">{t(`emotion.${moodOfDay(day)}`)}</span>
+                      </p>
+                      {day.said.length > 0 && <Badge small tone="quiet" icon="edit_note">{t('emotion.own')}</Badge>}
+                    </div>
+                    {besides(day) && <p className="font-body text-body-md text-on-surface-variant">{besides(day)}</p>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        <div className="flex min-w-0 flex-col gap-gutter-md empty:hidden lg:col-start-1">
+          {cameraOff && complete && (
+            <Notice icon="videocam_off" action={<Button look="link" to="/settings/robot" end="chevron_right">{t('family.goToSettings')}</Button>}>{t('emotion.cameraOff')}</Notice>
+          )}
+          {doses.length + records.length > 0 && <MoodReadings doses={doses} records={records} />}
+        </div>
       </div>
-
-      {aiMode ? (
-        <div className="space-y-4">
-          <div className="relative aspect-[4/3] bg-gray-900 rounded-2xl overflow-hidden">
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted
-              className="w-full h-full object-cover"
-            />
-            {!cameraOn && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center text-white">
-                <Camera className="w-12 h-12 mb-3 opacity-60" />
-                <p className="text-base opacity-80">Camera starting...</p>
-              </div>
-            )}
-            <div className="absolute inset-0 border-2 border-[#0057B8]/40 rounded-xl opacity-50 pointer-events-none" />
-          </div>
-
-          <button
-            onClick={handleAiDetect}
-            disabled={aiLoading || !cameraOn}
-            className="w-full py-4 bg-[#0057B8] text-white text-base rounded-xl font-medium hover:bg-[#003D82] active:scale-95 transition-all disabled:opacity-50 flex items-center justify-center gap-2 touch-target-large"
-          >
-            {aiLoading ? <Loader2 className="w-5 h-5 animate-spin" /> : <ScanFace className="w-5 h-5" />}
-            {aiLoading ? t('common.loading') : t('emotion.detectEmotion')}
-          </button>
-
-          {aiError && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-base text-red-600 flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4" />
-              {aiError}
-            </div>
-          )}
-
-          {aiResult && (
-            <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl">
-              <p className="font-medium text-gray-900">
-                Detected: {t(`emotion.${(aiResult.emotion_type || '').toLowerCase()}`)}
-              </p>
-              <p className="text-base text-gray-600">
-                Confidence: {((aiResult.emotion_score || 0) * 100).toFixed(1)}%
-              </p>
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="grid grid-cols-2 gap-3">
-          {emotions.map((e) => {
-            const Icon = e.icon;
-            const isSelected = selected === e.type;
-            return (
-              <button
-                key={e.type}
-                onClick={() => setSelected(e.type)}
-                className={`p-4 rounded-xl border-2 flex flex-col items-center gap-2 transition-all active:scale-95 ${
-                  isSelected ? `${e.color} border-current` : 'bg-white border-gray-200 hover:border-gray-300'
-                }`}
-              >
-                <Icon className={`w-8 h-8 ${isSelected ? 'scale-110' : ''} transition-transform`} />
-                <span className="font-medium">{t(`emotion.${e.label}`)}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {selected && (
-        <div className="space-y-3">
-          <div>
-            <label className="block text-base font-medium text-gray-700 mb-1">{t('emotion.note')}</label>
-            <textarea
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              className="w-full px-4 py-2.5 border border-gray-300 rounded-xl focus:ring-2 focus:ring-[#0057B8]/30 focus:border-[#0057B8] outline-none bg-white"
-              rows={3}
-              placeholder="..."
-            />
-          </div>
-          <button
-            onClick={handleSubmit}
-            disabled={submitting}
-            className="w-full py-4 bg-[#0057B8] text-white text-base rounded-xl font-medium hover:bg-[#003D82] active:scale-95 transition-all disabled:opacity-50 touch-target-large"
-          >
-            {submitting ? t('common.loading') : t('emotion.submit')}
-          </button>
-        </div>
-      )}
-
-      {/* Alert status */}
-      {alertStatus === 'sent' && (
-        <div className="p-3 bg-green-50 border border-green-200 rounded-lg text-base text-green-700 flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4" />
-          {t('emotion.lowEmotionWarning')}
-        </div>
-      )}
-      {alertStatus === 'failed' && (
-        <div className="p-3 bg-orange-50 border border-orange-200 rounded-lg text-base text-orange-700 flex items-center gap-2">
-          <XCircle className="w-4 h-4" />
-          {t('emotion.alertFailed')}
-        </div>
-      )}
-
-      {/* Facial expression while medicine was taken (camera dose sessions) */}
-      <MedicationEmotions />
-
-      {/* History Chart */}
-      {history.length > 0 && (
-        <div className="bg-white rounded-2xl p-5 border border-gray-100 shadow-sm hover:shadow-md transition-all duration-300 hover:border-gray-200">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="font-semibold text-gray-900 flex items-center gap-2">
-              <TrendingUp className="w-5 h-5 text-[#0057B8]" />
-              {t('emotion.history')}
-            </h3>
-          </div>
-          <div className="flex items-end gap-2 h-32">
-            {[...history].reverse().map((record) => {
-              const emotion = emotions.find((e) => e.type === record.emotion_type);
-              const height = Math.max(20, record.emotion_score * 100);
-              return (
-                <div
-                  key={record.id}
-                  className="flex-1 flex flex-col items-center gap-1"
-                >
-                  <div
-                    className={`w-full rounded-t-lg ${emotion?.bar || 'bg-gray-400'} transition-all`}
-                    style={{ height: `${height}%` }}
-                  />
-                  <span className="text-2xs text-gray-400">
-                    {new Date(record.recorded_at).toLocaleDateString('zh-TW', { month: 'numeric', day: 'numeric' })}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

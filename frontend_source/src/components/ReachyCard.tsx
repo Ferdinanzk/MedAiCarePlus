@@ -1,12 +1,25 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BellRing, Bot, Copy, Loader2, MessageCircle, MessageCircleOff, Mic, MicOff, Pill } from 'lucide-react';
 import LegalDocument from './LegalDocument';
+import { formatSince } from './LinePausedBanner';
 import DoseResetButton from './DoseResetButton';
+import Badge from './ui/Badge';
+import Button from './ui/Button';
+import Card, { Panel } from './ui/Card';
+import { TextField } from './ui/Field';
+import FoldCard from './ui/FoldCard';
+import FormEnd from './ui/FormEnd';
+import { SectionTitle } from './ui/Heading';
+import Icon from './ui/Icon';
+import Notice from './ui/Notice';
+import SwitchRow, { Switches } from './ui/SwitchRow';
+import Xiaoci from './ui/Xiaoci';
+import { useConfirm } from './ui/useConfirm';
 import { fetchConsentStatus, fetchLegal, legalLanguage, postConsent, type LegalResponse } from '../lib/consent-api';
 import { clockTime, doseRefusal, dueDose, hasReplyFor, nextDose, notDueYet, refusalMessage, rememberRefusal } from '../lib/doses';
 import { deleteAllMemory } from '../lib/memory-api';
 import { fetchOverdoseProtection, notifyApi } from '../lib/notify-api';
+import { useMenuAway } from '../hooks/useMenuAway';
 import { ApiError, endCheckin, endDemoDose, fetchReachyStatus, fetchTodayDoses, pairReachy, queueReachyTask, startCheckin, startDemoDose, unpairReachy, updateReachySettings, type ReachyStatus, type RobotCamera } from '../lib/reachy-api';
 
 const CHECKIN_SCOPES = ['robot_microphone', 'cloud_voice', 'conversation_analysis', 'safety_alerts'];
@@ -32,22 +45,10 @@ const KEBBI_REREAD_MS = 2000;
 const KEBBI_DEVICE = 'kebbi_device';
 type KebbiNotice = 'Wait' | 'Done' | 'NoLaptop' | 'Medicine' | 'Failed';
 const pause = (ms: number) => new Promise<null>(resolve => window.setTimeout(resolve, ms, null));
-/** What an End conversation press got: the chat it was about, and the answer (the chat ended, live or text; it had
- *  ended; a refusal: a medicine step or a reminder runs, the patient is speaking, the chat is ending by itself; or any
- *  other failure). */
-type ChatNotice = { chat: string; kind: 'done' | 'doneText' | 'gone' | 'medicine' | 'speaking' | 'ending' | 'failed' };
-/** The server's 409 details for a press, and the notice each one gives. */
-const CHAT_REFUSALS = new Map<string, ChatNotice['kind']>([
-  ['medicine_in_progress', 'medicine'], ['patient_speaking', 'speaking'], ['chat_ending', 'ending'],
-  ['no_chat_running', 'gone'],
-]);
-const CHAT_NOTICE_TEXT: Record<ChatNotice['kind'], string> = {
-  done: 'reachy.endChatDone', doneText: 'reachy.endChatDoneText', gone: 'reachy.endChatGone',
-  medicine: 'reachy.endChatMedicine', speaking: 'reachy.endChatSpeaking', ending: 'reachy.endChatEnding',
-  failed: 'reachy.endChatFailed',
-};
-/** The answers shown right under the button, which stays to be pressed again. */
-const UNDER_BUTTON: ChatNotice['kind'][] = ['medicine', 'speaking', 'ending', 'failed'];
+/** An End conversation press: the chat it was about, and how it stands (on its way, so the button itself says the chat
+ *  is ending; the chat ended, live or text; it had ended before; or the press failed). */
+type ChatNotice = { chat: string; kind: 'pressed' | 'done' | 'doneText' | 'gone' | 'failed' };
+const CHAT_OVER = { done: 'reachy.endChatDone', doneText: 'reachy.endChatDoneText', gone: 'reachy.endChatGone' } as const;
 
 const onVisibilityChange = (notify: () => void) => {
   document.addEventListener('visibilitychange', notify);
@@ -65,8 +66,33 @@ const notDueNotice = (name: string, dose: { scheduled_time?: string | null; due_
   ({ key: 'reachy.testAlertNotDue', name, time: clockTime(dose.scheduled_time), from: clockTime(dose.due_from),
      noDose: true });
 
-export default function ReachyCard() {
+const TITLE = 'font-title text-title-lg text-on-surface';
+const TEXT = 'font-body text-body-md text-on-surface-variant';
+
+/** A grey box with words and the buttons that belong to them. */
+const Box = ({ children }: { children: ReactNode }) => <Panel><div className="flex flex-col gap-gutter-sm">{children}</div></Panel>;
+
+/** A notice to agree to, word for word, with both answers in sight under it while it is read. */
+function NoticeToAccept({ document, accept, onAccept, onCancel, busy }: {
+  document: LegalResponse['document']; accept: string; onAccept: () => void; onCancel: () => void; busy: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col gap-gutter-sm">
+      <Card as="div" soft><LegalDocument document={document} /></Card>
+      <FormEnd page show={false}>
+        <div className="flex flex-col gap-gutter-sm sm:flex-row">
+          <Button look="filled" onClick={onAccept} disabled={busy} className="sm:flex-1">{accept}</Button>
+          <Button onClick={onCancel}>{t('common.cancel')}</Button>
+        </div>
+      </FormEnd>
+    </div>
+  );
+}
+
+export default function ReachyCard({ children }: { children?: ReactNode }) {
   const { t, i18n } = useTranslation();
+  const { ask, confirmWindow } = useConfirm();
   const [status, setStatus] = useState<ReachyStatus | null>(null);
   const [consented, setConsented] = useState(false);
   const [listening, setListening] = useState(false);
@@ -77,6 +103,7 @@ export default function ReachyCard() {
   const [notice, setNotice] = useState<LegalResponse | null>(null);
   const [memoryNotice, setMemoryNotice] = useState<LegalResponse | null>(null);
   const [token, setToken] = useState('');
+  useMenuAway(token !== '');   // the key is shown only once: a wrong tap would lose it
   const [kebbiNotice, setKebbiNotice] = useState<KebbiNotice | null>(null);
   /** The robot (device_id) Kebbi was last told to be, kept on Kebbi. Only Kebbi has its key, so it is online once
    *  Kebbi uses it, and while it is there is nothing to connect. */
@@ -191,13 +218,12 @@ export default function ReachyCard() {
   }, [status, visible, rereadsFailed, showStatus]);
   const runningChat = status?.chat_id ?? null;
   // A notice about one chat goes once another chat runs: "Conversation ended" over a new chat's button would
-  // contradict it, and a refusal was about the chat before.
+  // contradict it, and a failed press was about the chat before.
   if (chatNotice && runningChat !== null && runningChat !== chatNotice.chat) setChatNotice(null);
   /** The chat whose End conversation button shows: the one the server says runs, unless a press already ended it. */
   const shownChat = runningChat !== null && runningChat !== endedChat ? runningChat : null;
-  /** A refusal or a failure of the last press, shown right under the button while that chat still shows. */
-  const chatRefusal = chatNotice && chatNotice.chat === shownChat && UNDER_BUTTON.includes(chatNotice.kind)
-    ? chatNotice : null;
+  /** The last press on that chat: on its way, or failed (said right under the button, which stays to be pressed again). */
+  const shownPress = chatNotice && chatNotice.chat === shownChat ? chatNotice.kind : null;
   // A press's answer appears where the press was, but a phone's fixed bottom bar can cover it (a button just above
   // the bar puts the words under it): it is scrolled into view, its scroll margins clearing the bar and the header.
   const chatNoticeRef = useRef<HTMLParagraphElement>(null);
@@ -245,7 +271,7 @@ export default function ReachyCard() {
   const connectKebbi = () => run(async () => {
     setKebbiNotice(null);
     const kebbi = window.Kebbi;
-    if (!kebbi || !confirm(t('reachy.connectKebbiConfirm'))) return;
+    if (!kebbi || !await ask(t('reachy.connectKebbiConfirm'), { yes: t('reachy.connectKebbiYes') })) return;
     const state = kebbi.state();   // before pairing, which disconnects the account's other robot
     if (state !== 'ready') {
       setKebbiNotice(state === 'medicine' ? 'Medicine' : 'NoLaptop');
@@ -273,7 +299,7 @@ export default function ReachyCard() {
     : kebbiNotice === 'Done' ? null : kebbiNotice;
 
   const unpair = () => run(async () => {
-    if (!confirm(t('reachy.unpairConfirm'))) return;
+    if (!await ask(t('reachy.unpairConfirm'), { yes: t('reachy.unpair'), no: t('reachy.keepPaired') })) return;
     setToken('');
     showStatus(await unpairReachy());
   });
@@ -289,7 +315,7 @@ export default function ReachyCard() {
   // Withdrawing memory always offers to delete the notes too (memory notice §5).
   const withdrawMemory = async () => {
     await postMemory(false);
-    if (confirm(t('memory.deleteAllConfirm'))) await deleteAllMemory();
+    if (await ask(t('memory.deleteAllConfirm'), { yes: t('common.delete'), no: t('memory.keepNotes'), danger: true })) await deleteAllMemory();
   };
 
   const toggleMemory = (value: boolean) => run(async () => {
@@ -308,7 +334,7 @@ export default function ReachyCard() {
   });
 
   const withdraw = () => run(async () => {
-    if (!confirm(t(memory ? 'reachy.withdrawConfirmMemory' : 'reachy.withdrawConfirm'))) return;
+    if (!await ask(t(memory ? 'reachy.withdrawConfirmMemory' : 'reachy.withdrawConfirm'), { yes: t('settings.turnOff'), no: t('settings.keepOn') })) return;
     const legal = await fetchLegal('robot', i18n.language);
     if (status?.paired) await unpairReachy();
     await postConsent({
@@ -360,7 +386,7 @@ export default function ReachyCard() {
   });
 
   const toggleCheckins = (value: boolean) => run(async () => {
-    if (!value && memory && !confirm(t('reachy.checkinsOffConfirmMemory'))) return;
+    if (!value && memory && !await ask(t('reachy.checkinsOffConfirmMemory'), { yes: t('settings.turnOff'), no: t('settings.keepOn') })) return;
     const legal = await fetchLegal('robot', i18n.language);
     // On: everything a check-in needs (the notice: check-ins only with safety alerts). Off: the conversation
     // scopes only; the microphone stays as the "I finished" switch has it.
@@ -382,19 +408,19 @@ export default function ReachyCard() {
     await refresh();
   });
 
-  // "End conversation", for when 小慈 missed the goodbye: the running chat ends as after one. The button goes only once
-  // the server answered OK. A chat that had ended meanwhile reloads the card; a refusal (a medicine step or a reminder
-  // runs, the patient is speaking, the chat is already ending) or any other failure says why right under the button
-  // and keeps it, never only in the card's alert at its bottom.
+  // "End conversation", for when 小慈 missed the goodbye: the running chat ends at the first press, whatever goes on in
+  // it. The button says so from the press on and goes once the server answered OK. A chat that had ended meanwhile
+  // (no_chat_running, the one refusal) reloads the card; a failure is said right under the button and keeps it, never
+  // only in the card's alert at its bottom.
   const endChat = (id: string) => run(async () => {
-    setChatNotice(null);
+    setChatNotice({ chat: id, kind: 'pressed' });
     try {
       const result = await endCheckin(id);
       setChatNotice({ chat: id, kind: result.live ? 'done' : 'doneText' });
     } catch (cause) {
-      const refusal = cause instanceof ApiError && cause.status === 409 ? CHAT_REFUSALS.get(cause.message) : undefined;
-      setChatNotice({ chat: id, kind: refusal ?? 'failed' });
-      if (refusal !== 'gone') return;
+      const gone = cause instanceof ApiError && cause.message === 'no_chat_running';
+      setChatNotice({ chat: id, kind: gone ? 'gone' : 'failed' });
+      if (!gone) return;
     }
     setEndedChat(id);
     await refresh().catch(() => undefined);   // the chat has ended either way; the re-reads catch up
@@ -501,305 +527,269 @@ export default function ReachyCard() {
   // The memory notice opens next to what asked for it: the reminder after pairing again (shown before the memory
   // switch exists, which needs a paired robot), or the switch.
   const memoryNoticeView = memoryNotice && (
-    <div className="space-y-4">
-      <div className="max-h-96 overflow-y-auto rounded-xl border border-gray-100 p-4"><LegalDocument document={memoryNotice.document} /></div>
-      <div className="flex flex-col sm:flex-row gap-3">
-        <button onClick={acceptMemory} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('memory.acceptNotice')}</button>
-        <button onClick={() => setMemoryNotice(null)} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium">{t('common.cancel')}</button>
-      </div>
-    </div>
+    <NoticeToAccept document={memoryNotice.document} accept={t('memory.acceptNotice')} busy={busy}
+      onAccept={acceptMemory} onCancel={() => setMemoryNotice(null)} />
   );
+  const kebbiGood = kebbiShown === 'Wait' || kebbiShown === 'Done';
+  /** "Talk to Reachy now" is said under its own button, the rest under the test button. */
+  const talkQueued = testNotice?.key === 'conversations.checkinQueued';
 
   return (
-    <section className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm space-y-4" aria-labelledby="reachy-title">
-      <div className="flex items-center gap-3">
-        <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center"><Bot className="w-5 h-5 text-[#0057B8]" /></div>
-        <div>
-          <h2 id="reachy-title" className="text-base font-semibold text-gray-900">{t('reachy.title')}</h2>
-          <p className="text-xs text-gray-500">{t('reachy.subtitle')}</p>
+    <>
+    <section className="flex flex-col gap-gutter-md" aria-labelledby="reachy-title">
+      <Card as="div" raised>
+        <div className="flex flex-wrap items-center gap-gutter-md">
+          <Xiaoci />
+          <div className="min-w-0 flex-[1_1_9rem]">
+            <h2 id="reachy-title" className={TITLE}>{t('reachy.title')}</h2>
+            <p className={TEXT}>{t('reachy.subtitle')}</p>
+          </div>
+          {status?.paired && (status.online ? <Badge tone="fine" dot>{t('reachy.online')}</Badge>
+            : <Badge tone="look" icon="cloud_off">{t('reachy.offline')}</Badge>)}
         </div>
-      </div>
 
-      {status === null && !error && <p role="status" className="text-sm text-gray-500 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" />{t('common.loading')}</p>}
+        {status === null && !error && (
+          <p role="status" className={`flex items-center gap-gutter-sm ${TEXT}`}>
+            <Icon name="progress_activity" className="animate-spin text-headline-md text-primary" />{t('common.loading')}
+          </p>
+        )}
 
-      {status && !consented && !notice && (
-        <button onClick={openNotice} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">
-          {t('reachy.reviewNotice')}
-        </button>
-      )}
+        {status === null && error && (
+          <Notice role="alert" icon="cloud_off" tone="error"
+            action={<Button look="link" icon="refresh" onClick={() => { setError(''); refresh().catch(() => setError('reachy.loadFailed')); }}>{t('home.tryAgain')}</Button>}>
+            {t(error)}
+          </Notice>
+        )}
+
+        {status && !consented && !notice && (
+          <Button look="filled" icon="description" onClick={openNotice} disabled={busy}>{t('reachy.reviewNotice')}</Button>
+        )}
+
+        {status && consented && window.Kebbi && (
+          <>
+            {kebbiShown !== 'Done' && (
+              <Button look="filled" icon="link" onClick={connectKebbi} disabled={busy} busy={kebbiShown === 'Wait'}>{t('reachy.connectKebbi')}</Button>
+            )}
+            {kebbiShown && (
+              <Notice role={kebbiGood ? 'status' : 'alert'} icon={kebbiShown === 'Done' ? 'check_circle' : kebbiGood ? 'info' : 'error'}
+                tone={kebbiShown === 'Done' ? 'fine' : kebbiGood ? 'info' : 'look'}>
+                {t(`reachy.connectKebbi${kebbiShown}`)}
+              </Notice>
+            )}
+          </>
+        )}
+
+        {status && consented && !status.paired && !window.Kebbi && (
+          <Button look="filled" icon="link" onClick={pair} disabled={busy}>{t('reachy.pair')}</Button>
+        )}
+
+        {memoryOffNotice && !memory && (
+          <Box>
+            <p role="status" className="font-body text-body-lg text-on-surface">{t('reachy.memoryOffNotice')}</p>
+            <Button look="strong" onClick={() => { setMemoryNoticeTop(true); void toggleMemory(true); }} disabled={busy}>{t('reachy.turnOnMemory')}</Button>
+            <Button onClick={() => setMemoryOffNotice(false)}>{t('common.cancel')}</Button>
+          </Box>
+        )}
+
+        {token && (
+          <Box>
+            <p className="font-title text-title-md text-on-surface">{t('reachy.tokenOnce')}</p>
+            <code className="break-all rounded-md border border-outline-variant bg-surface-container-lowest p-gutter-sm text-body-md">{token}</code>
+            <Button icon="content_copy" onClick={() => void navigator.clipboard?.writeText(token)}>{t('reachy.copyToken')}</Button>
+            <p className={TEXT}>{t('reachy.tokenHelp')}</p>
+          </Box>
+        )}
+
+        {status?.paired && (
+          <>
+            {cameraProblem && <Notice role="alert" icon="videocam_off" tone="look">{t('reachy.cameraNotWorking')}</Notice>}
+            {shownChat && (
+              <Box>
+                <p className="flex items-center gap-gutter-sm font-title text-title-md text-on-surface"><Icon name="forum" className="text-title-lg text-primary" />{t('reachy.endChatRunning')}</p>
+                <Button look="filled" icon="close" onClick={() => void endChat(shownChat)} disabled={busy} busy={shownPress === 'pressed'}
+                  aria-describedby="reachy-end-chat-help">
+                  {t(shownPress === 'pressed' ? 'reachy.endChatPressed' : 'reachy.endChat')}
+                </Button>
+                {shownPress === 'failed' && (
+                  <p role="alert" ref={chatNoticeRef} className="flex scroll-mb-28 items-start gap-gutter-xs font-body text-body-md text-error">
+                    <Icon name="error" className="mt-[0.1875rem] text-title-md" />{t('reachy.endChatFailed')}
+                  </p>
+                )}
+                <p id="reachy-end-chat-help" className={TEXT}>{t('reachy.endChatHelp')}</p>
+              </Box>
+            )}
+            {chatNotice && chatNotice.kind !== 'pressed' && chatNotice.kind !== 'failed' && (
+              <p role="status" ref={chatNoticeRef} className="flex scroll-mb-28 items-center gap-gutter-sm rounded-lg bg-surface-variant p-gutter-md font-title text-title-md text-primary">
+                <Icon name="check_circle" className="text-headline-md" />{t(CHAT_OVER[chatNotice.kind])}
+              </p>
+            )}
+            {checkins && <Button look="strong" icon="mic" onClick={talkNow} disabled={busy}>{t('conversations.talkNow')}</Button>}
+            {talkQueued && <Notice role="status" icon="check_circle" tone="fine">{t('conversations.checkinQueued')}</Notice>}
+          </>
+        )}
+      </Card>
 
       {notice && (
-        <div className="space-y-4">
-          <div className="max-h-96 overflow-y-auto rounded-xl border border-gray-100 p-4"><LegalDocument document={notice.document} /></div>
-          <div className="flex flex-col sm:flex-row gap-3">
-            <button onClick={acceptNotice} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('reachy.acceptCamera')}</button>
-            <button onClick={() => setNotice(null)} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium">{t('common.cancel')}</button>
-          </div>
-        </div>
+        <NoticeToAccept document={notice.document} accept={t('reachy.acceptCamera')} busy={busy} onAccept={acceptNotice} onCancel={() => setNotice(null)} />
       )}
-
-      {status && consented && window.Kebbi && (
-        <div className="space-y-3">
-          {kebbiShown !== 'Done' && (
-            <button onClick={connectKebbi} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-              {kebbiShown === 'Wait' && <Loader2 className="w-4 h-4 shrink-0 animate-spin" />}{t('reachy.connectKebbi')}
-            </button>
-          )}
-          {kebbiShown && (
-            <p role={kebbiShown === 'Wait' || kebbiShown === 'Done' ? 'status' : 'alert'}
-              className={`rounded-xl p-3 text-base ${kebbiShown === 'Wait' || kebbiShown === 'Done' ? 'bg-blue-50 text-blue-800' : 'bg-amber-50 text-amber-900'}`}>
-              {t(`reachy.connectKebbi${kebbiShown}`)}
-            </p>
-          )}
-        </div>
-      )}
-
-      {status && consented && !status.paired && !window.Kebbi && (
-        <button onClick={pair} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('reachy.pair')}</button>
-      )}
-
-      {memoryOffNotice && !memory && (
-        <div className="rounded-xl bg-blue-50 p-4 space-y-3 text-blue-900">
-          <p role="status" className="text-sm">{t('reachy.memoryOffNotice')}</p>
-          <div className="flex flex-col sm:flex-row gap-3">
-            <button onClick={() => { setMemoryNoticeTop(true); void toggleMemory(true); }} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('reachy.turnOnMemory')}</button>
-            <button onClick={() => setMemoryOffNotice(false)} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium">{t('common.cancel')}</button>
-          </div>
-        </div>
-      )}
-
       {memoryNoticeTop && memoryNoticeView}
 
-      {token && (
-        <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 space-y-2">
-          <p className="text-sm font-medium text-amber-900">{t('reachy.tokenOnce')}</p>
-          <div className="flex items-center gap-2">
-            <code className="flex-1 min-w-0 break-all text-xs bg-white rounded-lg p-2 border border-amber-200">{token}</code>
-            <button onClick={() => void navigator.clipboard?.writeText(token)} aria-label={t('reachy.copyToken')} className="min-h-12 min-w-12 flex items-center justify-center rounded-lg bg-white border border-amber-200">
-              <Copy className="w-4 h-4" />
-            </button>
-          </div>
-          <p className="text-xs text-amber-800">{t('reachy.tokenHelp')}</p>
-        </div>
-      )}
-
       {status?.paired && (
-        <div className="space-y-4">
-          <dl className="grid grid-cols-2 gap-2 text-sm">
-            <dt className="text-gray-500">{t('reachy.connection')}</dt>
-            <dd className={status.online ? 'text-green-700 font-medium' : 'text-red-700 font-medium'}>{status.online ? t('reachy.online') : t('reachy.offline')}</dd>
-            <dt className="text-gray-500">{t('reachy.lastSeen')}</dt>
-            <dd>{status.last_seen_at ? new Date(status.last_seen_at).toLocaleString() : '—'}</dd>
-            <dt className="text-gray-500">{t('reachy.cameraRate')}</dt>
-            <dd>{status.landmark_fps != null ? `${status.landmark_fps.toFixed(1)} fps` : '—'}</dd>
-            {cameraRate != null && (
-              <>
-                <dt className="text-gray-500">{t('reachy.robotCamera')}</dt>
-                <dd>{cameraRate}</dd>
-              </>
-            )}
-            <dt className="text-gray-500">{t('reachy.lastTask')}</dt>
-            <dd>{status.last_task ? `${clockTime(status.last_task.slot_time)} · ${status.last_task.status}` : '—'}</dd>
-          </dl>
-          {cameraProblem && (
-            <p role="alert" className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">
-              {t('reachy.cameraNotWorking')}
-            </p>
-          )}
-          {shownChat && (
-            <div className="rounded-xl bg-blue-50 border border-blue-200 p-4 space-y-3">
-              <p className="text-base font-medium text-blue-900">{t('reachy.endChatRunning')}</p>
-              <button type="button" onClick={() => void endChat(shownChat)} disabled={busy}
-                aria-describedby="reachy-end-chat-help"
-                className="min-h-14 w-full sm:w-auto px-6 py-3 rounded-xl bg-[#0057B8] text-white text-lg font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-                {busy ? <Loader2 className="w-5 h-5 shrink-0 animate-spin" /> : <MessageCircleOff className="w-5 h-5 shrink-0" />}
-                {t('reachy.endChat')}
-              </button>
-              {chatRefusal && (
-                <p role="alert" ref={chatNoticeRef}
-                  className="scroll-mt-20 scroll-mb-28 rounded-lg bg-amber-50 border border-amber-200 p-3 text-base text-amber-900">
-                  {t(CHAT_NOTICE_TEXT[chatRefusal.kind])}
-                </p>
-              )}
-              <p id="reachy-end-chat-help" className="text-sm text-blue-900">{t('reachy.endChatHelp')}</p>
-            </div>
-          )}
-          {chatNotice && ['done', 'doneText', 'gone'].includes(chatNotice.kind) && (
-            <p role="status" ref={chatNoticeRef} className="scroll-mt-20 scroll-mb-28 rounded-xl bg-blue-50 p-3 text-sm text-blue-800">
-              {t(CHAT_NOTICE_TEXT[chatNotice.kind])}
-            </p>
-          )}
-          <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-            <input type="checkbox" className="mt-1 w-5 h-5" checked={!!status.auto_record} disabled={busy}
-              onChange={event => void toggleAutoRecord(event.target.checked)} />
-            <span>
-              <span className="block text-sm font-medium text-gray-900">{t('reachy.autoRecord')}</span>
-              <span className="block text-xs text-gray-500 mt-1">{t('reachy.autoRecordHelp')}</span>
-            </span>
-          </label>
-          <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-            <input type="checkbox" className="mt-1 w-5 h-5" checked={!!status.meal_retry} disabled={busy}
-              onChange={event => void toggleMealRetry(event.target.checked)} />
-            <span>
-              <span className="block text-sm font-medium text-gray-900">{t('reachy.mealRetry')}</span>
-              <span className="block text-xs text-gray-500 mt-1">{t('reachy.mealRetryHelp')}</span>
-            </span>
-          </label>
-          <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-            <input type="checkbox" className="mt-1 w-5 h-5" checked={status.attention !== false} disabled={busy}
-              onChange={event => void toggleAttention(event.target.checked)} />
-            <span>
-              <span className="block text-sm font-medium text-gray-900">{t('reachy.attention')}</span>
-              <span className="block text-xs text-gray-500 mt-1">{t('reachy.attentionHelp')}</span>
-            </span>
-          </label>
-          {status.live_voice_test && (
-            // The wake call (test only, like live voice): 小慈 listens for its name while it rests.
-            <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-              <input type="checkbox" className="mt-1 w-5 h-5" checked={status.wake !== false} disabled={busy}
-                onChange={event => void toggleWake(event.target.checked)} />
-              <span>
-                <span className="block text-sm font-medium text-gray-900">{t('reachy.wake')}</span>
-                <span className="block text-xs text-gray-500 mt-1">{t('reachy.wakeHelp')}</span>
-              </span>
-            </label>
-          )}
-          <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-            <input type="checkbox" className="mt-1 w-5 h-5" checked={listening} disabled={busy}
-              onChange={event => void toggleListening(event.target.checked)} />
-            <span>
-              <span className="block text-sm font-medium text-gray-900">{t('reachy.listen')}</span>
-              <span className="block text-xs text-gray-500 mt-1">{t('reachy.listenHelp')}</span>
-            </span>
-          </label>
+        <>
           {/* Quick fix 9: one button instead of a switch, applied on the robot at once when the server reaches it. */}
-          <div className="rounded-xl bg-gray-50 p-4 space-y-3">
-            <div className="flex items-start gap-3">
-              {status.mic_muted
-                ? <MicOff aria-hidden="true" className="mt-0.5 w-5 h-5 shrink-0 text-red-700" />
-                : <Mic aria-hidden="true" className="mt-0.5 w-5 h-5 shrink-0 text-[#0057B8]" />}
-              <div className="min-w-0">
-                <span className="block text-sm font-medium text-gray-900">{t('reachy.micSwitch')}</span>
-                <span id="reachy-mic-state" className="block text-sm text-gray-700 mt-1">{micState}</span>
-                <span id="reachy-mic-help" className="block text-xs text-gray-500 mt-1">{t('reachy.micSwitchHelp')}</span>
+          <Card as="div">
+            <div className="flex items-start gap-gutter-sm">
+              <Icon name={status.mic_muted ? 'mic_off' : 'mic'} className={`mt-[0.1875rem] text-headline-md ${status.mic_muted ? 'text-secondary' : 'text-primary'}`} />
+              <div className="flex min-w-0 flex-col gap-gutter-xs">
+                <h2 className={TITLE}>{t('reachy.micSwitch')}</h2>
+                <span id="reachy-mic-state" className="font-label text-label-md text-on-surface">{micState}</span>
+                <span id="reachy-mic-help" className={TEXT}>{t('reachy.micSwitchHelp')}</span>
               </div>
             </div>
-            <button type="button" onClick={() => void pressMic(!status.mic_muted)} disabled={busy}
-              aria-describedby="reachy-mic-state reachy-mic-help"
-              className={`min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl font-semibold disabled:opacity-50 flex items-center justify-center gap-2 ${
-                status.mic_muted ? 'bg-[#0057B8] text-white' : 'border border-[#0057B8] bg-white text-[#0057B8]'}`}>
-              {micPending && <Loader2 className="w-4 h-4 shrink-0 animate-spin" />}
+            <Button look={status.mic_muted ? 'strong' : 'outlined'} onClick={() => void pressMic(!status.mic_muted)} disabled={busy} busy={micPending}
+              aria-describedby="reachy-mic-state reachy-mic-help" className="sm:self-start">
               {t(micPending ? 'reachy.micApplying' : status.mic_muted ? 'reachy.micTurnOn' : 'reachy.micTurnOff')}
-            </button>
-            {micNotice === 'applied' && <p role="status" className="text-sm text-green-700">{t('reachy.micApplied')}</p>}
-            {micNotice === 'saved' && <p role="status" className="text-sm text-blue-800">{t('reachy.micSaved')}</p>}
-            {micApplying && !micPending && <p role="status" className="text-xs text-amber-800">{t('reachy.micApplying')}</p>}
-            {micAtZero && !micPending && <p role="status" className="text-xs text-amber-800">{t('reachy.micAtZero')}</p>}
-          </div>
-          <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-            <input type="checkbox" className="mt-1 w-5 h-5" checked={checkins} disabled={busy}
-              onChange={event => void toggleCheckins(event.target.checked)} />
-            <span>
-              <span className="block text-sm font-medium text-gray-900">{t('reachy.checkins')}</span>
-              <span className="block text-xs text-gray-500 mt-1">{t('reachy.checkinsHelp')}</span>
-            </span>
-          </label>
-          {(checkins || memory) && (
-            <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-              <input type="checkbox" className="mt-1 w-5 h-5" checked={memory} disabled={busy}
-                onChange={event => { setMemoryNoticeTop(false); void toggleMemory(event.target.checked); }} />
-              <span>
-                <span className="block text-sm font-medium text-gray-900">{t('memory.switch')}</span>
-                <span className="block text-xs text-gray-500 mt-1">{t('memory.switchHelp')}</span>
-              </span>
-            </label>
-          )}
-          {!memoryNoticeTop && memoryNoticeView}
-          {checkins && status.alert_contacts === 0 && (
-            <p role="alert" className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">
-              {t('reachy.noAlertContacts')}
-            </p>
-          )}
-          <form className="rounded-xl bg-gray-50 p-4 space-y-2"
-            onSubmit={event => { event.preventDefault(); if (nameDraft !== null) void saveCallName(nameDraft.trim()); }}>
-            <label htmlFor="reachy-call-name" className="block text-sm font-medium text-gray-900">{t('reachy.callName')}</label>
-            <p id="reachy-call-name-help" className="text-xs text-gray-500">{t('reachy.callNameHelp')}</p>
-            <div className="flex flex-col sm:flex-row gap-3">
-              <input id="reachy-call-name" type="text" maxLength={40} autoComplete="off" aria-describedby="reachy-call-name-help"
+            </Button>
+            {micNotice === 'applied' && <p role="status" className="font-label text-label-md text-primary">{t('reachy.micApplied')}</p>}
+            {micNotice === 'saved' && <p role="status" className="font-label text-label-md text-primary">{t('reachy.micSaved')}</p>}
+            {micApplying && !micPending && <p role="status" className="font-label text-label-md text-secondary">{t('reachy.micApplying')}</p>}
+            {micAtZero && !micPending && <p role="status" className="font-label text-label-md text-secondary">{t('reachy.micAtZero')}</p>}
+          </Card>
+
+          <Card as="div">
+            <h2 className={TITLE}>{t('reachy.groupMedicine')}</h2>
+            <Switches>
+              <SwitchRow title={t('reachy.autoRecord')} help={t('reachy.autoRecordHelp')} checked={!!status.auto_record} disabled={busy}
+                onChange={value => void toggleAutoRecord(value)} />
+              <SwitchRow title={t('reachy.mealRetry')} help={t('reachy.mealRetryHelp')} checked={!!status.meal_retry} disabled={busy}
+                onChange={value => void toggleMealRetry(value)} />
+              <SwitchRow title={t('reachy.listen')} help={t('reachy.listenHelp')} checked={listening} disabled={busy}
+                onChange={value => void toggleListening(value)} />
+            </Switches>
+          </Card>
+
+          <Card as="div">
+            <h2 className={TITLE}>{t('reachy.groupChat')}</h2>
+            <Switches>
+              <SwitchRow title={t('reachy.checkins')} help={t('reachy.checkinsHelp')} checked={checkins} disabled={busy}
+                onChange={value => void toggleCheckins(value)} />
+              {(checkins || memory) && (
+                <SwitchRow title={t('memory.switch')} help={t('memory.switchHelp')} checked={memory} disabled={busy}
+                  onChange={value => { setMemoryNoticeTop(false); void toggleMemory(value); }} />
+              )}
+            </Switches>
+            {checkins && status.alert_contacts === 0 && (
+              <Notice role="alert" icon="warning" tone="look" action={<Button look="link" to="/family" end="chevron_right">{t('menu.family')}</Button>}>
+                {t('reachy.noAlertContacts')}
+              </Notice>
+            )}
+            <form className="flex flex-col gap-gutter-sm border-t border-outline-variant/40 pt-gutter-md"
+              onSubmit={event => { event.preventDefault(); if (nameDraft !== null) void saveCallName(nameDraft.trim()); }}>
+              <TextField label={t('reachy.callName')} help={t('reachy.callNameHelp')} maxLength={40} autoComplete="off"
                 placeholder={t('reachy.callNamePlaceholder')} value={nameDraft ?? status.call_name ?? ''} disabled={busy}
-                onChange={event => { setNameDraft(event.target.value); setNameNotice(null); }}
-                className="min-h-12 flex-1 min-w-0 rounded-xl border border-gray-200 bg-white px-4 text-base text-gray-900" />
-              <button type="submit" disabled={busy || nameDraft === null} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">
-                {t('common.save')}
-              </button>
-            </div>
-            {status.call_name_custom && (
-              <button type="button" onClick={() => void saveCallName('')} disabled={busy} className="min-h-12 text-sm text-[#0057B8] underline disabled:opacity-50">
-                {t('reachy.callNameReset')}
-              </button>
-            )}
-            {nameNotice === 'invalid' && <p role="alert" className="text-sm text-red-700">{t('reachy.callNameInvalid')}</p>}
-            {nameNotice === 'saved' && <p role="status" className="text-sm text-green-700">{t('reachy.callNameSaved')}</p>}
-          </form>
-          {status.live_voice_test && (
-            // Live voice is the default for every check-in while the server's test mode is on: no switch here.
-            <div className="rounded-xl bg-gray-50 p-4">
-              <span className="block text-sm font-medium text-gray-900">{t('reachy.liveVoice')}</span>
-              <span className="block text-xs text-gray-500 mt-1">{t('reachy.liveVoiceHelp')}</span>
-            </div>
-          )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <button onClick={sendTestAlert} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-              <BellRing className="w-4 h-4 shrink-0" />{t('reachy.testAlert')}
-            </button>
-            <button onClick={sendRobotReminderNow} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl border border-[#0057B8] text-[#0057B8] font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-              {busy ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <Bot className="w-4 h-4 shrink-0" />}{t('reachy.robotReminderNow')}
-            </button>
-            <button onClick={sendLineReminderNow} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl border border-green-700 text-green-800 font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-              {busy ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <BellRing className="w-4 h-4 shrink-0" />}{t('reachy.manualReminderNow')}
-            </button>
-            {checkins && (
-              <button onClick={talkNow} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl border border-[#0057B8] text-[#0057B8] font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-                <MessageCircle className="w-4 h-4 shrink-0" />{t('conversations.talkNow')}
-              </button>
-            )}
-            <button onClick={unpair} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium disabled:opacity-50 flex items-center justify-center">{t('reachy.unpair')}</button>
-          </div>
-          <div className="rounded-xl bg-gray-50 p-4 space-y-2">
-            <div className="flex flex-col sm:flex-row gap-2">
-              <button onClick={sendDemoDose} disabled={busy} aria-describedby="reachy-demo-dose-help" className="min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl border border-[#0057B8] bg-white text-[#0057B8] font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
-                {busy ? <Loader2 className="w-4 h-4 shrink-0 animate-spin" /> : <Pill className="w-4 h-4 shrink-0" />}{t('reachy.demoDose')}
-              </button>
-              <button onClick={stopDemoDose} disabled={busy} className="min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium disabled:opacity-50 flex items-center justify-center">
-                {t('reachy.demoDoseEnd')}
-              </button>
-            </div>
-            <p id="reachy-demo-dose-help" className="text-xs text-gray-500">{t('reachy.demoDoseHelp')}</p>
-            {/* Offline, a press queues a task that waits, and the minute job may send family a robot-offline notice. */}
-            {!status.online && <p className="text-xs text-amber-800">{t('reachy.demoDoseOffline')}</p>}
-            {demoSent && <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">{t('reachy.demoDoseSent')}</p>}
-            {demoEnded && <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">
-              {t(demoEnded === 'stopped' ? 'reachy.demoDoseEnded' : demoEnded === 'cleared' ? 'reachy.demoDoseCleared' : 'reachy.demoDoseNone')}
-            </p>}
-          </div>
-          {testNotice && (
-            <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">
-              {testNotice.text ?? t(testNotice.key ?? '', { name: testNotice.name, time: testNotice.time, from: testNotice.from })}
-              {testNotice.noDose && checkins && ` ${t('reachy.testAlertTalkInstead', { label: t('conversations.talkNow') })}`}
-            </p>
-          )}
-          {lineReminderNotice && <p role="status" className="rounded-xl bg-green-50 p-3 text-sm text-green-800">{lineReminderNotice}</p>}
-          {robotReminderNotice && <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">{robotReminderNotice}</p>}
-        </div>
+                error={nameNotice === 'invalid' && t('reachy.callNameInvalid')}
+                onChange={event => { setNameDraft(event.target.value); setNameNotice(null); }} />
+              <div className="flex flex-wrap items-center gap-gutter-sm">
+                <Button type="submit" disabled={busy || nameDraft === null}>{t('common.save')}</Button>
+                {status.call_name_custom && (
+                  <Button look="link" onClick={() => void saveCallName('')} disabled={busy}>{t('reachy.callNameReset')}</Button>
+                )}
+                {nameNotice === 'saved' && <p role="status" className="font-label text-label-md text-primary">{t('reachy.callNameSaved')}</p>}
+              </div>
+            </form>
+          </Card>
+          {!memoryNoticeTop && memoryNoticeView}
+        </>
       )}
 
-      {status?.demo_mode && <DoseResetButton disabled={busy} />}
+      {/* What family or staff set up: rarely needed, each behind its name */}
+      <div className="flex flex-col gap-gutter-sm pt-gutter-sm">
+        <SectionTitle>{t('settings.forHelpers')}</SectionTitle>
+        {status?.paired && (
+          <FoldCard icon="forum" title={t('reachy.groupAnswer')}>
+            <div className="px-gutter-sm"><Switches>
+              <SwitchRow title={t('reachy.attention')} help={t('reachy.attentionHelp')} checked={status.attention !== false} disabled={busy}
+                onChange={value => void toggleAttention(value)} />
+              {/* The wake call (test only, like live voice): 小慈 listens for its name while it rests. */}
+              {status.live_voice_test && (
+                <SwitchRow title={t('reachy.wake')} help={t('reachy.wakeHelp')} checked={status.wake !== false} disabled={busy}
+                  onChange={value => void toggleWake(value)} />
+              )}
+              {status.live_voice_test && (
+                // Live voice is the default for every check-in while the server's test mode is on: no switch here.
+                <div className="py-gutter-md">
+                  <p className="font-title text-title-md text-on-surface">{t('reachy.liveVoice')}</p>
+                  <p className={`mt-gutter-xs ${TEXT}`}>{t('reachy.liveVoiceHelp')}</p>
+                </div>
+              )}
+            </Switches></div>
+          </FoldCard>
+        )}
+        {children && <FoldCard icon="timer" title={t('settings.timingsTitle')}>{children}</FoldCard>}
+        {status && (status.paired || status.demo_mode) && (
+          <FoldCard icon="play_circle" title={t('reachy.groupTest')}>
+            <div className="flex flex-col gap-gutter-sm">
+              {status.paired && (
+                <>
+                  <Button icon="notifications_active" onClick={sendTestAlert} disabled={busy}>{t('reachy.testAlert')}</Button>
+                  {testNotice && !talkQueued && (
+                    <Notice role="status" icon="info">
+                      {testNotice.text ?? t(testNotice.key ?? '', { name: testNotice.name, time: testNotice.time, from: testNotice.from })}
+                      {testNotice.noDose && checkins && ` ${t('reachy.testAlertTalkInstead', { label: t('conversations.talkNow') })}`}
+                    </Notice>
+                  )}
+                  <Button icon="smart_toy" onClick={sendRobotReminderNow} disabled={busy}>{t('reachy.robotReminderNow')}</Button>
+                  {robotReminderNotice && <Notice role="status" icon="info">{robotReminderNotice}</Notice>}
+                  <Button icon="send" onClick={sendLineReminderNow} disabled={busy}>{t('reachy.manualReminderNow')}</Button>
+                  {lineReminderNotice && <Notice role="status" icon="info">{lineReminderNotice}</Notice>}
+                  <div className="mt-gutter-sm flex flex-col gap-gutter-sm border-t border-outline-variant/40 pt-gutter-md">
+                    <p id="reachy-demo-dose-help" className={TEXT}>{t('reachy.demoDoseHelp')}</p>
+                    {/* Offline, a press queues a task that waits, and the minute job may send family a robot-offline notice. */}
+                    {!status.online && <Notice icon="cloud_off" tone="look">{t('reachy.demoDoseOffline')}</Notice>}
+                    <Button icon="medication" onClick={sendDemoDose} disabled={busy} aria-describedby="reachy-demo-dose-help">{t('reachy.demoDose')}</Button>
+                    <Button onClick={stopDemoDose} disabled={busy}>{t('reachy.demoDoseEnd')}</Button>
+                    {demoSent && <Notice role="status" icon="check_circle" tone="fine">{t('reachy.demoDoseSent')}</Notice>}
+                    {demoEnded && (
+                      <Notice role="status" icon="info">
+                        {t(demoEnded === 'stopped' ? 'reachy.demoDoseEnded' : demoEnded === 'cleared' ? 'reachy.demoDoseCleared' : 'reachy.demoDoseNone')}
+                      </Notice>
+                    )}
+                  </div>
+                </>
+              )}
+              {status.demo_mode && <DoseResetButton disabled={busy} />}
+            </div>
+          </FoldCard>
+        )}
+        {status?.paired && (
+          <FoldCard icon="speed" title={t('reachy.groupConnection')}>
+            <dl className="grid grid-cols-1 gap-x-gutter-md gap-y-gutter-xs px-gutter-sm font-body text-body-md text-on-surface-variant min-[360px]:grid-cols-[auto_1fr] [&_dd]:text-on-surface">
+              <dt>{t('reachy.lastSeen')}</dt>
+              <dd>{formatSince(status.last_seen_at ?? null, i18n.language) || '—'}</dd>
+              <dt>{t('reachy.cameraRate')}</dt>
+              <dd>{status.landmark_fps != null ? `${status.landmark_fps.toFixed(1)} fps` : '—'}</dd>
+              {cameraRate != null && (
+                <>
+                  <dt>{t('reachy.robotCamera')}</dt>
+                  <dd>{cameraRate}</dd>
+                </>
+              )}
+              <dt>{t('reachy.lastTask')}</dt>
+              <dd className="[overflow-wrap:anywhere]">{status.last_task ? `${clockTime(status.last_task.slot_time)} · ${status.last_task.status}` : '—'}</dd>
+            </dl>
+            <Button look="leave" onClick={unpair} disabled={busy} className="mt-gutter-md w-full">{t('reachy.unpair')}</Button>
+          </FoldCard>
+        )}
+      </div>
 
-      {status && consented && (
-        <button onClick={withdraw} disabled={busy} className="block text-sm text-red-700 underline py-2 disabled:opacity-50">{t('reachy.withdraw')}</button>
-      )}
-
-      {error && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{t(error)}</p>}
+      {/* In sight at the bottom of the screen, wherever on this long page the press was */}
+      {status && error && <Notice role="alert" icon="error" tone="error" className="sticky bottom-[calc(var(--tabbar,0px)+16px)] z-10 shadow-lg">{t(error)}</Notice>}
     </section>
+
+    {status && consented && (
+      <Button look="leave" icon="videocam_off" onClick={withdraw} disabled={busy}>{t('reachy.withdraw')}</Button>
+    )}
+    {confirmWindow}
+    </>
   );
 }

@@ -3,15 +3,27 @@ import cv2
 import numpy as np
 from typing import Optional
 from collections import defaultdict
+from zoneinfo import ZoneInfo
 from fastapi import APIRouter, UploadFile, File, Depends, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from app.config import MEDCARE_TIMEZONE
 from app.dependencies import get_consented_user, resolve_u_id as _get_u_id
 from app.database import get_pool
 from app.services import dose_emotion
 from app.services.emotion_service import EmotionService
 
 router = APIRouter(prefix="/api/emotion", tags=["emotion-api"])
+
+_TZ = ZoneInfo(MEDCARE_TIMEZONE)
+# emotion.context of a reading the camera stored as it recorded a dose (intake_repository); any other row is the
+# patient's own note.
+CAMERA_CONTEXT = "during_ingestion"
+
+
+def _day(moment) -> str | None:
+    """The patient's calendar day of a reading: the mood page groups by it, whatever clock the browser has."""
+    return moment.astimezone(_TZ).date().isoformat() if moment else None
 
 
 class EmotionLogPayload(BaseModel):
@@ -47,6 +59,8 @@ async def log_emotion(payload: EmotionLogPayload, user: dict = Depends(get_conse
 
 @router.get("/history")
 async def emotion_history(user: dict = Depends(get_consented_user)):
+    """The newest stored moods. `own`: the patient noted it, else the camera read it as it recorded the dose `intk_id`
+    (null once that dose was undone); `day`: the patient's calendar day."""
     u_id = await _get_u_id(user)
     if not u_id:
         return []
@@ -54,15 +68,17 @@ async def emotion_history(user: dict = Depends(get_consented_user)):
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT emot_id AS id, emotion_type, emotion_score, time_stamp AS recorded_at
-            FROM emotion
-            WHERE u_id = $1
-            ORDER BY time_stamp DESC
+            SELECT e.emot_id AS id, e.emotion_type, e.emotion_score, e.time_stamp AS recorded_at,
+                   (e.context IS DISTINCT FROM $2) AS own,
+                   (SELECT i.intk_id FROM intake i WHERE i.emot_id = e.emot_id AND i.u_id = e.u_id LIMIT 1) AS intk_id
+            FROM emotion e
+            WHERE e.u_id = $1
+            ORDER BY e.time_stamp DESC
             LIMIT 14
             """,
-            u_id,
+            u_id, CAMERA_CONTEXT,
         )
-    return [dict(r) for r in rows]
+    return [{**dict(r), "day": _day(r["recorded_at"])} for r in rows]
 
 
 _DOSE_EMOTION_COLUMNS = (
@@ -73,8 +89,10 @@ _DOSE_EMOTION_COLUMNS = (
 
 
 def _dose_emotion_row(row, timeline: bool = False) -> dict:
-    """`modalities`: the face, the voice, the words and the fused mood (null before Nov 2026); `mood`: the fused one."""
+    """`modalities`: the face, the voice, the words and the fused mood (null before Nov 2026); `mood`: the fused one;
+    `day`: the patient's calendar day the reading was made, which can be the day after the dose was due."""
     item = dict(row)
+    item["day"] = _day(item.get("resolved_at"))
     for key in ("probabilities", "phases", "timeline", "modalities"):
         if key in item:
             item[key] = dose_emotion.parse_json(item[key])

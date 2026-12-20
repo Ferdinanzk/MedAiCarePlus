@@ -158,7 +158,7 @@ async def enroll_face(
     photos: List[UploadFile] = File(...),
     user: dict = Depends(get_consented_user),
 ):
-    """Store the face vectors of 3 enrollment photos (face_vector rows; the photos are not kept).
+    """Store the face vectors of 3 enrollment photos (arcface_vector rows; the photos are not kept).
     face_label is derived from the authenticated user's DB row — never from the request.
     409 (nothing saved) when any photo's face is one login would take for another gallery label:
     face_already_registered when an active account has that label, face_registered_without_account when
@@ -192,8 +192,8 @@ async def enroll_face(
     if isinstance(saved, JSONResponse):
         return saved
 
-    # Persist the backend source of truth so onboarding never asks for a
-    # re-enroll after localStorage is lost (logout / new device / cleared cache).
+    # It registered at some time: after a change of the model the account is then asked to register again
+    # (face_vectors.status, which alone says whether the face is registered now).
     async with pool.acquire() as conn:
         await conn.execute(
             'UPDATE "user" SET face_enrolled = TRUE WHERE u_id = $1',
@@ -213,7 +213,7 @@ _PHOTO_REFUSALS = {
 
 async def save_enrollment(photos: List[UploadFile], label: str, u_id: int, *,
                           caller: str) -> "list[int] | JSONResponse":
-    """Check 3 enrollment photos and store each one's face vector as a face_vector row of u_id, replacing
+    """Check 3 enrollment photos and store each one's face vector as an arcface_vector row of u_id, replacing
     u_id's earlier rows, then reload face login's gallery from the rows.
 
     Returns the 3 new vector_ids, or a JSONResponse saying why nothing was stored. Every photo is checked
@@ -280,12 +280,12 @@ async def save_enrollment(photos: List[UploadFile], label: str, u_id: int, *,
 
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await conn.execute("DELETE FROM face_vector WHERE u_id = $1", u_id)
+                await conn.execute("DELETE FROM arcface_vector WHERE u_id = $1", u_id)
                 vector_ids = [
                     await conn.fetchval(
-                        "INSERT INTO face_vector (u_id, face_label, vector, source) "
-                        "VALUES ($1, $2, $3, 'enroll') RETURNING vector_id",
-                        u_id, label.lower(), vector,
+                        "INSERT INTO arcface_vector (u_id, vector, source) "
+                        "VALUES ($1, $2, 'enroll') RETURNING vector_id",
+                        u_id, vector,
                     )
                     for vector in vectors
                 ]
@@ -334,25 +334,20 @@ async def _known_face_refusal(other_label: str, distance: float, photo: int, cal
 
 @router.get("/enrollment-status")
 async def enrollment_status(user: dict = Depends(get_consented_user)):
-    """Report whether the authenticated user already has an enrolled face.
-
-    Used by the onboarding wizard to skip the 3-pose capture when the account already has its face vectors.
-    count is the account's face_vector rows (face login's source of truth); face_enrolled also counts."""
+    """Whether the authenticated user's face is registered (face_vectors.status): the onboarding wizard skips the
+    3-pose capture then, and the pages ask the person to register (again) when `ask` is true."""
     pool = get_pool()
     async with pool.acquire() as conn:
         if "u_id" in user:
             row = await conn.fetchrow(
-                'SELECT u_id, face_label, face_enrolled FROM "user" WHERE u_id=$1 AND user_active=TRUE',
+                'SELECT u_id, face_label FROM "user" WHERE u_id=$1 AND user_active=TRUE',
                 user["u_id"],
             )
         else:
             row = await conn.fetchrow(
-                'SELECT u_id, face_label, face_enrolled FROM "user" WHERE supabase_id=$1 AND user_active=TRUE',
+                'SELECT u_id, face_label FROM "user" WHERE supabase_id=$1 AND user_active=TRUE',
                 user.get("sub"),
             )
         if not row or not row["face_label"]:
-            return {"enrolled": False, "count": 0}
-        count = await conn.fetchval("SELECT count(*) FROM face_vector WHERE u_id = $1", row["u_id"])
-
-    enrolled = bool(row["face_enrolled"]) or count > 0
-    return {"enrolled": enrolled, "count": count}
+            return {"enrolled": False, "count": 0, "again": False, "ask": False}
+        return await face_vectors.status(conn, row["u_id"])

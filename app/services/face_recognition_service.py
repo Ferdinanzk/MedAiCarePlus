@@ -5,21 +5,22 @@ import threading
 from functools import wraps
 import numpy as np
 from app.config import (
-    FACE_REC_BASE, FACE_DET_MODEL, FACE_REID_MODEL,
+    FACE_REC_BASE, FACE_DET_MODEL, ARCFACE_MODEL_PATH,
     LANDMARKS_MODEL,
     FACE_DET_CONFIDENCE, FACE_MATCH_THRESHOLD, DEVICE,
     FACE_MIN_AREA_RATIO, FACE_SECOND_FACE_RATIO, FACE_LOGIN_MIN_MATCHES,
     FACE_LIVENESS_MODE, FACE_LIVENESS_THRESHOLD,
 )
+from app.services.arcface import ArcFace
 from app.services.face_login import FaceBox, FrameVerdict, LoginDecision, decide, main_face
 from app.services.liveness_service import LivenessService
 
 log = logging.getLogger(__name__)
-CROWD_MAX_FACES = 12   # identify_faces(crowd=True): the biggest faces matched, so a crowd costs at most 12 descriptors
+CROWD_MAX_FACES = 10   # identify_faces: the most faces matched at once; the models' queues (max_requests) drop more
 
 # Lazy imports — only resolved when models are available
 _models_loaded = False
-FaceDetector = FaceIdentifier = LandmarksDetector = FacesDatabase = Core = None
+FaceDetector = LandmarksDetector = FacesDatabase = Core = None
 
 
 def synchronized(method):
@@ -31,30 +32,37 @@ def synchronized(method):
 
 
 def _load_imports():
-    global FaceDetector, FaceIdentifier, LandmarksDetector, FacesDatabase, Core, _models_loaded
+    global FaceDetector, LandmarksDetector, FacesDatabase, Core, _models_loaded
     if _models_loaded:
         return
     sys.path.insert(0, str(FACE_REC_BASE))
     from face_detector import FaceDetector as _FD
-    from face_identifier import FaceIdentifier as _FI
     from landmarks_detector import LandmarksDetector as _LD
     from faces_database import FacesDatabase as _DB
     from openvino import Core as _Core
-    FaceDetector, FaceIdentifier, LandmarksDetector, FacesDatabase, Core = _FD, _FI, _LD, _DB, _Core
+    FaceDetector, LandmarksDetector, FacesDatabase, Core = _FD, _LD, _DB, _Core
     _models_loaded = True
 
 
 class FaceRecognitionService:
-    """Singleton wrapping the OpenVINO face recognition pipeline."""
+    """Singleton wrapping the OpenVINO face recognition pipeline: Intel's detector and 5 landmarks, then ArcFace."""
 
     _instance: "FaceRecognitionService | None" = None
     _available: bool = False
+    problem: str | None = None   # why the models are not available
 
     def __init__(self):
         self.lock = threading.RLock()
+        self.load()
+
+    @synchronized
+    def load(self) -> None:
+        """The models: at the start, and again when a missing file has come (app/serve.py)."""
         try:
             _load_imports()
             core = Core()
+            # First: without this file, or with another one, there is no face recognition at all (never an older model)
+            self.face_id = ArcFace(core, ARCFACE_MODEL_PATH, DEVICE, match_threshold=FACE_MATCH_THRESHOLD)
             self.face_det = FaceDetector(
                 core, str(FACE_DET_MODEL), input_size=(0, 0),
                 confidence_threshold=FACE_DET_CONFIDENCE
@@ -62,25 +70,19 @@ class FaceRecognitionService:
             self.face_det.deploy(DEVICE)
 
             self.lm_det = LandmarksDetector(core, str(LANDMARKS_MODEL))
-            self.lm_det.deploy(DEVICE, max_requests=10)
+            self.lm_det.deploy(DEVICE, max_requests=CROWD_MAX_FACES)
 
-            self.face_id = FaceIdentifier(
-                core, str(FACE_REID_MODEL),
-                match_threshold=FACE_MATCH_THRESHOLD,
-                match_algo="MIN_DIST"
-            )
-            self.face_id.deploy(DEVICE, max_requests=10)
-
-            # The gallery starts empty; the lifespan loads it from the face_vector table (face_vectors.reload).
+            # The gallery starts empty; the lifespan loads it from the arcface_vector table (face_vectors.reload).
             from app.services import face_vectors
             faces_db = face_vectors.build_gallery([])
             self.face_id.set_faces_database(faces_db)
-            FaceRecognitionService._available = True
+            FaceRecognitionService._available, FaceRecognitionService.problem = True, None
             log.info("[FaceRecognition] Loaded: %d identity(ies) in the gallery until the face vectors load",
                      len(faces_db))
         except Exception as exc:
-            FaceRecognitionService._available = False
-            print(f"[FaceRecognition] Not available: {exc}")
+            FaceRecognitionService._available, FaceRecognitionService.problem = False, str(exc)
+            log.error("[FaceRecognition] NOT AVAILABLE: %s. Nobody is recognised: face login, the robot's medicine "
+                      "visits and the Intake page do not work until this is fixed", exc)
 
     @classmethod
     def get_instance(cls) -> "FaceRecognitionService":
@@ -90,10 +92,19 @@ class FaceRecognitionService:
 
     @synchronized
     def load_gallery(self, gallery) -> None:
-        """Give face login the gallery built from the face_vector rows (face_vectors.reload)."""
+        """Give face login the gallery built from the arcface_vector rows (face_vectors.reload)."""
         if not FaceRecognitionService._available:
             return
         self.face_id.set_faces_database(gallery)
+
+    @classmethod
+    def knows(cls, face_label: str) -> bool:
+        """Whether the gallery holds this account's face. Without it no face can be judged not to be the patient.
+        True while nothing can be said (no models, not loaded). No lock: one read of a list, from the event loop."""
+        if cls._instance is None or not cls._available:
+            return True
+        gallery = cls._instance.face_id.faces_database
+        return any(identity.label == face_label.lower() for identity in gallery.database)
 
     @synchronized
     def get_face_direction(self, frame_bgr: np.ndarray) -> dict:
@@ -200,7 +211,7 @@ class FaceRecognitionService:
         return self._match_descriptor(descriptor, identities)
 
     def _descriptor(self, frame_bgr: np.ndarray, box: FaceBox) -> np.ndarray | None:
-        """The 256-number descriptor of the face in box, computed on the full frame (landmarks, then the
+        """The ArcFace descriptor of the face in box, computed on the full frame (landmarks, then the
         identifier), or None when none was computed. It does not take the service lock itself; its two callers
         run under it: _match_identities (from match_box, @synchronized, face login) and match_enrollment_face
         (@synchronized, registration)."""
@@ -261,8 +272,8 @@ class FaceRecognitionService:
         descriptor, and login's own choice of face (main_face: the biggest face, refused when a second one is
         nearly as big or the biggest is too small). The descriptor is computed for that face's box on the full
         photo (_descriptor, login's path), always, also when the gallery has no other label: it is what
-        registration stores (a face_vector row). The match is login's rule: FacesDatabase.match_faces (each
-        label's closest vector, then the closest label, MIN_DIST) and FaceIdentifier.postprocess's threshold
+        registration stores (an arcface_vector row). The match is login's rule: FacesDatabase.match_faces (each
+        label's closest vector, then the closest label, MIN_DIST) and ArcFace.postprocess's threshold
         (a distance above FACE_MATCH_THRESHOLD is Unknown).
 
         own_label's vectors are left out: the enrollment replaces them. A face within the threshold of
@@ -310,29 +321,31 @@ class FaceRecognitionService:
             return {**refused, "error": str(exc), "reason": "no_face"}
 
     @synchronized
-    def identify_faces(self, frame_bgr: np.ndarray, crowd: bool = False) -> dict:
-        """Return one label and ROI for each face; never choose a global best match. crowd (config.ROBOT_CROWD_MATCH):
-        a frame of 4 or more faces is still matched, its CROWD_MAX_FACES biggest faces."""
+    def identify_faces(self, frame_bgr: np.ndarray, choose) -> dict:
+        """Return one label and ROI for each face that `choose` picks (crowd.Room.choose: it gets the pixel boxes of
+        all faces in the frame and gives indices); never choose a global best match. `boxes`: all of them. A face
+        that gave no descriptor was compared with nobody: it is only in `boxes`."""
         if not self._available:
-            return {"faces": [], "error": "Face recognition model unavailable", "saturated": False}
+            return {"faces": [], "error": "Face recognition model unavailable", "boxes": []}
+        boxes = []
         try:
-            rois = self.face_det.infer((frame_bgr,))
-            if crowd:
-                rois = sorted(rois, key=lambda roi: roi.size[0] * roi.size[1], reverse=True)[:CROWD_MAX_FACES]
-            elif len(rois) >= 4:
-                return {"faces": [], "error": None, "saturated": True}
+            found = self.face_det.infer((frame_bgr,))
+            boxes = [[int(value) for value in (*roi.position, *roi.size)] for roi in found]
+            chosen = choose(boxes)
+            rois = [found[index] for index in chosen]
             if not rois:
-                return {"faces": [], "error": None, "saturated": False}
+                return {"faces": [], "error": None, "boxes": boxes}
             landmarks = self.lm_det.infer((frame_bgr, rois))
             self.face_id.clear()
             self.face_id.start_async(frame_bgr, rois, landmarks)
             results, _ = self.face_id.postprocess()
             faces = []
-            for roi, result in zip(rois, results):
-                faces.append({"box": [int(roi.position[0]), int(roi.position[1]),
-                                      int(roi.size[0]), int(roi.size[1])],
+            for index, result in zip(chosen, results):
+                if result.descriptor is None:
+                    continue
+                faces.append({"box": boxes[index],
                               "label": self.face_id.get_identity_label(result.id),
                               "distance": float(result.distance)})
-            return {"faces": faces, "error": None, "saturated": False}
+            return {"faces": faces, "error": None, "boxes": boxes}
         except Exception as exc:
-            return {"faces": [], "error": str(exc), "saturated": False}
+            return {"faces": [], "error": str(exc), "boxes": boxes}

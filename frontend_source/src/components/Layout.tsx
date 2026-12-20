@@ -1,85 +1,58 @@
-import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { useLayoutEffect } from 'react';
+import { Outlet, useLocation, useNavigationType } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import BottomNav from './BottomNav';
-import Sidebar from './Sidebar';
-import LanguageSwitcher from './LanguageSwitcher';
+import { useIsMenuAway } from '../hooks/useMenuAway';
+import Frame, { type Bar } from './ui/Frame';
 import LinePausedBanner from './LinePausedBanner';
-import LineDraftPopup from './LineDraftPopup';
-import { faceLogout, type FaceAuthUser } from '../lib/face-auth';
-import { LogOut, Settings } from 'lucide-react';
+import FaceAgainBanner from './FaceAgainBanner';
 
-interface LayoutProps {
-  faceUser?: FaceAuthUser | null;
+/** What the frame of each page holds: the menu on all of them; at the top the app's name on the four pages of every day, on
+ *  the others the way back to the first page, and beside it the page it belongs to. The set-up has no menu: on the first
+ *  visit its own buttons are the only way out, and when the face is taken again a wrong tap would stop the camera. */
+function useBar(pathname: string, search: string): Bar {
+  const { t } = useTranslation();
+  const back = { to: '/dashboard', label: t('nav.home'), name: t('menu.home') };
+  const today = { to: '/today', label: t('nav.today') };
+  const medications = { to: '/medications', label: t('nav.medications') };
+  const settings = { to: '/settings', label: t('nav.settings') };
+  switch (pathname) {
+    case '/dashboard': case '/today': case '/medications': case '/settings': return { menu: true };
+    // A step inside the page (a person, a code, the camera) leads back to the page itself
+    case '/emotion': return search.includes('view=') ? { back: { to: '/emotion', label: t('emotion.title'), step: true }, menu: true } : { back, menu: true };
+    case '/family': return /step=(?!done)|person=/.test(search) ? { back: { to: '/family', label: t(search.includes('step=') ? 'common.back' : 'family.title'), step: true }, menu: true } : { back, menu: true };
+    case '/history': return { back, aside: today, menu: true };
+    case '/schedule': return { back, aside: medications, menu: true };
+    case '/privacy-settings': return { back, aside: settings, menu: true };
+    case '/onboarding': return search.includes('face=') ? { back } : {};
+    default: return pathname.startsWith('/settings/') ? { back, aside: settings, menu: true } : { back, menu: true };
+  }
 }
 
-export default function Layout({ faceUser }: LayoutProps) {
-  const { t } = useTranslation();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const isLoginPage = location.pathname === '/login' || location.pathname === '/register';
-
-  const handleLogout = () => {
-    faceLogout();
-    localStorage.removeItem('onboarding_complete');
-    localStorage.removeItem('onboarding_family_done');
-    window.location.href = '/login';
-  };
-
-  if (isLoginPage) {
-    return <Outlet />;
-  }
-
+/** The frame of every page behind the login, and what is said on all of them: above the page, on a low screen below it,
+ *  where the height belongs to the page's own buttons. Not while a camera is open: a tap on it would end the recording. The
+ *  first page has a place of its own for each. */
+export default function Layout() {
+  const { pathname, search } = useLocation();
+  const how = useNavigationType();
+  const away = useIsMenuAway();
+  // The menu stands on every page, also far down a long one: another page is read from its top. Going back, the browser
+  // returns to the place itself.
+  useLayoutEffect(() => {
+    if (how !== 'POP') window.scrollTo({ top: 0, behavior: 'instant' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pathname]);
+  const home = pathname === '/dashboard';
   return (
-    <div className="min-h-screen bg-[#F8F9FA]">
-      {/* Desktop Sidebar */}
-      <Sidebar faceUser={faceUser} />
-
-      {/* Main Content Area */}
-      <div className="lg:ml-64 min-h-screen flex flex-col">
-        {/* Mobile Header */}
-        <header className="lg:hidden sticky top-0 z-50 bg-white/90 backdrop-blur-xl border-b border-gray-100 safe-area-top">
-          <div className="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <img src="/healsmart-mark.png" alt="HealSmart" className="w-7 h-7 rounded-lg object-contain" />
-              <span className="font-semibold text-gray-900">MedAiCarePlus</span>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <LanguageSwitcher />
-              {faceUser && (
-                <>
-                  <button
-                    onClick={() => navigate('/settings')}
-                    className="p-2 text-gray-500 hover:text-[#0057B8] hover:bg-blue-50 rounded-lg transition-colors touch-target"
-                    title={t('settings.title')}
-                  >
-                    <Settings className="w-5 h-5" />
-                  </button>
-                  <button
-                    onClick={handleLogout}
-                    className="p-2 text-gray-500 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors touch-target"
-                    title={t('common.logout')}
-                  >
-                    <LogOut className="w-5 h-5" />
-                  </button>
-                </>
-              )}
-            </div>
+    <Frame {...useBar(pathname, search)}>
+      <div className="flex flex-col">
+        {!home && (
+          <div className={`flex-col gap-gutter-sm pb-gutter-md empty:hidden low:order-last low:pb-0 low:pt-gutter-lg ${away ? 'hidden' : 'flex'}`}>
+            <LinePausedBanner />
+            {pathname !== '/onboarding' && <FaceAgainBanner />}
           </div>
-        </header>
-
-        {/* Page Content */}
-        <main className="flex-1 px-4 py-6 pb-28 lg:px-6 lg:py-8 lg:pb-8 max-w-5xl mx-auto w-full">
-          <LinePausedBanner />
-          {/* On the dashboard only: medicines read from a LINE photo wait to be checked and saved. Here, not in
-              the page, so it does not wait for the dashboard's own loading. */}
-          {location.pathname === '/dashboard' && <LineDraftPopup />}
-          <Outlet />
-        </main>
-
-        {/* Mobile Bottom Navigation */}
-        <BottomNav />
+        )}
+        <div className="min-w-0"><Outlet /></div>
       </div>
-    </div>
+    </Frame>
   );
 }

@@ -4,9 +4,9 @@ another label.
 3 Oct 2026: one person enrolled under two accounts ("a" and "ab"). The gallery then held the face twice, and
 the monitor's identity check for the robot's patient matched it to the other account, so Reachy never
 verified the patient. POST /api/face/enroll goes through api_face.save_enrollment. 8 Nov 2026: registration
-keeps the 256 numbers of each photo's main face (face_vector rows), never the photo; the legacy
+keeps the numbers of each photo's main face (arcface_vector rows since 19 Dec 2026), never the photo; the legacy
 /auth/register-photos is retired (410). No models are needed here: the face service is a fake, or the real
-Intel matching code (FaceIdentifier.postprocess + FacesDatabase.match_faces) with fake detectors.
+matching code (ArcFace.postprocess + FacesDatabase.match_faces) with fake detectors.
 """
 import asyncio
 import io
@@ -32,6 +32,7 @@ from app import config
 from app.routers import api_face, auth
 from app.services import face_recognition_service as frs
 from app.services import face_vectors
+from app.services.arcface import VECTOR_SIZE, ArcFace
 from app.services.face_recognition_service import FaceRecognitionService
 
 USERS = {
@@ -55,7 +56,7 @@ class _Acquire:
 
 
 class _Transaction:
-    """All or nothing, as asyncpg's: the face_vector rows go back to how they were when the block raises."""
+    """All or nothing, as asyncpg's: the arcface_vector rows go back to how they were when the block raises."""
 
     def __init__(self, conn):
         self.conn = conn
@@ -72,23 +73,21 @@ class _Transaction:
 
 
 class _Connection:
-    """The "user" rows above and a face_vector table in memory."""
+    """The "user" rows above and an arcface_vector table in memory."""
 
     def __init__(self):
         self.enrolled = []
         self.label_lookups = []
-        self.vectors = []        # face_vector rows: vector_id, u_id, face_label, vector, source
+        self.vectors = []        # arcface_vector rows: vector_id, u_id, vector, source
         self.next_id = 1
         self.in_transaction = False
 
     def transaction(self):
         return _Transaction(self)
 
-    def add_vectors(self, u_id, vectors, label=None):
+    def add_vectors(self, u_id, vectors):
         for vector in vectors:
-            self.vectors.append({"vector_id": self.next_id, "u_id": u_id,
-                                 "face_label": label or USERS[u_id]["face_label"], "vector": vector,
-                                 "source": "enroll"})
+            self.vectors.append({"vector_id": self.next_id, "u_id": u_id, "vector": vector, "source": "enroll"})
             self.next_id += 1
 
     def rows_of(self, u_id):
@@ -96,6 +95,10 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         assert 'FROM "user"' in query
+        if query == face_vectors.STATUS_SQL + " AND u.u_id = $1":
+            user = USERS[args[0]]
+            return {"u_id": args[0], "count": len(self.rows_of(args[0])), "before": user.get("face_enrolled", False),
+                    "robot": user.get("robot", False)}
         if "WHERE face_label = $1" in query:
             active_only = "user_active = TRUE" in query
             self.label_lookups.append((args[0], active_only))
@@ -103,19 +106,15 @@ class _Connection:
                          if user["face_label"] == args[0] and (user.get("active", True) or not active_only)), None)
         assert "u_id=$1 AND user_active=TRUE" in query
         user = USERS.get(args[0])
-        return {**user, "face_enrolled": user.get("face_enrolled", False)} if user and user.get("active", True) \
-            else None
+        return user if user and user.get("active", True) else None
 
     async def fetchval(self, query, *args):
-        if query.startswith("INSERT INTO face_vector"):
-            assert self.in_transaction
-            assert "(u_id, face_label, vector, source) VALUES ($1, $2, $3, 'enroll') RETURNING vector_id" in query
-            u_id, label, vector = args
-            assert isinstance(vector, bytes)
-            self.add_vectors(u_id, [vector], label)
-            return self.next_id - 1
-        assert query == "SELECT count(*) FROM face_vector WHERE u_id = $1"
-        return len(self.rows_of(args[0]))
+        assert query == "INSERT INTO arcface_vector (u_id, vector, source) VALUES ($1, $2, 'enroll') RETURNING vector_id"
+        assert self.in_transaction
+        u_id, vector = args
+        assert isinstance(vector, bytes)
+        self.add_vectors(u_id, [vector])
+        return self.next_id - 1
 
     async def fetch(self, query, *args):
         # face_vectors.fetch_rows: each row under its owning active account's label, oldest first.
@@ -128,7 +127,7 @@ class _Connection:
         if "face_enrolled = TRUE" in query:
             self.enrolled.append(args[0])
             return
-        assert query == "DELETE FROM face_vector WHERE u_id = $1"
+        assert query == "DELETE FROM arcface_vector WHERE u_id = $1"
         assert self.in_transaction
         self.vectors = [row for row in self.vectors if row["u_id"] != args[0]]
 
@@ -142,8 +141,8 @@ class _Pool:
 
 
 def _desc(seed):
-    """A 256-number descriptor, as face-reidentification-retail-0095 gives (float32)."""
-    return np.random.default_rng(seed).standard_normal(256).astype(np.float32)
+    """A descriptor as ArcFace gives it (float32)."""
+    return np.random.default_rng(seed).standard_normal(VECTOR_SIZE).astype(np.float32)
 
 
 class _FakeFaces:
@@ -297,10 +296,9 @@ def test_enrolling_stores_three_vectors_and_no_files(gallery, monkeypatch):
     assert _files(gallery.folder) == {}          # registration no longer writes to the photo folder
     rows = gallery.conn.rows_of(7)
     assert len(rows) == 3 and gallery.conn.vectors == rows
-    assert [len(row["vector"]) for row in rows] == [1024] * 3
+    assert [len(row["vector"]) for row in rows] == [2048] * 3
     assert [row["source"] for row in rows] == ["enroll"] * 3
-    assert [row["face_label"] for row in rows] == ["pearl"] * 3
-    # Each row is that photo's descriptor, in photo order, as 256 little-endian float32 numbers.
+    # Each row is that photo's descriptor, in photo order, as little-endian float32 numbers.
     assert [row["vector"] for row in rows] == [face_vectors.to_bytes(d) for d in descriptors]
     assert [np.array_equal(face_vectors.from_bytes(row["vector"]), d) for row, d in zip(rows, descriptors)] \
         == [True] * 3
@@ -511,17 +509,20 @@ def test_two_accounts_enrolling_one_face_at_once_cannot_both_pass(gallery, monke
     assert _files(gallery.folder) == {}
 
 
-def test_enrollment_status_counts_rows(gallery):
+def test_enrollment_status_counts_rows(gallery, monkeypatch):
     gallery.conn.add_vectors(7, [face_vectors.to_bytes(_desc(i)) for i in range(3)])
     (gallery.folder / "jane-0.jpg").write_bytes(b"an old photo")   # the folder no longer counts
 
     def status(u_id):
         return asyncio.run(api_face.enrollment_status(user={"u_id": u_id}))
 
-    assert status(7) == {"enrolled": True, "count": 3}
-    assert status(8) == {"enrolled": False, "count": 0}
-    assert status(1) == {"enrolled": True, "count": 0}     # face_enrolled still counts
-    assert status(9) == {"enrolled": False, "count": 0}    # no active account
+    assert status(7) == {"enrolled": True, "count": 3, "again": False, "ask": False}
+    assert status(8) == {"enrolled": False, "count": 0, "again": False, "ask": False}
+    # Registered at some time (face_enrolled), but not with this model: not registered now, and asked to do it again.
+    assert status(1) == {"enrolled": False, "count": 0, "again": True, "ask": True}
+    assert status(9) == {"enrolled": False, "count": 0, "again": False, "ask": False}    # no active account
+    monkeypatch.setitem(USERS, 8, {**USERS[8], "robot": True})   # a robot that cannot recognise its patient
+    assert status(8) == {"enrolled": False, "count": 0, "again": False, "ask": True}
 
 
 def test_legacy_register_photos_is_retired(gallery, monkeypatch):
@@ -545,7 +546,7 @@ def test_legacy_register_photos_is_retired(gallery, monkeypatch):
 
 
 def test_descriptor_never_logged(gallery, monkeypatch, caplog):
-    marker = np.full(256, 0.987654321, np.float32)
+    marker = np.full(VECTOR_SIZE, 0.987654321, np.float32)
     service = _FakeFaces([_found(descriptor=marker)] * 3 + [_found(descriptor=marker), _found("ghost")])
     _use(monkeypatch, service)
 
@@ -609,7 +610,7 @@ class _Landmarks:
 def _vector(distance):
     """A unit descriptor at this FacesDatabase distance ((1 - cosine) / 2) from the first axis."""
     cos = 1 - 2 * distance
-    vector = np.zeros(256)
+    vector = np.zeros(VECTOR_SIZE)
     vector[0] = cos
     vector[1] = np.sqrt(1 - cos ** 2)
     return vector
@@ -761,27 +762,26 @@ def test_no_face_model_failure_and_missing_descriptor(monkeypatch):
 # --- The real matching code: MIN_DIST and FACE_MATCH_THRESHOLD as login uses them --------------------
 
 @pytest.fixture
-def intel_matching():
+def real_matching():
     pytest.importorskip("openvino")
     pytest.importorskip("scipy")
     path = str(Path(__file__).resolve().parents[1] / "models" / "face_recognition")
     sys.path.insert(0, path)
     try:
-        from face_identifier import FaceIdentifier
         from faces_database import FacesDatabase
     except ImportError as exc:
         pytest.skip(f"face recognition code not importable: {exc}")
     finally:
         sys.path.remove(path)
-    return FaceIdentifier, FacesDatabase
+    return FacesDatabase
 
 
-def _real_face_id(intel_matching, identities, descriptor):
+def _real_face_id(real_matching, identities, descriptor):
     """identities: [(label, [descriptor, ...])], as FacesDatabase builds them from <label>-<i>.jpg."""
-    FaceIdentifier, FacesDatabase = intel_matching
+    FacesDatabase = real_matching
     database = object.__new__(FacesDatabase)
     database.database = [FacesDatabase.Identity(label, list(vectors)) for label, vectors in identities]
-    face_id = object.__new__(FaceIdentifier)
+    face_id = object.__new__(ArcFace)
     face_id.match_threshold = config.FACE_MATCH_THRESHOLD   # as FaceRecognitionService deploys it
     face_id.match_algo = "MIN_DIST"
     face_id.faces_database = database
@@ -796,9 +796,9 @@ def _real_face_id(intel_matching, identities, descriptor):
     (-0.01, "a"),   # just within FACE_MATCH_THRESHOLD
     (0.01, None),   # just beyond it: login says Unknown, so a new account may enroll this face
 ])
-def test_threshold_is_logins(monkeypatch, intel_matching, offset, label):
+def test_threshold_is_logins(monkeypatch, real_matching, offset, label):
     distance = 0.10 if offset is None else config.FACE_MATCH_THRESHOLD + offset
-    face_id = _real_face_id(intel_matching, [("a", [_vector(0.0)])], _vector(distance))
+    face_id = _real_face_id(real_matching, [("a", [_vector(0.0)])], _vector(distance))
     service = _service(monkeypatch, [_Roi(0, 0, 200, 200)], face_id)
 
     found = service.match_enrollment_face(FRAME, "pearl")
@@ -807,28 +807,28 @@ def test_threshold_is_logins(monkeypatch, intel_matching, offset, label):
     assert found["distance"] == pytest.approx(distance)
 
 
-def test_min_dist_picks_the_closest_label(monkeypatch, intel_matching):
-    face_id = _real_face_id(intel_matching, [("a", [_vector(0.2)]), ("ab", [_vector(0.05)])], _vector(0.0))
+def test_min_dist_picks_the_closest_label(monkeypatch, real_matching):
+    face_id = _real_face_id(real_matching, [("a", [_vector(0.2)]), ("ab", [_vector(0.05)])], _vector(0.0))
     service = _service(monkeypatch, [_Roi(0, 0, 200, 200)], face_id)
 
     assert service.match_enrollment_face(FRAME, "pearl")["label"] == "ab"
 
 
-def test_same_answer_as_logins_postprocess(monkeypatch, intel_matching):
+def test_same_answer_as_logins_postprocess(monkeypatch, real_matching):
     """With no label of the caller's in the gallery, the check is exactly face login's answer."""
     rng = np.random.default_rng(3)
     outcomes = set()
     for _ in range(60):
         # Distances spread across the threshold: cos ~ 1 / sqrt((1 + q^2) (1 + s^2)) for noise scales q, s.
-        base = rng.normal(size=256)
-        identities = [(f"p{k}", [base + rng.normal(size=256) * rng.uniform(0.2, 2.5)
+        base = rng.normal(size=VECTOR_SIZE)
+        identities = [(f"p{k}", [base + rng.normal(size=VECTOR_SIZE) * rng.uniform(0.2, 2.5)
                                  for _ in range(int(rng.integers(1, 3)))]) for k in range(int(rng.integers(1, 4)))]
-        descriptor = base + rng.normal(size=256) * rng.uniform(0.3, 3.0)
-        face_id = _real_face_id(intel_matching, identities, descriptor)
+        descriptor = base + rng.normal(size=VECTOR_SIZE) * rng.uniform(0.3, 3.0)
+        face_id = _real_face_id(real_matching, identities, descriptor)
         service = _service(monkeypatch, [_Roi(0, 0, 200, 200)], face_id)
 
         found = service.match_enrollment_face(FRAME, "pearl")
-        results, _ = face_id.postprocess()   # FaceIdentifier's own matching rule
+        results, _ = face_id.postprocess()   # ArcFace's own matching rule
         login = face_id.get_identity_label(results[0].id)
 
         assert found["label"] == (None if login == face_id.UNKNOWN_ID_LABEL else login)
@@ -844,11 +844,11 @@ def _real_gallery_from_rows(monkeypatch):
     monkeypatch.setattr(face_vectors, "build_gallery", REAL_BUILD_GALLERY)
 
 
-def test_endpoint_refuses_the_incident_with_real_matching(gallery, monkeypatch, intel_matching):
+def test_endpoint_refuses_the_incident_with_real_matching(gallery, monkeypatch, real_matching):
     """A's vectors are stored; the same face enrolling for a new account is refused."""
     _real_gallery_from_rows(monkeypatch)
     gallery.conn.add_vectors(1, [face_vectors.to_bytes(_vector(0.0))])
-    face_id = _real_face_id(intel_matching, [], _vector(0.05))
+    face_id = _real_face_id(real_matching, [], _vector(0.05))
     service = _service(monkeypatch, [_Roi(10, 20, 200, 200)], face_id)
     _use(monkeypatch, service)
 
@@ -863,7 +863,7 @@ def test_endpoint_refuses_the_incident_with_real_matching(gallery, monkeypatch, 
     assert gallery.conn.enrolled == [1]
 
 
-def test_endpoint_refuses_a_duplicate_the_caller_is_closer_to(gallery, monkeypatch, intel_matching):
+def test_endpoint_refuses_a_duplicate_the_caller_is_closer_to(gallery, monkeypatch, real_matching):
     """The 3 Oct gallery held the face as "a" and "ab". "ab" re-enrolling must not pass because its own old
     photos are closer: login takes the face for either, and the duplicate would stay. Neither account can
     enroll it until the duplicate is cleaned up by hand (as was done on 3 Oct)."""
@@ -871,7 +871,7 @@ def test_endpoint_refuses_a_duplicate_the_caller_is_closer_to(gallery, monkeypat
     gallery.conn.add_vectors(1, [face_vectors.to_bytes(_vector(0.05))])
     gallery.conn.add_vectors(34, [face_vectors.to_bytes(_vector(0.0))])
     before = _snapshot(gallery.conn)
-    face_id = _real_face_id(intel_matching, [], _vector(0.0))
+    face_id = _real_face_id(real_matching, [], _vector(0.0))
     service = _service(monkeypatch, [_Roi(10, 20, 200, 200)], face_id)
     _use(monkeypatch, service)
 

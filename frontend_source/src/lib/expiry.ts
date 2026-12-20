@@ -19,7 +19,8 @@ function toLocalMidnight(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
-function parseDate(raw: string): Date | null {
+/** A date written in one of the two forms the server reads too (schedule.parse_date). */
+function writtenDate(raw: string): Date | null {
   const s = raw.trim();
 
   // ROC / Gregorian "年月日": 114年08月18日 / 2025年08月18日
@@ -40,8 +41,14 @@ function parseDate(raw: string): Date | null {
     return isNaN(d.getTime()) ? null : d;
   }
 
+  return null;
+}
+
+function parseDate(raw: string): Date | null {
+  const written = writtenDate(raw);
+  if (written) return written;
   // Fallback: let the engine try (handles ISO timestamps, locale strings, etc.)
-  const fallback = new Date(s);
+  const fallback = new Date(raw.trim());
   return isNaN(fallback.getTime()) ? null : fallback;
 }
 
@@ -62,4 +69,10 @@ export function getExpiryStatus(useBefore?: string | null, soonDays = 7): Expiry
   else status = 'ok';
 
   return { status, date, daysLeft, iso: isoDate(date) };
+}
+
+/** The last day a medicine is reminded of, as the server takes it from this text; null when it goes on. */
+export function lastReminderDay(useBefore?: string | null): { iso: string; over: boolean } | null {
+  const date = useBefore ? writtenDate(useBefore) : null;
+  return date && { iso: isoDate(date), over: isoDate(date) < isoDate(new Date()) };
 }

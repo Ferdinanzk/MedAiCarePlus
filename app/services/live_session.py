@@ -107,7 +107,7 @@ from app.database import get_pool
 from app.services import (affect, after_chat, agent_bridge, ai_settings, attention, consent_service, conversation,
                           device_auth, dose_emotion, dose_status, gpt_live_config, memory, monitor_service, overhear,
                           reachy_tasks, reminders, side_talk, tool_intents, voice_emotion, voice_lines, wake,
-                          live_reply_hold, live_held_reply, live_mood_timing, live_barge_in)
+                          live_reply_hold, live_held_reply, live_mood_timing, live_barge_in, live_web_end)
 from app.services.live_client import LiveClient, LiveError
 
 log = logging.getLogger(__name__)
@@ -391,19 +391,18 @@ COMPANION_VERSION = (0, 9, 0)  # robot app from which a live start is a companio
 # The reasons the robot's `end` may give (patient_left: the companion's rest; medicine: a dose fell due); anything else
 # ends the chat as stopped
 ROBOT_END_REASONS = ("finished", "goodbye", "silence", "patient_left", "medicine", "stopped", "error")
-# The Reachy card's 「結束對話」 / "End conversation" (api_reachy.end_checkin, LiveRelay.end_on_web): the chat ends with
-# this reason, as after a goodbye; the robot then says its usual closing (its wind_down line) and rests
-WEB_END_REASON = "ended_on_web"
-# ... and it waits while the patient spoke this recently (the robot's `speech` or GPT-Live's transcript of them), as the
+# The Reachy card's 「結束對話」 / "End conversation" (services/live_web_end.py): the chat ends with this reason, as
+# after a goodbye; the robot then says its usual closing (its wind_down line) and rests
+WEB_END_REASON = live_web_end.REASON
+# A reminder waits while the patient spoke this recently (the robot's `speech` or GPT-Live's transcript of them), as the
 # robot's medicine ending waits for MEDICINE_SPEECH_GAP_SECONDS (LiveRelay.patient_speaking)
-WEB_END_SPEECH_GAP_SECONDS = 2.0
-# Talk that never pauses (a TV, family chatting near the robot, the patient talking on and on) holds the press at most
-# WEB_END_TALK_MAX_SECONDS, counted from the first press it held; a press more than WEB_END_RETRY_SECONDS after the
-# last held one counts afresh. Words still only in the kept audio (a stretch starting, a pause) are never given up.
-WEB_END_TALK_MAX_SECONDS = 20.0
-WEB_END_RETRY_SECONDS = 30.0
+SPEECH_GAP_SECONDS = 2.0
 
-LEASED_TASK_SQL = ("SELECT task_id, u_id, slot_time, intk_ids, status, reason, detail FROM reachy_task "
+# ended_on_web: End conversation ended this visit's chat, so the robot opens no other in it (a live chat that had just
+# dropped would start again, robot app live_again.py)
+LEASED_TASK_SQL = ("SELECT task_id, u_id, slot_time, intk_ids, status, reason, detail, EXISTS (SELECT 1 FROM "
+                   "conversation c WHERE c.task_id = reachy_task.task_id AND c.companion "
+                   f"AND c.end_reason = '{WEB_END_REASON}') AS ended_on_web FROM reachy_task "
                    "WHERE task_id = $1::uuid AND u_id = $2 AND lease_owner = $3::uuid")   # api_device uses it too
 # The robot is still paired (not revoked). Live voice is the default for every paired robot: the Reachy card's
 # per-robot live switch no longer counts (reachy_tasks.task_payload).
@@ -977,7 +976,10 @@ class LiveRelay:
         self._in_hand = None                         # the event _downlink took and waits for _handler_lock with
         self._speech_waiting = False                 # the patient spoke while a stretch was being paused
         self._pause_began: float | None = None       # a pause began then, until its next stretch was asked for (_pause)
-        self._talk_held: tuple[float, float] | None = None   # (first, last) press that ongoing talk held (patient_speaking)
+        # End conversation (live_web_end): its press, the audio GPT-Live was sent lately (perhaps not transcribed yet),
+        # and whether the robot was told to go on as today's text chat
+        self.web_end, self._sent_audio, self.handed_over = None, live_web_end.SentAudio(), False
+        self._microphone_audio = live_web_end.MicrophoneAudio()
         self._stretches = 0                          # GPT-Live sessions started (conversation.live stretches)
         self._stretch_started_at = 0.0
         self._usage_before: float | None = None      # the billed seconds of the stretches before the current one
@@ -1039,6 +1041,7 @@ class LiveRelay:
         # patient's words after it cancel the records not yet started
         self._claim: dict | None = None              # {kind, at, words, mark, reply_at, turn, later}
         self._claim_run: dict | None = None          # the claim whose due check and records run now
+        self._claim_taken: dict | None = None        # the last claim GPT-Live took itself (_claim_at_end)
         self._claim_turn_read = False                # the open patient turn already gave a claim
         # A stop runs at once (_want_stop); its slot waits only to tell GPT-Live what it did, as _intent does (`told`:
         # ToolRegistry.stops_told when it ran, _told)
@@ -1131,6 +1134,8 @@ class LiveRelay:
             self._ring.clear()
             await self._close_live()
             self._chat_over()   # the robot's side is over: a new live chat may start while held calls finish
+            if self.web_end is not None:
+                self.web_end.close(self)
             if self.tools is not None:
                 self.tools.robot.close()   # a tool still waiting for the robot's answer fails now
                 try:
@@ -1146,16 +1151,17 @@ class LiveRelay:
         """run()'s unexpected failure. Once block() decided a risk (the help line went first, _end_blocked), the robot
         still gets `end` with risk true, so it never starts a new text chat after the help line. A conversation that
         exists goes on as today's text chat (`fallback` error with its id; the conversation stays open, as after any
-        fallback). That fallback is the chat's outcome unless one was decided before, so the Reachy card's End
-        conversation answers 409 chat_ending until the relay lets go of the patient's slot (a press then ends the text
-        chat in the database). Before any conversation exists the socket closes with 1011, and the robot starts today's
-        chat."""
+        fallback), and ends all the same after End conversation. Before any conversation exists the socket closes with
+        1011, and the robot starts today's chat."""
         if self._risk is not None:
             await self._to_robot({"type": "end", "reason": "risk", "risk": True})
             await self._close_live()
             self._chat_over()   # the risk ended the chat; do not wait for the robot's close acknowledgement
+        elif self.web_end is not None:
+            await self.web_end.end_anyway(self)
         elif self.conversation_id is not None:
             self._finish("fallback", "error")
+            self.handed_over = True
             await self._to_robot({"type": "fallback", "reason": "error", "conversation_id": self.conversation_id})
         else:
             await self._close_robot(1011)
@@ -1207,6 +1213,11 @@ class LiveRelay:
             return await self._refuse("task_not_found")
         if not paired:
             return await self._refuse("live_disabled")
+        if task.get("ended_on_web"):
+            log.info("live chat refused for patient %s: End conversation ended this visit's chat", self.u_id)
+            await self.robot.send_json({"type": "end", "reason": WEB_END_REASON, "risk": False})
+            await self._close_robot(1000)
+            return False
         self.task_id = str(task["task_id"])
         target = ai_settings.live_target()
         if target is None:
@@ -1303,6 +1314,8 @@ class LiveRelay:
                  "speech_text": conversation.speech_text(self.opening, self.language)}
         if self._barge.enabled(self):
             ready[live_barge_in.FEATURE] = True
+        if self.outcome is not None:
+            return True   # End conversation came first: no opening line, the robot gets its `end`
         await self.robot.send_json(self._with_clip(ready, line_id, self.opening))
         self._warm_up("ready")   # while the robot says the opening (WARM_START)
         if self._reminder is not None:
@@ -1441,6 +1454,7 @@ class LiveRelay:
         (_voice_span); the pre-roll's own words are the next turn's."""
         self._phase, self._kept_overflow, self._kept_allowance = "starting", False, 0.0
         self._kept_base = self._pre_roll_bytes   # a wake's or a name's utterance: never dropped for the start's audio
+        self._sent_audio.restart()
         # The robot sends `speech` on the audio's own socket, in order: what comes after it was said after it
         self._starting_at, self._mic_at_start = self.clock(), self._mic_total
         self._voice_since = self._voice_from = self._starting_at - self._pre_roll_bytes / 2 / RATE   # PCM16
@@ -1881,7 +1895,7 @@ class LiveRelay:
                 await self.sleep(0.2)
             def busy() -> bool:   # patient words, GPT-Live/robot sound, a stretch changing, or a safety hold
                 return (self._segment is not None or self._robot_playing or self._phase in ("starting", "pausing")
-                        or self._voice_held() or self.patient_speaking(for_web=False))
+                        or self._voice_held() or self.patient_speaking())
 
             deadline = self.clock() + SPEAK_WAIT_SECONDS
             while self.outcome is None and self.clock() < deadline and busy():
@@ -2077,7 +2091,7 @@ class LiveRelay:
         if self._wake_risk is not None:
             async with self._handler_lock:
                 await self._wake_block()
-        elif self._wake_pcm is not None:
+        elif self._wake_pcm is not None and self.outcome is None:
             self._wake_stretch()
         try:
             await self._done.wait()
@@ -2123,8 +2137,8 @@ class LiveRelay:
         return True
 
     def medicine_busy(self) -> bool:
-        """Whether a medicine step runs in the chat that ending it now would act on, so the Reachy card's End
-        conversation waits for it (api_reachy.end_checkin answers 409 medicine_in_progress): the patient's word that
+        """Whether a medicine step runs in the chat that ending it now would act on: the demo reset waits for it
+        (dose_reset.require_idle), and End conversation reads it at the press (live_web_end): the patient's word that
         the medicine is taken still in its grace (an ending files it with family, _claim_at_end), a record, a note to
         family or an alert still running (ToolRegistry.finishing), a step of the medication workflow such as a label
         check (ToolRegistry.checking), or one of those ended less than INTENT_WAIT_SECONDS ago, so GPT-Live's next
@@ -2139,52 +2153,24 @@ class LiveRelay:
                 or (tools is not None and tools.watch_unreported())
                 or (self._reminder is not None and (reminder is None or not reminder.done())))
 
-    def patient_speaking(self, *, for_web: bool = True) -> bool:
-        """Whether the patient may be in the middle of words the chat has not handled yet, so the Reachy card's End
-        conversation waits (api_reachy.end_checkin answers 409 patient_speaking): an ending now would drop them,
-        unscreened and unstored. A stretch being started (the words that started it only in the kept audio, not yet
+    def patient_speaking(self) -> bool:
+        """Whether the patient may be in the middle of words the chat has not handled yet, so a reminder waits (speak,
+        SPEAK_WAIT_SECONDS at most). A stretch being started (the words that started it only in the kept audio, not yet
         all sent to GPT-Live: _start_stretch, or a name's backfill), words heard while a stretch was being paused,
         which start the next one (_speech_waiting), a pause while the patient talks (from its start until the next
         stretch is asked for: at the hard cap their words in the kept audio start it, _pause), an open patient turn
-        (TURN_GAP_SECONDS have not passed since its last words: more may follow), speech within
-        WEB_END_SPEECH_GAP_SECONDS (the robot's `speech`, side talk too, or the patient's transcript), or speech the
-        server's own listener is still hearing or transcribing (attention gate on: side talk reaches GPT-Live as
-        silence, and only the listener's segment screens it, _on_side_segment).
-
-        For the api_reachy.end_checkin press, the ongoing-talk part (an open turn, recent speech, the listener)
-        holds it at most WEB_END_TALK_MAX_SECONDS from the first press it held (_talk_held), so a TV or a
-        long chat nearby never keeps the button refused: the ending's wrap-up still screens what GPT-Live transcribed,
-        and only words still being said then go unscreened. The kept-audio part is bounded by its own timeouts and is
-        never given up. speak asks with for_web=False: the same speech check, without the web cap or changing
-        its press timings; SPEAK_WAIT_SECONDS bounds that wait, including kept audio."""
+        (TURN_GAP_SECONDS have not passed since its last words: more may follow), speech within SPEECH_GAP_SECONDS (the
+        robot's `speech`, side talk too, or the patient's transcript), or speech the server's own listener is still
+        hearing or transcribing (attention gate on: side talk reaches GPT-Live as silence, and only the listener's
+        segment screens it, _on_side_segment). End conversation never waits for it (live_web_end)."""
         now = self.clock()
         if (self._phase == "starting" or self._backfilling or self._speech_waiting
                 or (self._pause_began is not None and self._last_patient_at >= self._pause_began - TURN_GAP_SECONDS)):
             return True
         side = self._side
-        talking = ((self._patient is not None and now - self._patient.last <= TURN_GAP_SECONDS)
-                   or now - self._speech_at < WEB_END_SPEECH_GAP_SECONDS
-                   or (side is not None and side.hearing(now)))
-        if not for_web:
-            return talking
-        if not talking:
-            self._talk_held = None
-            return False
-        first, last = self._talk_held or (now, now)
-        if now - last > WEB_END_RETRY_SECONDS:
-            first = now
-        self._talk_held = (first, now)
-        return now - first < WEB_END_TALK_MAX_SECONDS
-
-    def end_on_web(self) -> bool:
-        """The Reachy card's End conversation (api_reachy.end_checkin): the chat ends with WEB_END_REASON, as after
-        the patient's goodbye. The wrap-up handles what GPT-Live still sent (a risk in it still wins), stores the open
-        turns, ends the conversation and starts its post-chat work, and sends the robot `end` (_end_chat), which says
-        its usual closing and rests. It records or skips no dose and alerts nobody by itself. True when this press
-        decided the ending; False when an ending or a fallback was already decided (the caller checks `outcome` first
-        and answers 409 chat_ending: a chat that falls back is still being wrapped up, and its conversation goes on as
-        today's text chat only once the relay stored its last turns)."""
-        return self._finish("end", WEB_END_REASON)
+        return ((self._patient is not None and now - self._patient.last <= TURN_GAP_SECONDS)
+                or now - self._speech_at < SPEECH_GAP_SECONDS
+                or (side is not None and side.hearing(now)))
 
     async def _uplink(self) -> None:
         """The robot's messages: microphone PCM goes to GPT-Live (_microphone); `end`, `playing`, `idle` and, in
@@ -2221,6 +2207,7 @@ class LiveRelay:
         starts a stretch is decided after its first words."""
         self._hear(pcm)
         now = self.clock()
+        pcm = self._microphone_audio.add(now, pcm, self._barge.microphone_echo(self, now))
         self._mic_total += len(pcm)         # the robot's rate, for the faster-than-real-time check (_kept_too_fast)
         if self._gate is not None:
             self._attend(pcm, now)
@@ -2239,6 +2226,7 @@ class LiveRelay:
         if self.companion:
             self._queue_live(pcm)
             return
+        self._sent_audio.sent(pcm)
         await self.client.send_audio(pcm)
 
     async def _downlink(self, client) -> None:
@@ -2383,7 +2371,7 @@ class LiveRelay:
         neither a pause nor the side-talk rule (_on_audio) drops the answer to 「小慈，…天氣」 when it comes after the
         name's carry is over (chat aeae6a52, 17 Nov 2026: 「好，我來看看喔。」 played, the weather 10.8 s later did not). A
         run that started before the last name taken for a sound-alike (_name_rejected) does not count: it may answer
-        words that were never meant for 小慈. The card's End conversation still reads _tool_answer_due (medicine_busy)."""
+        words that were never meant for 小慈. medicine_busy still reads _tool_answer_due."""
         return self._tool_answer_due(now) or (
             self.tools is not None and self.tools.call_due(now, INTENT_WAIT_SECONDS, after=self._rejected_at))
 
@@ -2499,6 +2487,7 @@ class LiveRelay:
         if event.type == "audio":
             await self._on_audio(event.data)
         elif event.type == "input_text":
+            self._sent_audio.heard(event)
             self._note_input(event)
             await self._on_input_text(event.text)
             if self._confirming is not None:
@@ -2598,7 +2587,7 @@ class LiveRelay:
         only, so the side talk before it never goes out. Before that, the energy check (_onset_energy) is logged, and
         with config.LIVE_ENERGY_GATE "on" an onset with no window over the room's noise floor before it is side talk
         (_below_floor)."""
-        now = self._speech_at = self.clock()   # side talk too: the card's End conversation waits (patient_speaking)
+        now = self._speech_at = self.clock()   # side talk too: a reminder waits for it (patient_speaking)
         energy = self._onset_energy(now)
         restart = self._phase == "paused" and self._pause_began is not None   # _pause, for speech it already took
         if config.LIVE_ENERGY_GATE == "on" and not energy["loud"] and not restart:
@@ -3150,6 +3139,7 @@ class LiveRelay:
         schedule (one schedule: a late timer, Windows' 15.6 ms, is made up, and a stalled send is followed by little
         at once). For INPUT_RATE_BACKOFF_SECONDS after an input rate error: real time, and no burst (PACE_SLACK_SECONDS
         at most)."""
+        self._sent_audio.sent(pcm)   # before the wait: End conversation may come while it is on its way
         await client.send_audio(pcm)
         now = self.clock()
         seconds = len(pcm) / 2 / RATE   # PCM16: 2 bytes a sample
@@ -3245,8 +3235,7 @@ class LiveRelay:
         outcome decided meanwhile is left to the wrap-up, which does both its own way. Then the next stretch's warm
         session is opened (_warm_up, WARM_START). The patient's next words start a new stretch (_on_speech), at once
         when they spoke during the pause or, at the hard cap, within TURN_GAP_SECONDS of it: the pre-roll then carries
-        their words on. Until that decision the card's End conversation waits when they spoke then (_pause_began,
-        patient_speaking)."""
+        their words on. Until that decision a reminder waits when they spoke then (_pause_began, patient_speaking)."""
         began = self._pause_began = self.clock()
         self._phase = "pausing"
         await asyncio.gather(*self._stop_sending(), return_exceptions=True)   # the pause wins over a backfill
@@ -3818,7 +3807,7 @@ class LiveRelay:
         if self._intent is not None and self._intent.get("offered_medicine"):
             self._intent = None  # an offer's yes belongs only to the immediately following patient turn
         self._requests_mark = (self.client, len(self._requests()))
-        for claim in (self._claim, self._claim_run):
+        for claim in (self._claim, self._claim_run, self._claim_taken):
             if claim is not None:
                 claim["later"].append(self._patient)
         if self._wake_dance_turn:
@@ -3976,6 +3965,8 @@ class LiveRelay:
         if self._told(intent):
             log.info("live chat %s: GPT-Live asked for the %s tool itself (or was told the dance stopped)",
                      self.conversation_id, intent["kind"])
+            if intent["kind"] == "took_medicine":
+                self._claim_taken = intent
             return True
         if intent["kind"] == "take_medicine":
             stands = (tool_intents.medication_affirmative(intent["turn"].text) if intent.get("offered_medicine")
@@ -4008,9 +3999,16 @@ class LiveRelay:
         it still stands (_claim_stands) and GPT-Live did not take it itself (_told), it runs at once, held like a
         running claim, so the chat's end waits for its due check and records (round 4 of 17 Oct 2026: 「我吃完藥了，
         再見」 with a silent GPT-Live, or the robot ending for medicine 2 s after the claim, ended the chat before the
-        6 s grace and dropped the claim). Nothing is said of it: GPT-Live is closed."""
+        6 s grace and dropped the claim). Nothing is said of it: GPT-Live is closed. End conversation may have cut
+        GPT-Live off between taking the claim (WebEnd.claim) and recording it: then only its record counts as taking it."""
         claim, self._claim = self._claim, None
-        if claim is None or self.tools is None or self._told(claim) or not self._claim_stands(claim):
+        if self.web_end is None:
+            handled = claim is None or self.tools is None or self._told(claim)
+        else:
+            claim = claim or self.web_end.claim
+            handled = (claim is None or self.tools is None
+                       or self._asked_since(claim["mark"], ("record_medication_taken",)))
+        if handled or not self._claim_stands(claim):
             return
         log.info("live chat %s: the chat ends while the patient's claim of a dose waits; the relay runs it now",
                  self.conversation_id)
@@ -4274,6 +4272,18 @@ class LiveRelay:
         finally:
             self._turns_added += 1
 
+    async def take_words(self, words: str) -> int | None:
+        """Words of the patient's GPT-Live never transcribed (live_web_end), stored as a turn of their own; a claim of a
+        dose waiting or running is read against them, and they may be one, as in any turn. The caller screens them."""
+        self._patient = _Group(first=self.clock(), last=self.clock(), text=words)
+        self._new_request_turn()
+        if self.tools is not None and self._with_tools():
+            self._want_claim(self.clock())
+        group, self._patient = self._patient, None
+        turn_id = await self._add_turn("patient", group.text, {"live": {"last_words": True}})
+        self._patient_turns += 1
+        return turn_id
+
     async def _store_groups(self) -> None:
         """Store whatever is still open, oldest group first."""
         groups = sorted((group.first, role) for role, group in (("patient", self._patient), ("reachy", self._reachy))
@@ -4532,13 +4542,15 @@ class LiveRelay:
         if self._judging_cut_off and self._risk is None:
             log.warning("live chat %s: the check after OpenAI's cut-off was stopped; blocking", self.conversation_id)
             await self.block("content")
+        if self.web_end is not None:
+            await self.web_end.hear_out(self)   # the words said before the press that nothing has read yet
         self._wrapping = True
         if self._risk is None:
             self._claim_at_end()   # a claim of a dose still in its grace reaches family (round 4)
         if self._risk is not None:
             await self._end_blocked()
-        elif self.outcome.kind == "fallback":
-            await self._fall_back(self.outcome.reason)
+        elif self.outcome.kind == "fallback" and await self._fall_back(self.outcome.reason):
+            return
         else:
             await self._end_chat(self.outcome.reason, self.outcome.risk)
 
@@ -4568,7 +4580,18 @@ class LiveRelay:
         usage = await self._close_live()
         live = self._live_summary(usage)
         live["fallback_reason"] = None
+        await self._end_row(reason, live)
+        log.info("live chat %s ended: %s (GPT-Live %s s, %s)", self.conversation_id, reason, usage,
+                 self._close_reason)
+        if self.web_end is not None:
+            await self.web_end.tell_robot(self, reason, risk)
+        else:
+            await self._to_robot({"type": "end", "reason": reason, "risk": risk})
+        self._chat_over()   # GPT-Live is closed; release the slot before the robot's close acknowledgement
+        await self._close_robot(1000)
 
+    async def _end_row(self, reason: str, live: dict) -> None:
+        """The conversation ends in the database and its post-chat work starts, unless another writer ended it."""
         async def end():
             async with get_pool().acquire() as conn, conn.transaction():
                 return await conn.fetchval(
@@ -4576,14 +4599,8 @@ class LiveRelay:
                     "live = $3::jsonb WHERE conversation_id = $1::uuid AND ended_at IS NULL RETURNING conversation_id",
                     self.conversation_id, reason, json.dumps(live))
 
-        ended = await _bounded(end())
-        if ended is not None:
+        if await _bounded(end()) is not None:
             _in_background(after_chat.process(self.conversation_id, self.u_id))
-        log.info("live chat %s ended: %s (GPT-Live %s s, %s)", self.conversation_id, reason, usage,
-                 self._close_reason)
-        await self._to_robot({"type": "end", "reason": reason, "risk": risk})
-        self._chat_over()   # GPT-Live is closed; release the slot before the robot's close acknowledgement
-        await self._close_robot(1000)
 
     def _live_summary(self, usage: float | None) -> dict:
         """Shared conversation.live fields, collected after GPT-Live closes."""
@@ -4625,10 +4642,11 @@ class LiveRelay:
         if self.tools is not None or self._tool_sessions or self._backstop_runs:
             live["tools"] = {"sessions": list(self._tool_sessions), "backstop": list(self._backstop_runs)}
 
-    async def _fall_back(self, reason: str) -> None:
+    async def _fall_back(self, reason: str) -> bool:
         """GPT-Live failed after the chat started: the stored turns stay, conversation.mode stays 'live',
         conversation.live records why, and the robot goes on with POST /conversations/{id}/turn. That route counts
-        its turn limit from here (live_patient_turns). In companion mode conversation.live has the stretches too."""
+        its turn limit from here (live_patient_turns). In companion mode conversation.live has the stretches too. False:
+        End conversation was pressed before the robot heard of it, so the chat ends instead (live_web_end.press)."""
         await self._store_groups()
         usage = await self._close_live()
         live = self._live_summary(usage)
@@ -4642,10 +4660,15 @@ class LiveRelay:
                                    self.conversation_id, json.dumps(live))
 
         await _bounded(update())
+        if self.web_end is not None:
+            await self.web_end.hear_out(self)
+            return False
+        self.handed_over = True
         log.warning("live chat %s falls back to the text chat: %s (GPT-Live %s s, %s)", self.conversation_id, reason,
                     usage, self._close_reason)
         await self._to_robot({"type": "fallback", "reason": reason, "conversation_id": self.conversation_id})
         await self._close_robot(1000)
+        return True
 
     async def _close_live(self) -> float | None:
         """Close the GPT-Live session once (session.close, waiting for its usage). Returns the usage seconds, from

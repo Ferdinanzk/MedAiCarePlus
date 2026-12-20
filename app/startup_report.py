@@ -21,6 +21,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 import requests
 
@@ -29,8 +30,8 @@ from app.services import ai_settings
 
 log = logging.getLogger("app.startup")
 
-STAGES = ("environment", "database", "ai_settings", "gpt_live", "models", "liveness", "scheduler", "outbox", "line",
-          "reminders", "device_api", "network", "clock", "voice_lines")
+STAGES = ("environment", "database", "ai_settings", "gpt_live", "faces", "models", "liveness", "scheduler", "outbox",
+          "line", "reminders", "doses", "device_api", "network", "clock", "voice_lines")
 PROBE_TIMEOUT = 4.0
 PROBES = {"openai": "https://api.openai.com/v1/models", "line": "https://api.line.me/v2/bot/info"}
 CLOCK_SKEW_WARN_SECONDS = 60.0
@@ -93,6 +94,23 @@ def ai_jobs(snapshot, unusable: list[str]) -> str:
         detail += "; a job without a usable model gives Reachy's fixed line / no safety model check / no summaries: " \
                   "choose a tested model whose connection has a key on the AI connections card"
     return detail
+
+
+def faces(service, to_ask: list[int] | None, locked_out: int = 0) -> tuple[bool, str]:
+    """Whether the server can recognise its patients: the recogniser (services/arcface.py), and how many accounts must
+    register their face (face_vectors.to_ask; locked_out of them have no other login). GET /health is public, so no
+    account numbers here."""
+    problem = getattr(service, "problem", None)
+    if problem:
+        return False, f"{problem}: nobody is recognised (face login, medicine visits, the Intake page)"
+    if to_ask is None:
+        return False, "who must register a face could not be read"
+    if to_ask:
+        return False, (f"{len(to_ask)} account(s) must register their face in the app: until then 小慈 cannot find them "
+                       "at medicine time and face login does not know them"
+                       + (f"; {locked_out} of them cannot log in at all: give them an email and a password"
+                          if locked_out else ""))
+    return True, f"{Path(config.ARCFACE_MODEL_PATH).name} loaded, no account has to register its face"
 
 
 def liveness(service) -> tuple[bool, str]:

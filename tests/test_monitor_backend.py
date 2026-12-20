@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import cv2
 import numpy as np
+import pytest
 
 # The repository unit tests use a fake pool and do not require a PostgreSQL
 # driver. Keep collection runnable on a lightweight developer Python too.
@@ -58,11 +59,11 @@ class _Detector:
 
 
 class _Faces:
-    def identify_faces(self, frame):
+    def identify_faces(self, frame, choose):
         return {
             "faces": [{"label": "pearl", "distance": 0.2, "box": [10, 10, 40, 40]}],
             "error": None,
-            "saturated": False,
+            "boxes": [[10, 10, 40, 40]],
         }
 
 
@@ -89,9 +90,9 @@ def test_vision_uses_matching_landmark_snapshot_when_newer_packets_arrive(monkey
 
         original = _Faces.identify_faces
 
-        def delayed(self, frame):
+        def delayed(self, frame, choose):
             time.sleep(0.03)
-            return original(self, frame)
+            return original(self, frame, choose)
 
         _Faces.identify_faces = delayed
         try:
@@ -148,9 +149,9 @@ def test_candidate_requires_fresh_identity_match_before_commit(monkeypatch):
     class CountingFaces(_Faces):
         calls = 0
 
-        def identify_faces(self, frame):
+        def identify_faces(self, frame, choose):
             self.calls += 1
-            return super().identify_faces(frame)
+            return super().identify_faces(frame, choose)
 
     faces = CountingFaces()
     monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
@@ -261,11 +262,15 @@ class _Pool:
 def test_manual_status_correction_retires_monitor_event(monkeypatch):
     conn = _Connection()
     monkeypatch.setattr(intake_repository, "get_pool", lambda: _Pool(conn))
-    result = asyncio.run(intake_repository.transition_intake(7, 9, "skipped"))
-    assert result == {"intk_id": 9, "status": "skipped", "changed": True}
+    # A skip is no correction: it is for an open dose only, and nothing is written (tests/test_dose_requests_db.py).
+    with pytest.raises(ValueError, match="already_taken"):
+        asyncio.run(intake_repository.transition_intake(7, 9, "skipped"))
+    assert conn.executed == []
+    result = asyncio.run(intake_repository.transition_intake(7, 9, "pending"))
+    assert result == {"intk_id": 9, "status": "pending", "changed": True}
     status_sql = next(query for query, _ in conn.executed if "UPDATE intake SET intake_stats" in query)
-    assert "intake_stats = 'skipped'" in status_sql
-    assert conn.intakes[9]["intake_stats"] == "skipped"
+    assert "intake_stats = 'pending'" in status_sql
+    assert conn.intakes[9]["intake_stats"] == "pending"
     assert any("UPDATE monitor_event SET outcome='rejected'" in query for query, _ in conn.executed)
     # Undoing the taken dose puts back exactly what it removed (half a tablet here).
     restore = next(args for query, args in conn.executed if "pills_remaining=pills_remaining+" in query)
@@ -274,7 +279,7 @@ def test_manual_status_correction_retires_monitor_event(monkeypatch):
 
 def test_stranger_proof_is_one_usable_face_that_is_not_the_patient(monkeypatch):
     """30 Nov 2026: an unknown face counts too (the user: on mismatch say the not-the-patient line); still exactly one
-    face, no error, no crowd, at least the size floor."""
+    face of at least the size floor, and no error. Two or more are a crowd (19 Dec 2026, tests/test_crowd.py)."""
     from app.services import monitor_service as service
     monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
     monkeypatch.setattr(service.EmotionService, "get_instance", classmethod(lambda cls: _Emotion()))
@@ -285,25 +290,24 @@ def test_stranger_proof_is_one_usable_face_that_is_not_the_patient(monkeypatch):
         registry = MonitorRegistry()
         # Each case uses a fresh session: test the field without changing today's status semantics.
         cases = [
-            ([other], None, False, True, "mismatch"),
-            ([dict(other, label="Unknown")], None, False, True, "mismatch"),
-            ([dict(other, distance=.31)], None, False, True, "mismatch"),
-            ([dict(other, distance=float("nan"))], None, False, True, "mismatch"),
-            ([dict(other, distance=None)], None, False, True, "mismatch"),
-            ([dict(other, box=[10, 10, 6, 40])], None, False, False, "mismatch"),
-            ([dict(other, box=[10, 10, 40, 6])], None, False, False, "mismatch"),
-            ([other], "recognition failed", False, False, "mismatch"),
-            ([other], None, True, False, "mismatch"),
-            ([], None, True, False, "searching"),
-            ([patient, patient], None, False, False, "mismatch"),
-            ([other, dict(other, label="third_person")], None, False, False, "mismatch"),
-            ([patient], None, False, False, "verifying"),
-            ([patient, other], None, False, False, "verifying"),
+            ([other], None, True, "mismatch"),
+            ([dict(other, label="Unknown")], None, True, "mismatch"),
+            ([dict(other, distance=.31)], None, True, "mismatch"),
+            ([dict(other, distance=float("nan"))], None, True, "mismatch"),
+            ([dict(other, distance=None)], None, True, "mismatch"),
+            ([dict(other, box=[10, 10, 6, 40])], None, False, "mismatch"),
+            ([dict(other, box=[10, 10, 40, 6])], None, False, "mismatch"),
+            ([other], "recognition failed", False, "mismatch"),
+            ([], None, False, "searching"),
+            ([patient, patient], None, False, "mismatch"),
+            ([other, dict(other, label="third_person")], None, False, "mismatch"),
+            ([patient], None, False, "verifying"),
+            ([patient, other], None, False, "verifying"),
         ]
-        for i, (faces, error, saturated, stranger, status) in enumerate(cases):
+        for i, (faces, error, stranger, status) in enumerate(cases):
             class Faces:
-                def identify_faces(self, frame):
-                    return {"faces": faces, "error": error, "saturated": saturated}
+                def identify_faces(self, frame, choose):
+                    return {"faces": faces, "error": error, "boxes": [face["box"] for face in faces]}
             monkeypatch.setattr(service.FaceRecognitionService, "get_instance", classmethod(lambda cls: Faces()))
             state = registry.start(100 + i, 200 + i, "Pearl", "Pearl")
             await registry.landmarks(state, _packet(1))
@@ -318,8 +322,8 @@ def test_stranger_proof_tracks_recognition_not_new_landmarks_and_expires(monkeyp
     monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
     faces = [{"label": "someone_else", "distance": .2, "box": [10, 10, 40, 40]}]
     class Faces:
-        def identify_faces(self, frame):
-            return {"faces": faces, "error": None, "saturated": False}
+        def identify_faces(self, frame, choose):
+            return {"faces": faces, "error": None, "boxes": [face["box"] for face in faces]}
     monkeypatch.setattr(service.FaceRecognitionService, "get_instance", classmethod(lambda cls: Faces()))
 
     async def scenario():
@@ -356,8 +360,8 @@ def test_robot_sessions_log_why_a_face_that_is_not_the_patient_counts_or_not(mon
     monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
     faces = [{"label": "Unknown", "distance": .5, "box": [10, 10, 40, 40]}]
     class Faces:
-        def identify_faces(self, frame):
-            return {"faces": faces, "error": None, "saturated": False}
+        def identify_faces(self, frame, choose):
+            return {"faces": faces, "error": None, "boxes": [face["box"] for face in faces]}
     monkeypatch.setattr(service.FaceRecognitionService, "get_instance", classmethod(lambda cls: Faces()))
 
     async def scenario():

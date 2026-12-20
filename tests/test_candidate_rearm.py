@@ -89,9 +89,9 @@ class _Clock:
 
 
 class _Faces:
-    def identify_faces(self, frame):
+    def identify_faces(self, frame, choose):
         return {"faces": [{"label": "pearl", "distance": 0.2, "box": [10, 10, 40, 40]}],
-                "error": None, "saturated": False}
+                "error": None, "boxes": [[10, 10, 40, 40]]}
 
 
 class _Emotion:
@@ -275,9 +275,9 @@ def test_vision_drops_an_unready_candidate_after_5_s_and_re_arms(clock):
         detector_session = state.detector_session_id
         original = _Faces.identify_faces
 
-        def slow(self, frame):     # the identity call is where the time passes
+        def slow(self, frame, choose):     # the identity call is where the time passes
             clock.t += 5.1
-            return original(self, frame)
+            return original(self, frame, choose)
 
         _Faces.identify_faces = slow
         try:

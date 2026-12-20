@@ -47,7 +47,8 @@ FIXED_LINES = ("checkin_greeting", "repeat", "helpline", "rest", "medicine", "wi
                "wake_ack", "medicine_invitation", "medicine_not_found", "refuse_encourage")
 # They carry the call name: rendered per patient. The chat's lines need check-in consent; the dose flow's lines
 # (DOSE_LINES) only the robot's consent, as every line of a dose task.
-DOSE_LINES = ("not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
+DOSE_LINES = ("not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call",
+              "too_many_people")
 PATIENT_LINES = ("opening", "reminder_lead") + DOSE_LINES
 LINE_IDS = FIXED_LINES + PATIENT_LINES
 LANGUAGES = ("zh-TW", "en")
@@ -112,6 +113,14 @@ DOSE_TEXTS = {
                   "您不是這次要吃藥的人喔。請幫我叫要吃藥的人到我面前來。"),
         "en": ("You're not {name}. Please ask {name} to come in front of me to take the medicine.",
                "You're not the person I'm looking for. Please ask them to come in front of me to take their medicine.")},
+    # Several other people in view during a medicine search (19 Dec 2026; monitor_service crowd_frame_seq)
+    "too_many_people": {
+        "zh-TW": ("不好意思，人太多了，我看不清楚{name}。請其他人往後站一點，請{name}到我面前來吃藥。",
+                  "不好意思，人太多了，我看不清楚。請其他人往後站一點，請要吃藥的人到我面前來。"),
+        "en": ("Excuse me, there are too many people and I can't see {name} clearly. Everyone else, please step back a "
+               "little. {name}, please come in front of me to take your medicine.",
+               "Excuse me, there are too many people and I can't see clearly. Please step back a little, and let the "
+               "person who takes this medicine come in front of me.")},
     "demo_patient_call": {
         "zh-TW": ("{name}，請過來坐在鏡頭前面，我陪您吃藥。", "請過來坐在鏡頭前面，我陪您吃藥。"),
         "en": ("{name}, please come and sit in front of the camera.",

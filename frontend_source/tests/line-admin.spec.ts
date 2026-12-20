@@ -85,7 +85,7 @@ test('banner shows while paused and hides when on', async ({ page }) => {
 test('card hidden for a non-admin (403)', async ({ page }) => {
   await seedSession(page);
   await mockApi(page, { admin: 'forbidden' });
-  await page.goto('/settings');
+  await page.goto('/settings/system');
   await english(page);
   await expect(page.getByRole('heading', { name: /AI connections/i }).first()).toBeVisible();
   await expect(card(page)).toHaveCount(0);
@@ -95,7 +95,7 @@ test('card hidden for a non-admin (403)', async ({ page }) => {
 test('admin pauses: state flips after the PUT succeeds and the button re-enables', async ({ page }) => {
   await seedSession(page);
   const state = await mockApi(page, { holdPut: true });
-  await page.goto('/settings');
+  await page.goto('/settings/system');
   await english(page);
   await expect(card(page)).toContainText('Now: on');
   const button = card(page).getByRole('button', { name: 'Pause medication reminders' });
@@ -114,7 +114,7 @@ test('admin pauses: state flips after the PUT succeeds and the button re-enables
 test('failed PUT keeps the old state', async ({ page }) => {
   await seedSession(page);
   await mockApi(page, { putStatus: 500 });
-  await page.goto('/settings');
+  await page.goto('/settings/system');
   await english(page);
   await card(page).getByRole('button', { name: 'Pause medication reminders' }).click();
   await expect(card(page).getByRole('alert')).toBeVisible();
@@ -132,7 +132,7 @@ test('usage line: limited, unlimited, unavailable', async ({ page }) => {
     const tab = await page.context().newPage();
     await seedSession(tab);
     await mockApi(tab, { admin: on(quota) });
-    await tab.goto('/settings');
+    await tab.goto('/settings/system');
     await english(tab);
     await expect(card(tab)).toContainText(text);
     await expect(card(tab).getByRole('button', { name: 'Pause medication reminders' })).toBeEnabled();
@@ -144,11 +144,11 @@ test('no horizontal scroll at 390 px', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await seedSession(page);
   await mockApi(page, { admin: paused() });
-  for (const path of ['/dashboard', '/settings']) {
+  for (const path of ['/dashboard', '/settings/system']) {
     await page.goto(path);
     await english(page);
     await expect(banner(page)).toBeVisible();
-    if (path === '/settings') await expect(card(page)).toBeVisible();
+    if (path === '/settings/system') await expect(card(page)).toBeVisible();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(0);
   }

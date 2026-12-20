@@ -51,7 +51,7 @@ def test_every_part_of_the_day_and_five_more_times_can_be_saved():
 
 
 def test_the_medicine_form_allows_as_many_dose_times_as_the_server():
-    page = (Path(__file__).parents[1] / "frontend_source/src/pages/Medications.tsx").read_text(encoding="utf-8")
+    page = (Path(__file__).parents[1] / "frontend_source/src/components/MedicineForm.tsx").read_text(encoding="utf-8")
     assert re.findall(r"const MAX_TIMES = (\d+);", page) == [str(schedule.MAX_TIMES_PER_DAY)]
 
 

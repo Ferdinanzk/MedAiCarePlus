@@ -22,7 +22,7 @@ from app import config
 from app.config import PUBLIC_PORT
 from app.dependencies import get_current_user
 from app.routers import api_device, api_reachy
-from app.services import after_chat, consent_service, reachy_tasks, robot_control
+from app.services import after_chat, consent_service, live_web_end, reachy_tasks, robot_control
 
 REPO = Path(__file__).resolve().parent.parent
 DEVICE_ID = uuid.uuid4()
@@ -659,23 +659,21 @@ CHAT = uuid.uuid4()
 
 
 class FakeRelay:
-    """The patient's live relay as api_device._live_chats holds it: `outcome` how the chat already ends or falls back
-    (None: it runs), medicine_busy answers `busy`, patient_speaking answers `speaking`; end_on_web counts the presses
-    that ended it."""
+    """The patient's live relay as api_device._live_chats holds it, and what live_web_end.press says of it: `takes`
+    False is a chat just handed to today's text chat. `pressed` counts the presses (tests/test_live_web_end.py has what
+    one does)."""
 
-    def __init__(self, conversation_id=CHAT, busy=False, speaking=False, outcome=None):
-        self.conversation_id, self.busy, self.speaking, self.outcome = str(conversation_id), busy, speaking, outcome
-        self.ended = 0
+    def __init__(self, conversation_id=CHAT, takes=True):
+        self.conversation_id, self.takes, self.pressed, self.web_end = str(conversation_id), takes, 0, None
 
-    def medicine_busy(self):
-        return self.busy
 
-    def patient_speaking(self):
-        return self.speaking
+@pytest.fixture(autouse=True)
+def press(monkeypatch):
+    def take(relay):
+        relay.pressed += 1
+        return relay.takes
 
-    def end_on_web(self):
-        self.ended += 1
-        return True
+    monkeypatch.setattr(live_web_end, "press", take)
 
 
 @pytest.fixture
@@ -715,28 +713,40 @@ def test_the_running_chat_is_an_open_conversation_of_the_visit_the_robot_runs():
 def test_end_conversation_ends_the_live_chat_through_its_relay(env, monkeypatch, post_chat):
     relay = FakeRelay()
     monkeypatch.setitem(api_device._live_chats, 7, relay)
-    response = _end_chat(env)
-    assert response.status_code == 200 and response.json() == {"ended": True, "live": True}
-    assert relay.ended == 1
+    for presses in (1, 2):   # the second press, from another phone, is as welcome
+        response = _end_chat(env)
+        assert response.status_code == 200 and response.json() == {"ended": True, "live": True}
+        assert relay.pressed == presses
     assert env.conn.chat_ends == [] and post_chat == []   # the relay ends the conversation itself (its wrap-up)
 
 
-@pytest.mark.parametrize("relay, refusal", [
-    (dict(busy=True), "medicine_in_progress"),                 # a medicine step or a reminder runs in the chat
-    (dict(speaking=True), "patient_speaking"),                 # words the chat has not handled yet would be dropped
-    (dict(busy=True, speaking=True), "medicine_in_progress"),
-    (dict(outcome=types.SimpleNamespace(kind="fallback")), "chat_ending"),   # its wrap-up still stores the last turns
-    (dict(outcome=types.SimpleNamespace(kind="end"), busy=True), "chat_ending"),
-])
-def test_end_conversation_waits_while_the_live_chat_cannot_end_safely_now(env, monkeypatch, post_chat, relay,
-                                                                        refusal):
-    """The card says why and to press again in a moment; nothing ends, in the relay or the database."""
-    relay = FakeRelay(**relay)
+def test_a_chat_just_handed_to_the_text_chat_ends_in_the_database(env, monkeypatch, post_chat):
+    monkeypatch.setitem(api_device._live_chats, 7, FakeRelay(takes=False))
+    env.conn.chat = CHAT
+    assert _end_chat(env).json() == {"ended": True, "live": False}
+    assert env.conn.chat_ends == [((str(CHAT), "ended_on_web"), 1)] and post_chat == [(str(CHAT), 7)]
+
+
+def test_the_status_shows_no_chat_once_a_press_ended_it(env, monkeypatch):
+    """Its last words are still being stored then: a page opened meanwhile shows no button for it."""
+    relay = FakeRelay()
     monkeypatch.setitem(api_device._live_chats, 7, relay)
     env.conn.chat = CHAT
-    response = _end_chat(env)
-    assert response.status_code == 409 and response.json()["detail"] == refusal
-    assert relay.ended == 0 and env.conn.chat_ends == [] and post_chat == []
+    assert env.client.get("/api/reachy/status").json()["chat_id"] == str(CHAT)
+    relay.web_end = object()
+    assert env.client.get("/api/reachy/status").json()["chat_id"] is None
+    env.conn.chat = newer = uuid.uuid4()
+    assert env.client.get("/api/reachy/status").json()["chat_id"] == str(newer)
+
+
+def test_every_press_writes_one_line_without_names_or_words(env, caplog, post_chat):
+    with caplog.at_level("INFO", logger="app.routers.api_reachy"):
+        assert _end_chat(env).status_code == 409
+        env.conn.chat = CHAT
+        assert _end_chat(env).status_code == 200
+    lines = [record.getMessage() for record in caplog.records if "End conversation pressed" in record.getMessage()]
+    assert len(lines) == 2
+    assert "refused (no_chat_running: it has ended)" in lines[0] and "taken (text chat)" in lines[1]
 
 
 def test_end_conversation_ends_the_text_chat_in_the_database(env, post_chat):
@@ -760,7 +770,7 @@ def test_end_conversation_never_ends_another_chat(env, monkeypatch, post_chat, n
         env.conn.chat = newer
     response = _end_chat(env)   # the chat the card showed has ended meanwhile
     assert response.status_code == 409 and response.json()["detail"] == "no_chat_running"
-    assert env.conn.chat_ends == [] and post_chat == [] and (relay is None or relay.ended == 0)
+    assert env.conn.chat_ends == [] and post_chat == [] and (relay is None or relay.pressed == 0)
 
 
 def test_a_chat_the_robot_ended_meanwhile_gets_no_second_post_chat_work(env, post_chat):

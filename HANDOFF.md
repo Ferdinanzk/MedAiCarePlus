@@ -922,6 +922,8 @@ but does not stop that case. A head-turn or blink check would; both are held by 
 
 ## 17. Face vectors instead of face photos (8-9 November 2026)
 
+> **19 Dec 2026:** the recogniser is ArcFace now, its vectors are in `arcface_vector`, and everybody registers again (a notice on every page leads there, which also closes the "cannot register again" item below). See `models/face_recognition/arcface/SOURCE.md`.
+
 **What changed** (branch `version-4-competition`, commits `2e74d47` to the conversion commit, on top of `cf8cf0b`; nothing pushed, nothing rebuilt yet). The same facts, with file and line, are in `CLAUDE.md` under "Face vectors (Nov 2026)".
 
 - Face registration stores the 256 numbers of each of the 3 photos' main face in the table `face_vector` (`source` `enroll`) and keeps no photo. Re-registering replaces the account's vectors. Deleting the account deletes them (the table's cascade).
@@ -990,11 +992,11 @@ with file and line, are in `CLAUDE.md` under "LINE medicine photo (Nov 2026)", a
 **What changed, 15 Nov: the web app over the tunnel.**
 
 - The tunnel's proxy has a second server on port 8081 for the whole web app (not the robot's API, not the API
-  description pages). The tunnel has a second hostname, `medcareplus.ferexpro.my.id`, routed to
+  description pages). The tunnel has a second hostname, `medcare.example.com`, routed to
   `http://line-webhook-proxy:8081`. The LINE hostname is unchanged.
 - Cloudflare Access is in front of it: login method One-time PIN, an Allow policy by email address. Only
   addresses in that policy get in; add each tester there (Cloudflare dashboard).
-- `.env` has `APP_LINK_URL=https://medcareplus.ferexpro.my.id`, so LINE's 「打開 App」 button works from any network
+- `.env` has `APP_LINK_URL=https://medcare.example.com`, so LINE's 「打開 App」 button works from any network
   and the phone's camera works (https).
 
 **Checked:**

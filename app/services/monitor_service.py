@@ -12,14 +12,13 @@ from functools import partial
 import cv2
 import numpy as np
 
-from app import config
 from app.intake_v1.policy import apply_policy
-from app.services import dose_emotion, schedule
+from app.services import crowd, dose_emotion, schedule
 from app.services.recording_rules import RECORDING_FPS, RECORDING_WINDOW_SECONDS
 from app.services.emotion_service import EmotionService, LABELS, crop_face
 from app.services.face_recognition_service import FaceRecognitionService
 from app.services.intake_detection import IntakeDetectionService
-from app.services.landmarks.packets import FACE_INDICES, HAND_INDICES
+from app.services.landmarks.packets import FACE_INDICES, HAND_INDICES, MAX_FACES
 
 PACKET_HISTORY = 48
 CANDIDATE_TIMEOUT_SECONDS = 5.0
@@ -336,13 +335,18 @@ class MonitorSession:
     # check (live_session.patient_seen_recently) counts only a verified sighting, never a first hit still "verifying"
     confirmed_at: float = 0.0
     identity_hits: int = 0
+    # The last hit that proves the patient alone matched: every face in its frame was matched
     identity_frame_seq: int = 0
     target_box: list | None = None
     last_identity_box: list | None = None
+    room: crowd.Room = field(default_factory=crowd.Room)   # who was looked at, with many people in view
     identity_distance: float | None = None
     identity_status: str = "searching"
     # A positive other-person match, never merely a patient below the match threshold.
     stranger_frame_seq: int | None = None
+    # ... or several people big enough to be recognised (19 Dec 2026): the last check sets at most one of the two, and
+    # stranger_at is its frame's moment. public() passes them on only while the patient is not found.
+    crowd_frame_seq: int | None = None
     stranger_at: float = float("-inf")
     stranger_logged_at: float = float("-inf")   # _log_stranger's last line
     # The identity log (_log_identity): the status it last logged, and when (monotonic).
@@ -430,15 +434,17 @@ class MonitorSession:
         return not self.ended and (now or time.monotonic()) - self.last_activity_at <= LIVE_SESSION_SECONDS
 
     def public(self) -> dict:
+        others = (not self.ended and self.identity_status == "mismatch"
+                  and 0 <= time.monotonic() - self.stranger_at <= 1.5)
         return {"session_id": self.session_id, "generation": self.generation,
                 "intk_id": self.intk_id, "name": self.display_name,
                 "frame_seq": self.last_frame_seq,
                 "identity_status": "verified" if self.verified() else self.identity_status,
                 "identity_distance": self.identity_distance,
                 # The recognition frame, not last_frame_seq (landmarks can advance without recognition).
-                "stranger_frame_seq": (self.stranger_frame_seq if not self.ended
-                                       and self.identity_status == "mismatch"
-                                       and 0 <= time.monotonic() - self.stranger_at <= 1.5 else None),
+                "stranger_frame_seq": self.stranger_frame_seq if others else None,
+                # Too many people to find the patient: the robot asks the others to step back (its own 3 s and limit).
+                "crowd_frame_seq": self.crowd_frame_seq if others else None,
                 "emotion": self.emotion if self.verified() else None,
                 # The face was last scored with its mouth covered (the live emotion then stays empty).
                 "emotion_occluded": self.emotion_occluded if self.verified() else False,
@@ -499,6 +505,14 @@ def _mouth_hidden(selected: dict, hands: list, box: list) -> bool:
     mouth = (sum(point[0] for point in mouth_points) / len(mouth_points),
              sum(point[1] for point in mouth_points) / len(mouth_points))
     return any(point_distance(hand[0], mouth) < max(.04, box[2] * .6) for hand in hands if hand)
+
+
+def _can_release(state: "MonitorSession", packet: dict) -> bool:
+    """Whether this frame can make the session's waiting candidate ready: the patient known, their mouth uncovered."""
+    if not state.verified():
+        return False
+    selected = select_owned_observations(packet["faces"], packet["poses"], packet["hands"], state.target_box)
+    return selected is not None and not _mouth_hidden(selected, packet["hands"], state.target_box)
 
 
 def _accept_robot_emotion(state: "MonitorSession", packet: dict, now: float) -> None:
@@ -713,6 +727,9 @@ class MonitorRegistry:
                                checkin_search=bool(checkin_search))
         self.sessions[state.session_id] = state
         self.by_user[u_id] = state.session_id
+        if not FaceRecognitionService.knows(state.face_label):
+            log.warning("session %s (%s, %s): account %s has no usable face vector, so this camera cannot recognise the "
+                        "patient; they must register their face in the app", state.session_id, client_type, mode, u_id)
         return state
 
     async def replace(self, u_id: int, intk_id: int | None, face_label: str, display_name: str, *,
@@ -924,13 +941,17 @@ class MonitorRegistry:
             # frame (or a later one) before allowing a commit.
             run_identity = pending_candidate or time.monotonic() - state.verified_at >= .5 or not state.verified()
             faces = packet["faces"]
+            # The check that matches everybody in view, before a dose is credited: dear, so only on a frame that can
+            # release the candidate, and always on that very frame (people may have walked in since the last one).
+            everyone = pending_candidate and _can_release(state, packet)
         loop = asyncio.get_running_loop()
         matches = None
-        crowd = config.ROBOT_CROWD_MATCH and state.client_type == "reachy"
+        h, w = frame.shape[:2]
+        min_width = OPENVINO_ONLY_MIN_FACE_FRACTION * w
         if run_identity:
-            identify = FaceRecognitionService.get_instance().identify_faces
-            matches = await loop.run_in_executor(None, partial(identify, frame, crowd=True) if crowd
-                                                 else partial(identify, frame))
+            choose = partial(state.room.choose, min_width=min_width, everyone=everyone)
+            matches = await loop.run_in_executor(None, FaceRecognitionService.get_instance().identify_faces, frame,
+                                                 choose)
         async with state.lock:
             # A newer vision call owns the state now; never let this slower
             # inference overwrite its identity, emotion, or candidate.
@@ -939,39 +960,53 @@ class MonitorRegistry:
                 return state.public()
             now = time.monotonic()
             if matches is not None:
-                rule = "openvino_only" if crowd or openvino_only(state) else "with_mediapipe"
+                rule = "openvino_only" if openvino_only(state) else "with_mediapipe"
                 targets = [face for face in matches["faces"] if face["label"].lower() == state.face_label]
-                if crowd and len(targets) > 1:   # config.ROBOT_CROWD_MATCH: the closest match is the patient
-                    targets = [min(targets, key=lambda face: face["distance"])]
-                state.stranger_frame_seq = None
-                # Exactly one usable face that is not the patient: 30 Nov 2026, the user asked that 小慈 says the
+                min_height = OPENVINO_ONLY_MIN_FACE_FRACTION * h
+                usable = [face for face in matches["faces"]
+                          if face["box"][2] >= min_width and face["box"][3] >= min_height]
+                # Somebody in view whose face could not be read (no descriptor) is only in `boxes`.
+                in_view = sum(box[2] >= min_width and box[3] >= min_height for box in matches["boxes"])
+                others = [face for face in usable if not state.room.at_patients_place(face["box"])]
+                if not matches["error"]:
+                    state.room.note(matches["boxes"], [face["box"] for face in matches["faces"]],
+                                    [face["box"] for face in targets], min_width, now)
+                state.stranger_frame_seq = state.crowd_frame_seq = None
+                # Two faces within the limit, or several usable ones besides whoever stands where the patient was last
+                # seen (who may be looking down at the pill): a crowd, which public() passes on only while the patient
+                # is not found. Exactly one that is not the patient: 30 Nov 2026, the user asked that 小慈 says the
                 # not-the-patient line on mismatch, so an unknown face counts too, not only another account's (it was
-                # left out because the patient below the threshold is unknown as well). Still never two faces, a
-                # crowd, an error or a face under the size floor; the robot adds 3 s of it and at most two lines.
-                if not matches["error"] and not matches["saturated"] and not targets and len(matches["faces"]) == 1:
-                    other = matches["faces"][0]
-                    big_enough = (other["box"][2] >= OPENVINO_ONLY_MIN_FACE_FRACTION * frame.shape[1]
-                                  and other["box"][3] >= OPENVINO_ONLY_MIN_FACE_FRACTION * frame.shape[0])
-                    if big_enough:
+                # left out because the patient below the threshold is unknown as well). Never an error or a face under
+                # the size floor: people sitting far behind are neither. The robot adds 3 s of it and at most two
+                # lines. And neither while the patient's own face is not registered (face_vectors.status): the one face
+                # may be the patient, who was then told "you are not <their own name>", and nobody stepping back would
+                # make the patient known.
+                if matches["error"] or not FaceRecognitionService.knows(state.face_label):
+                    pass
+                elif len(usable) > 1 and (state.room.doubled or len(others) > 1):
+                    state.crowd_frame_seq = frame_seq
+                    state.stranger_at = state.packet_times.get(frame_seq, float("-inf"))
+                elif not targets and in_view < 2 and (len(usable) == 1 or len(matches["faces"]) == 1):
+                    if usable:
                         state.stranger_frame_seq = frame_seq
                         state.stranger_at = state.packet_times.get(frame_seq, float("-inf"))
-                    _log_stranger(state, other["box"], frame.shape, now - state.packet_times.get(frame_seq, now),
-                                  big_enough)
-                if matches["error"] or matches["saturated"] or len(targets) != 1:
+                    _log_stranger(state, (usable or matches["faces"])[0]["box"], frame.shape,
+                                  now - state.packet_times.get(frame_seq, now), bool(usable))
+                # Two faces within the limit are nobody, however much closer one of them is: the closer one can be a
+                # look-alike, and a dose must never go to the wrong person.
+                if matches["error"] or len(targets) != 1 or state.room.doubled:
                     state.identity_hits = 0
                     state.target_box = None
                     state.identity_status = "mismatch" if matches["faces"] else "searching"
                 else:
                     target = targets[0]
-                    h, w = frame.shape[:2]
                     box = [target["box"][0] / w, target["box"][1] / h, target["box"][2] / w, target["box"][3] / h]
                     failed = None   # the status of a check that is not a hit
                     if rule == "with_mediapipe":
-                        # The MediaPipe gate: a MediaPipe face on the same box, in a frame of fewer than 4 faces.
-                        geometric_matches = sorted(((overlap(face["box"], box), i) for i, face in enumerate(faces)),
-                                                   reverse=True)
-                        if not geometric_matches or geometric_matches[0][0] < .20 or len(faces) >= 4:
-                            failed = "ambiguous"
+                        # The MediaPipe gate: a MediaPipe face on the same box. It follows MAX_FACES faces at most:
+                        # when other people's are in all its places, the crowd is why the patient can't be watched.
+                        if max((overlap(face["box"], box) for face in faces), default=0.0) < .20:
+                            failed = "mismatch" if len(faces) >= MAX_FACES else "ambiguous"
                     elif target["box"][2] < OPENVINO_ONLY_MIN_FACE_FRACTION * w:
                         failed = "searching"   # too small to trust the OpenVINO match alone
                     if failed:
@@ -981,21 +1016,33 @@ class MonitorRegistry:
                     else:
                         if state.last_identity_box and overlap(box, state.last_identity_box) < .20:
                             state.identity_hits = 0
-                        state.identity_hits += 1
+                            if state.candidate and not state.candidate["ready"] and len(usable) > 1:
+                                # The event was at another place's face. With other people in view it may have been
+                                # one of them: never recorded by the camera alone, family is asked.
+                                _hold(state.candidate, "face_moved")
+                        # The second hit, which makes this face the patient's, waits until everybody near enough
+                        # was looked at: a bigger look-alike never wins because the patient was not looked at yet.
+                        if state.identity_hits != 1 or state.room.settled:
+                            state.identity_hits += 1
                         state.last_identity_box = box
                         state.target_box = box
-                        state.identity_frame_seq = frame_seq
+                        if state.room.all_matched:
+                            state.identity_frame_seq = frame_seq
+                        elif everyone and state.candidate:
+                            # Somebody in view was not matched (more faces than one check can match, or no
+                            # descriptor): nobody can say that no second face is the patient's. Never recorded by the
+                            # camera alone, family is asked.
+                            _hold(state.candidate, "crowd")
+                            state.identity_frame_seq = frame_seq
                         state.identity_distance = target["distance"]
                         state.verified_at = now
                         if state.identity_hits >= 2:
                             state.confirmed_at = now
                         state.identity_status = "verified" if state.identity_hits >= 2 else "verifying"
-                # The closest patient-labelled face (its OpenVINO box is in pixels of this frame). A frame of 4 or
-                # more faces comes back saturated with no faces at all: logged as 4.
+                # The closest patient-labelled face (its OpenVINO box is in pixels of this frame).
                 best = min(targets, key=lambda face: face["distance"], default=None)
                 _log_identity(state, rule, None if best is None else best["distance"],
-                              None if best is None else best["box"][2],
-                              4 if matches["saturated"] else len(matches["faces"]), len(faces))
+                              None if best is None else best["box"][2], len(matches["boxes"]), len(faces))
             if not state.verified(now) or state.target_box is None:
                 state.emotion, state.emotion_occluded = None, False
                 return state.public()
@@ -1035,7 +1082,7 @@ class MonitorRegistry:
                 await _expire_candidate(state, time.monotonic())   # an unready one's 5 s, after the identity call
             if state.candidate and not state.candidate["ready"]:
                 if (frame_seq >= state.candidate["frame_seq"]
-                        and state.identity_frame_seq >= state.candidate["frame_seq"]
+                        and state.identity_frame_seq == frame_seq
                         and state.verified()):
                     state.candidate["ready"] = True
                     reason = _hold_reason(state, state.candidate)

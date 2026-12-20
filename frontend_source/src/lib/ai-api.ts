@@ -38,7 +38,22 @@ export interface FaceAnswer {
   frames?: unknown;
 }
 
+/** Whether 小慈 and face login know this account's face (GET /api/face/enrollment-status). */
+export interface FaceStatus {
+  enrolled: boolean;
+  /** It was registered with an earlier face recognition only, so it must be registered again. */
+  again: boolean;
+  /** The person should be asked to register it. */
+  ask: boolean;
+}
+
 export const aiApi = {
+  async faceStatus(): Promise<FaceStatus> {
+    const resp = await aiFetch('/api/face/enrollment-status');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return resp.json();
+  },
+
   async faceLogin(frames: File[]): Promise<FaceAnswer & { token?: string; u_id?: number }> {
     const form = new FormData();
     frames.forEach((f) => form.append('files', f));

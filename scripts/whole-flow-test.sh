@@ -64,6 +64,6 @@ docker run --rm --name "$name-app" --cidfile "$(cygpath -m "$cidfile")" \
     -e PYTHONPATH=/src:/robot -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUTF8=1 \
     -e RUN_DEMO_DB_TESTS=1 -e TZ=Asia/Taipei \
     -e "DATABASE_URL=postgresql://medtest:medtest@$name-pg:5432/$db_name" \
-    --entrypoint sh "${APP_IMAGE:-medcareai2-app:latest}" -c \
+    --entrypoint sh "${TEST_IMAGE:-medcareai2-app:latest}" -c \
     'pip install -q pytest~=9.2 httpx && python -m pytest tests/test_whole_flow.py -q -rfExX -p no:cacheprovider "$@"' \
     sh "$@"

@@ -25,8 +25,8 @@ _asyncpg_stub.Pool = object
 sys.modules.setdefault("asyncpg", _asyncpg_stub)
 
 from app import config  # noqa: E402
-from app.services import (ai_settings, conversation, live_session, memory, monitor_service, reminders,  # noqa: E402
-                          voice_lines)
+from app.services import (ai_settings, conversation, live_session, live_web_end, memory,  # noqa: E402
+                          monitor_service, reminders, voice_lines)
 from app.services.live_client import LiveError, LiveEvent  # noqa: E402
 from tests.test_live_relay_chat import (DEVICE, DEVICE_ID, LOUD, OPENING, TASK_ID, LiveDB, _live, _over,  # noqa: E402
                                         _pcm, _reachy, _said, _settle, _sound, _step, world)  # noqa: F401
@@ -1149,7 +1149,7 @@ def test_a_live_chat_whose_conversation_was_closed_elsewhere_ends(companion):
     asyncio.run(scenario())
 
 
-# ── the Reachy card's End conversation (16 Nov 2026, api_reachy.end_checkin) ─────────────────────────────────────
+# ── the Reachy card's End conversation (services/live_web_end.py; more in test_live_web_end.py) ──────────────────────
 
 
 END_ON_WEB = {"type": "end", "reason": "ended_on_web", "risk": False}
@@ -1160,14 +1160,13 @@ def test_end_on_web_ends_a_running_stretch_as_the_patients_goodbye_does(companio
         relay, running = await _start(companion)
         await _speak(companion)
         await _live(companion, _said("今天天氣不錯"))          # no closing, no mood: the patient uses the web button
-        assert relay.patient_speaking() is True               # the card would wait: more words may follow
-        await _step(companion, relay, live_session.WEB_END_SPEECH_GAP_SECONDS)   # the turn gap closed their turn
-        assert relay.medicine_busy() is False and relay.patient_speaking() is False and relay.end_on_web() is True
+        assert relay.patient_speaking() is True               # more words may follow: the press does not wait for them
+        assert live_web_end.press(relay) is True
         await _over(companion, running)
         chat = companion.db.chat()
         assert chat["end_reason"] == live_session.WEB_END_REASON == "ended_on_web"
         assert companion.after_chat == [(chat["conversation_id"], 7)]   # the post-chat work, once
-        assert companion.robot.json()[1:] == [END_ON_WEB]     # the robot then says its closing and rests
+        assert companion.robot.json()[1:] == [FLUSH, END_ON_WEB]   # the robot then says its closing and rests
         assert companion.db.rows("patient") == [("patient", "今天天氣不錯")] and companion.clients[0].closes == 1
         assert chat["live"]["stretches"] == 1 and not chat.get("risk_flag") and companion.alerts == []
 
@@ -1177,12 +1176,12 @@ def test_end_on_web_ends_a_running_stretch_as_the_patients_goodbye_does(companio
 def test_end_on_web_ends_a_paused_chat_once(companion):
     async def scenario():
         relay, running = await _start(companion)
-        assert relay.end_on_web() is True and relay.end_on_web() is False  # a second press: already ending
-        assert relay.outcome.reason == "ended_on_web"         # (the route answers it 409 chat_ending first)
+        assert live_web_end.press(relay) is True and live_web_end.press(relay) is True   # the second: ending already
+        assert relay.outcome.reason == "ended_on_web"
         await _over(companion, running)
         chat = companion.db.chat()
         assert chat["end_reason"] == "ended_on_web" and companion.after_chat == [(chat["conversation_id"], 7)]
-        assert companion.robot.json()[1:] == [END_ON_WEB] and companion.clients == []   # GPT-Live never started
+        assert companion.robot.json()[1:] == [FLUSH, END_ON_WEB] and companion.clients == []   # GPT-Live never started
 
     asyncio.run(scenario())
 
@@ -1200,27 +1199,50 @@ def test_end_on_web_never_hides_a_risk_in_the_patients_last_words(companion):
             return await closing(wait)
 
         client.close = close
-        assert relay.end_on_web() is True
+        assert live_web_end.press(relay) is True
         await _over(companion, running)
         chat = companion.db.chat()
         assert (chat["end_reason"], chat["risk_flag"]) == ("risk", True)
         assert companion.alerts == [_alert(companion, "今天我想自殺", 2)]
-        assert companion.robot.json()[1:] == [FLUSH, SAY_CLIP, END_RISK]   # the help line, as for any ending
+        # the press's flush, the screening hit's, then the help line, as for any ending
+        assert companion.robot.json()[1:] == [FLUSH, FLUSH, SAY_CLIP, END_RISK]
 
     asyncio.run(scenario())
 
 
-def test_end_on_web_never_overrides_a_fallback_decided_before_the_press(companion):
-    """The route answers such a press 409 chat_ending (relay.outcome is set): the wrap-up still stores the live part's
-    last turns, and a press a moment later ends the text chat that goes on."""
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_press_turns_a_fallback_the_robot_has_not_heard_of_into_the_ending(companion, stored):
+    """The chat was on its way to today's text chat: the press ends it instead, also once the wrap-up stored the live
+    part's summary (`stored`), as long as the robot was not told to go on."""
     async def scenario():
         relay, running = await _start(companion)
+        pressed, execute = [], companion.db.execute
+
+        async def press_meanwhile(query, *args):
+            answer = await execute(query, *args)
+            if stored and "UPDATE conversation SET live" in query:
+                pressed.append(live_web_end.press(relay))
+            return answer
+
+        companion.db.execute = press_meanwhile
         relay._finish("fallback", "memory_withdrawn")         # decided just before the press
-        assert relay.end_on_web() is False and relay.outcome.kind == "fallback"
+        if not stored:
+            pressed.append(live_web_end.press(relay))
         await _over(companion, running)
-        cid = companion.db.chat()["conversation_id"]
-        assert companion.robot.json()[1:] == [{"type": "fallback", "reason": "memory_withdrawn", "conversation_id": cid}]
-        assert companion.db.chat()["ended_at"] is None
+        chat = companion.db.chat()
+        assert pressed == [True] and companion.robot.json()[1:] == [FLUSH, END_ON_WEB]
+        assert chat["end_reason"] == "ended_on_web" and companion.after_chat == [(chat["conversation_id"], 7)]
+
+    asyncio.run(scenario())
+
+
+def test_a_press_after_the_robot_was_handed_to_the_text_chat_is_the_text_chats(companion):
+    async def scenario():
+        relay, running = await _start(companion)
+        relay._finish("fallback", "memory_withdrawn")
+        await _over(companion, running)
+        assert companion.robot.json()[-1]["type"] == "fallback" and live_web_end.press(relay) is False
+        assert relay.web_end is None and companion.db.chat()["ended_at"] is None   # the route ends it in the database
 
     asyncio.run(scenario())
 
@@ -1297,8 +1319,7 @@ async def _reminder_said(companion, relay, reminder_id, said):
 
 def test_medicine_busy_until_a_reminder_check_in_has_said_its_reminder(companion, monkeypatch):
     """A check-in task made for a reminder (reminders._queue_checkin): the robot says the lead-in, then the relay says
-    the reminder (_say_reminder). A press before that would leave the reminder unsaid, queued for the robot until the
-    sweep sends it by LINE 20 minutes later or marks it undelivered, so the card's End conversation waits for it."""
+    the reminder (_say_reminder)."""
     reminder_id, said = _reminder_check_in(companion, monkeypatch)
 
     async def scenario():
@@ -1306,10 +1327,9 @@ def test_medicine_busy_until_a_reminder_check_in_has_said_its_reminder(companion
         assert relay._reminder is not None
         assert relay.medicine_busy() is True                  # the lead-in first, the reminder not said yet
         await _reminder_said(companion, relay, reminder_id, said)
-        assert relay.medicine_busy() is False                 # said: the press may end the chat now
-        assert relay.end_on_web() is True
+        assert relay.medicine_busy() is False                 # said
+        companion.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(companion, running)
-        assert companion.db.chat()["end_reason"] == "ended_on_web"
 
     asyncio.run(scenario())
 
@@ -1317,7 +1337,7 @@ def test_medicine_busy_until_a_reminder_check_in_has_said_its_reminder(companion
 def test_medicine_busy_for_a_reminder_from_the_moment_the_conversation_exists(companion, monkeypatch):
     """The conversation row exists (the status gives chat_id, so the card shows End conversation) before `ready` goes
     and the reminder is being said: the companion first reads the patient's attention switch and starts the server's
-    listener (_open_attention; SenseVoice loads then the first time after a restart). A press then waits too."""
+    listener (_open_attention; SenseVoice loads then the first time after a restart)."""
     reminder_id, said = _reminder_check_in(companion, monkeypatch)
     opened = asyncio.Event()
 
@@ -1348,8 +1368,8 @@ def test_medicine_busy_for_a_reminder_from_the_moment_the_conversation_exists(co
 def test_an_unexpected_failure_after_the_conversation_exists_is_the_chats_outcome(companion):
     """The relay's own failure once the conversation exists (a failing read of the attention switch stands for any):
     the robot goes on with today's text chat in it (fallback error), and that fallback is the chat's outcome from
-    before the robot is told, so the card's End conversation answers 409 chat_ending until the relay lets go of the
-    patient's slot (a press then ends the text chat in the database), never an `ended` that nothing carries out."""
+    before the robot is told, so End conversation then ends the text chat in the database, never an `ended` that nothing
+    carries out."""
     outcomes = []
     send = companion.robot.send_json
 
@@ -1376,14 +1396,13 @@ def test_an_unexpected_failure_after_the_conversation_exists_is_the_chats_outcom
     assert companion.robot.json() == [{"type": "fallback", "reason": "error", "conversation_id": cid}]
     ((kind, outcome),) = outcomes
     assert kind == "fallback" and (outcome.kind, outcome.reason) == ("fallback", "error")
-    assert relay.end_on_web() is False and chat["ended_at"] is None and companion.after_chat == []
+    assert live_web_end.press(relay) is False and chat["ended_at"] is None and companion.after_chat == []
 
 
-def test_a_press_while_the_hard_cap_pauses_a_patient_still_talking_waits_for_their_next_stretch(companion, monkeypatch):
+def test_a_patient_still_talking_at_the_hard_cap_counts_as_speaking_until_their_next_stretch(companion, monkeypatch):
     """At the hard cap with the patient still talking, the pause keeps their latest words in the pre-roll and starts
-    the next stretch from them (_pause). Until it has asked for that stretch, the card's End conversation waits
-    (patient_speaking), also when GPT-Live's close takes longer than WEB_END_SPEECH_GAP_SECONDS: an ending would drop
-    those words, unscreened and unstored."""
+    the next stretch from them (_pause). Until it has asked for that stretch they count as speaking (a reminder waits),
+    also when GPT-Live's close takes longer than SPEECH_GAP_SECONDS."""
     monkeypatch.setattr(live_session, "STRETCH_MAX_SECONDS", 10.0)
     monkeypatch.setattr(live_session, "STRETCH_HARD_MAX_SECONDS", 15.0)
 
@@ -1406,7 +1425,7 @@ def test_a_press_while_the_hard_cap_pauses_a_patient_still_talking_waits_for_the
         pausing = asyncio.create_task(relay._tick())          # STRETCH_HARD_MAX_SECONDS: paused, GPT-Live closes slowly
         await _settle()
         assert relay._phase == "pausing"
-        companion.clock.now += live_session.WEB_END_SPEECH_GAP_SECONDS + 1.0
+        companion.clock.now += live_session.SPEECH_GAP_SECONDS + 1.0
         assert relay.patient_speaking() is True               # their last words wait for the next stretch
         closing.set()
         await pausing
@@ -1420,23 +1439,22 @@ def test_a_press_while_the_hard_cap_pauses_a_patient_still_talking_waits_for_the
     asyncio.run(scenario())
 
 
-def test_a_quiet_pause_does_not_hold_the_press(companion):
-    """Only a pause while the patient talks holds the card's End conversation: 30 s of quiet do not."""
+def test_a_quiet_pause_is_no_patient_speech(companion):
+    """Only a pause while the patient talks counts as their speaking: 30 s of quiet do not."""
     async def scenario():
         relay, running = await _start(companion)
         await _speak(companion)
         await _step(companion, relay, live_session.QUIET_PAUSE_SECONDS)   # paused after 30 s of quiet
         assert relay._phase == "paused" and relay._pause_began is None and relay.patient_speaking() is False
-        assert relay.end_on_web() is True
+        companion.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(companion, running)
 
     asyncio.run(scenario())
 
 
 def test_patient_speaking_while_their_words_are_not_handled_yet(companion):
-    """The card's End conversation waits (409 patient_speaking) while an ending would drop the patient's words
-    unscreened and unstored: a stretch being started (the words that started it only in the kept audio), an open
-    patient turn, or speech heard within WEB_END_SPEECH_GAP_SECONDS."""
+    """A reminder waits while the patient's words are on their way: a stretch being started (the words that started it
+    only in the kept audio), an open patient turn, or speech heard within SPEECH_GAP_SECONDS."""
     async def scenario():
         relay, running = await _start(companion)
         assert relay.patient_speaking() is False             # paused, nobody talking
@@ -1444,7 +1462,7 @@ def test_patient_speaking_while_their_words_are_not_handled_yet(companion):
         companion.robot.inbox.put_nowait(_pcm(300, 100))      # their words: in the pre-roll only
         await _speak(companion)
         assert relay._phase == "starting"
-        companion.clock.now += live_session.WEB_END_SPEECH_GAP_SECONDS + 5.0
+        companion.clock.now += live_session.SPEECH_GAP_SECONDS + 5.0
         assert relay.patient_speaking() is True               # long after the speech signal, not yet sent
         companion.start_gate.set()
         for _ in range(5):
@@ -1454,15 +1472,15 @@ def test_patient_speaking_while_their_words_are_not_handled_yet(companion):
         assert relay.patient_speaking() is True               # an open turn: more words may follow
         companion.clock.now += live_session.TURN_GAP_SECONDS + 0.1
         assert relay._patient is not None and relay.patient_speaking() is True   # spoke under 2 s ago
-        companion.clock.now = relay._speech_at + live_session.WEB_END_SPEECH_GAP_SECONDS
+        companion.clock.now = relay._speech_at + live_session.SPEECH_GAP_SECONDS
         assert relay.patient_speaking() is False              # its gap passed (the timers close it at their next tick)
         await _step(companion, relay)
         assert relay._patient is None
         await _speak(companion)                               # they begin to speak again
         assert relay.patient_speaking() is True
-        companion.clock.now += live_session.WEB_END_SPEECH_GAP_SECONDS
+        companion.clock.now += live_session.SPEECH_GAP_SECONDS
         assert relay.patient_speaking() is False
-        assert relay.end_on_web() is True
+        companion.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(companion, running)
         assert companion.db.rows("patient") == [("patient", "今天天氣")]
 

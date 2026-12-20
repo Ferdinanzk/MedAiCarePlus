@@ -176,6 +176,27 @@ class Models:
                 "emotion": _tag(getattr(result, "emotion", "")), "event": _tag(getattr(result, "event", "")),
                 "ms": round((time.monotonic() - started) * 1000)}
 
+    def utterances(self, samples: np.ndarray) -> list[dict]:
+        """Blocking: the utterances in a stretch of audio (float32 at 16 kHz, read whole, so one still being said at its
+        end counts too): {start, end, text} in seconds of it, the ones with no words left out."""
+        vad, found = self.new_vad(), []
+
+        def ended() -> None:
+            while not vad.empty():   # taken as they come: the detector keeps only the last 30 s
+                segment = vad.front
+                start, audio = int(segment.start), np.array(segment.samples, dtype=np.float32)
+                vad.pop()
+                text = self.transcribe(audio)["text"]
+                if text:
+                    found.append({"start": start / RATE, "end": (start + len(audio)) / RATE, "text": text})
+
+        for index in range(0, len(samples) - VAD_WINDOW + 1, VAD_WINDOW):
+            vad.accept_waveform(samples[index:index + VAD_WINDOW])
+            ended()
+        vad.flush()
+        ended()
+        return found
+
 
 _decode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="side_talk")
 
@@ -184,6 +205,19 @@ async def transcribe_one(models: Models, samples: np.ndarray) -> dict:
     """SenseVoice on one utterance (float32 at 16 kHz) off the event loop, on the transcriptions' one worker thread,
     which the chats' listeners share: the wake call's confirmation (services/wake.py). Models.transcribe's answer."""
     return await asyncio.wrap_future(_decode_pool.submit(models.transcribe, samples))
+
+
+async def utterances(pcm: bytes) -> list[dict] | None:
+    """The utterances in PCM16 mono 16 kHz audio (Models.utterances), on the transcriptions' worker thread: the last
+    words of a chat the web page ended (services/live_web_end.py). None while the models are not loaded here."""
+    models = Models.loaded()
+    if models is None or not models.words:
+        return None
+    samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype="<i2").astype(np.float32) / 32768.0
+    return await asyncio.wrap_future(_decode_pool.submit(models.utterances, samples))
+
+
+_CUT = object()   # the listener's queue: the chat ends now, so the utterance being heard ends here (SideTalk.finish)
 
 
 class SideTalk:
@@ -206,6 +240,7 @@ class SideTalk:
         self._sides: collections.deque = collections.deque()   # (sample index at a frame's end, side)
         self._speech_start: float | None = None  # when the voice detector's current utterance began
         self._speaking = False                   # the voice detector is in an utterance
+        self._finishing = self._cut = False      # finish() waits for its last words; it ended the last utterance
         self._pending: set = set()               # its utterances being transcribed
         self._thread = threading.Thread(target=self._run, name="side_talk", daemon=True)
         self._thread.start()
@@ -229,9 +264,8 @@ class SideTalk:
     def hearing(self, now: float | None = None) -> bool:
         """Whether a segment may still come of what it heard: its voice detector is in an utterance or frames wait for
         it, an utterance is being transcribed, or a segment waits for the next poll (the relay's
-        LiveRelay.patient_speaking: the Reachy card's End conversation waits, so side talk is screened before the chat
-        ends). Given the relay's clock `now`, the utterance and the waiting frames count only while frames came within
-        FRESH_SECONDS: a microphone that stops mid-utterance never ends it, and would hold the button for ever."""
+        LiveRelay.patient_speaking: a reminder waits for it). Given the relay's clock `now`, the utterance and the waiting frames count only while frames came within
+        FRESH_SECONDS: a microphone that stops mid-utterance never ends it, and would hold the reminder for ever."""
         fresh = now is None or (self._fed_at is not None and now - self._fed_at <= FRESH_SECONDS)
         return (bool(self._pending) or bool(self._events)
                 or (fresh and (self._speaking or not self._frames.empty())))
@@ -242,7 +276,28 @@ class SideTalk:
             events.append(self._events.popleft())
         return events
 
+    async def finish(self) -> list[dict]:
+        """The chat ends (services/live_web_end.py) and no more audio comes: the utterance being heard ends here, also
+        mid-sentence, and the events still to come are returned once they are all in. That may be long after the chat:
+        the transcriptions share one worker. A close() meanwhile waits for it; then the listener is closed."""
+        self._finishing = True
+        try:
+            while self._thread.is_alive():
+                try:
+                    self._frames.put_nowait(_CUT)
+                    break
+                except queue.Full:   # it is QUEUE_FRAMES behind
+                    await asyncio.sleep(0.02)
+            while self._pending or (not self._cut and self._thread.is_alive()):
+                await asyncio.sleep(0.02)
+            return self.poll()
+        finally:
+            self._finishing = False
+            self.close()
+
     def close(self) -> None:
+        if self._finishing:
+            return
         self._closed = True
         try:
             self._frames.put_nowait(None)
@@ -265,10 +320,25 @@ class SideTalk:
             stream = models.kws.create_stream() if models.names else None
             vad = models.new_vad() if models.words else None
             carry = np.zeros(0, dtype=np.float32)
+
+            def ended() -> None:
+                while not vad.empty():
+                    segment = vad.front
+                    start, audio = int(segment.start), np.array(segment.samples, dtype=np.float32)
+                    vad.pop()
+                    self._transcribe(audio, self._time_of(start), self._time_of(start + len(audio)),
+                                     self._side_share(start, start + len(audio)) >= 0.5)
+
             while not self._closed:
                 item = self._frames.get()
                 if item is None:
                     break
+                if item is _CUT:
+                    if vad is not None:
+                        vad.flush()
+                        ended()
+                    self._speaking, self._cut = False, True
+                    continue
                 pcm, now, echo, side = item
                 samples = np.frombuffer(pcm[:len(pcm) - len(pcm) % 2], dtype="<i2").astype(np.float32) / 32768.0
                 if echo:
@@ -299,12 +369,7 @@ class SideTalk:
                 detected = bool(vad.is_speech_detected())
                 if detected and not self._speaking:
                     self._speech_start = self._last_time - VAD_MIN_SPEECH
-                while not vad.empty():
-                    segment = vad.front
-                    start, audio = int(segment.start), np.array(segment.samples, dtype=np.float32)
-                    vad.pop()
-                    self._transcribe(audio, self._time_of(start), self._time_of(start + len(audio)),
-                                     self._side_share(start, start + len(audio)) >= 0.5)
+                ended()
                 self._speaking = detected   # after an ended utterance went to be transcribed: hearing() never gaps
         except Exception:
             log.exception("side talk: the listener stopped (names and side talk are off for this chat)")

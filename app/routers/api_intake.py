@@ -67,9 +67,11 @@ async def skip_intake(payload: RecordPayload, user: dict = Depends(get_consented
             return JSONResponse({"detail": "Intake record not found"}, status_code=404)
 
         try:
-            await transition_intake(u_id, payload.intk_id, "skipped")
+            result = await transition_intake(u_id, payload.intk_id, "skipped")
         except ValueError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=409)
+        if not result["changed"]:   # skipped before: family were told then
+            return {"success": True, "intk_id": payload.intk_id, "status": "skipped"}
 
         # Notify family contacts with notify_skipped = TRUE
         med_row = await conn.fetchrow(

@@ -334,6 +334,21 @@ export const CASES: ParityCase[] = [
   { name: 'R2: limits stored as text or not finite are no limits', today: TODAY,
     result: oneMedicine({ times_per_day: 3, max_per_day: 4 }),
     active_medicines: [inList({ max_daily_doses: '4' as never, min_interval_minutes: true as never })] },
+  // 20 Dec 2026: a bag names a part of the day; the patient may have set its clock time (breakfast at 7).
+  { name: 'own times: the morning at seven is still the morning of the bag', today: TODAY, result: current(),
+    active_medicines: [inList({ schedule_time: { ...SIX(['noon', 'night']), custom_times: ['07:00'] } })] },
+  { name: 'own times: every part of the day changed, and another amount', today: TODAY, result: current(),
+    active_medicines: [inList({ units_per_dose: 2, schedule_time: { ...SIX([]), custom_times: ['07:00', '11:30', '18:30'] } })] },
+  { name: 'own times: bedtime added on the card keeps the morning at seven', today: TODAY, result: current(),
+    active_medicines: [inList({ schedule_time: { ...SIX(['noon', 'night']), custom_times: ['07:00'] } })],
+    edits: [{ slots: SIX(['morning', 'noon', 'night', 'bedtime']) as MedicineDraft['slots'] }] },
+  { name: 'own times: two morning times in the list, one on the bag', today: TODAY, result: current(),
+    active_medicines: [inList({ schedule_time: { ...SIX(['noon', 'night']), custom_times: ['06:00', '10:00'] } })] },
+  { name: 'own times: a time the bag has already is not used twice', today: TODAY,
+    result: oneMedicine({ times_per_day: 6, schedule_time: { ...SIX(['morning', 'noon', 'night', 'bedtime']), custom_times: ['16:00', '06:00'] } }),
+    active_medicines: [inList({ schedule_time: { ...SIX(['noon', 'night', 'bedtime']), custom_times: ['06:00', '16:00'] } })] },
+  { name: 'own times: an afternoon and a night time have no part of the day on a bag', today: TODAY, result: current(),
+    active_medicines: [inList({ schedule_time: { ...SIX(['morning', 'noon']), custom_times: ['03:00', '15:00'] } })] },
 ];
 
 if (import.meta.main) {

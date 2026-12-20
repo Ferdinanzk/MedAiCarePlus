@@ -70,7 +70,9 @@ export interface MedicationEmotion {
   status: string;
   outcome: DoseEmotionOutcome;
   client_type: 'browser' | 'reachy';
+  /** When the reading was made, and that day in the patient's time zone (YYYY-MM-DD). */
   resolved_at: string;
+  day: string;
   created_at: string;
   dominant: EmotionClass | null;
   score: number | null;
@@ -99,17 +101,6 @@ export const OUTCOME_STATUSES: Record<DoseEmotionOutcome, string[]> = {
 
 export const fetchMedicationEmotions = (limit = 20) =>
   call<MedicationEmotion[]>(`/api/emotion/medication?limit=${limit}`, { cache: 'no-store' });
-
-/** Tailwind classes per class, matching the History page's emotion colours. */
-export const EMOTION_CHIP_STYLE: Record<EmotionClass, string> = {
-  angry: 'bg-red-100 text-red-700 border-red-200',
-  disgust: 'bg-lime-100 text-lime-700 border-lime-200',
-  fear: 'bg-purple-100 text-purple-700 border-purple-200',
-  happy: 'bg-green-100 text-green-700 border-green-200',
-  sad: 'bg-blue-100 text-blue-700 border-blue-200',
-  surprise: 'bg-yellow-100 text-yellow-700 border-yellow-200',
-  neutral: 'bg-gray-100 text-gray-700 border-gray-200',
-};
 
 export function percent(value: number | null | undefined): number {
   return Math.round((value ?? 0) * 100);

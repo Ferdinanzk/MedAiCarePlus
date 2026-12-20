@@ -34,7 +34,7 @@
 - Backend test command, from `C:\Reachy_Mini\repo\MedAiCarePlus`: `.venv/Scripts/python.exe -m pytest tests -q -p no:cacheprovider`. **Baseline on 2026-10-10: 1500 passed, 1 failed.** The known pre-existing failure is `tests/test_conversation.py::test_a_broken_background_never_costs_the_reply`: commit c84c0d6 added `CONVERSATION_EXAMPLES` to the fallback prompt but not to this test. Leave it alone and report it.
 - Frontend gate, from `frontend_source`: `npx tsc -b` and `npm run build`. Add no new `eslint` errors (20 exist).
 - Write files with LF line endings. Match the style of the file being edited: comment density, naming, one-line docstrings that say *why*.
-- Commits go on branch `ai-connections` (already created; the spec is commit 0e891d1). Git identity is set for this repository only (kuoyuming / ss248@gms.tcu.edu.tw). End every commit message with `Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>`. **Never push.**
+- Commits go on branch `ai-connections` (already created; the spec is commit 0e891d1). Git identity is set for this repository only (a teammate / someone@example.com). End every commit message with `Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>`. **Never push.**
 
 ## Review Focus
 

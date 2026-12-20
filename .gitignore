@@ -100,6 +100,9 @@ models/face_recognition/face_gallery/*.jpeg
 !models/liveness/*.onnx
 !frontend_source/public/models/*.task
 !reachy_app/medcare_reachy/vision_models/*.onnx
+# Half a download of the ArcFace file (app/services/arcface_file.py)
+models/face_recognition/arcface/*.part
+models/face_recognition/arcface/*.zip
 # The attention gate's models (models/attention/SOURCE.md): downloaded, never committed; only SOURCE.md is
 models/attention/kws/
 models/attention/sensevoice/

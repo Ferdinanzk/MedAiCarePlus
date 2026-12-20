@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_pool
 from app.dependencies import get_consented_user, get_current_user
-from app.services import consent_service, deletion_ledger, memory, memory_graph, memory_refresh, voice_lines
+from app.services import consent_service, deletion_ledger, memory, memory_graph, memory_people, memory_refresh, voice_lines
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 logger = logging.getLogger(__name__)
@@ -46,16 +46,16 @@ async def list_memory(user: dict = Depends(get_current_user)):
         rows = await conn.fetch(
             "SELECT kind, subject, array_agg(conversation_id ORDER BY created_at DESC) AS chats "
             "FROM patient_memory WHERE u_id = $1 AND conversation_id IS NOT NULL GROUP BY kind, subject", u_id)
-        try:   # dates and the map fail apart: a map failure never costs the list its dates
+        try:   # dates and the picture's people fail apart: neither costs the list the other, or the notes
             dates = await memory_graph.fact_dates(conn, u_id)
         except Exception as exc:
             logger.warning("Memory dates failed (%s)", type(exc).__name__)
             dates = {}
         try:
-            graph_data = await memory_graph.graph(conn, u_id)
+            groups = memory_people.groups(await memory.usable_facts(conn, u_id))
         except Exception as exc:
-            logger.warning("Memory graph enrichment failed (%s)", type(exc).__name__)
-            graph_data = None
+            logger.warning("Memory people failed (%s)", type(exc).__name__)
+            groups = None
     chats = {(row["kind"], row["subject"]): row["chats"] for row in rows}
     enabled = memory.consent_current(await consent_service.get_state(u_id))
     items = []
@@ -68,7 +68,7 @@ async def list_memory(user: dict = Depends(get_current_user)):
                      if detail.get("last_said_at") else None,
                      "mentions": int(detail.get("mentions") or 0)})
         items.append(item)
-    return {"enabled": enabled, "items": items, "graph": graph_data}
+    return {"enabled": enabled, "items": items, "groups": groups}
 
 
 async def _save(u_id: int, raw: dict) -> dict:

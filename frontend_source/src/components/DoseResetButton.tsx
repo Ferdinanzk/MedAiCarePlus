@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ApiError, resetTodayDoses } from '../lib/reachy-api';
+import Button from './ui/Button';
+import Notice from './ui/Notice';
+import { useConfirm } from './ui/useConfirm';
 
 const REFUSALS: Record<string, string> = {
   dose_task_running: 'reachy.resetDosesTaskRunning',
@@ -13,12 +16,13 @@ const REFUSALS: Record<string, string> = {
 
 export default function DoseResetButton({ disabled }: { disabled: boolean }) {
   const { t } = useTranslation();
+  const { ask, confirmWindow } = useConfirm();
   const [busy, setBusy] = useState(false);
   const [count, setCount] = useState<number | null>(null);
   const [error, setError] = useState('');
 
   const reset = async () => {
-    if (!window.confirm(t('reachy.resetDosesConfirm'))) return;
+    if (!await ask(t('reachy.resetDosesConfirm'), { yes: t('reachy.resetDosesYes'), danger: true })) return;
     setBusy(true);
     setCount(null);
     setError('');
@@ -34,13 +38,13 @@ export default function DoseResetButton({ disabled }: { disabled: boolean }) {
   };
 
   return (
-    <div className="space-y-2">
-      <button type="button" onClick={() => void reset()} disabled={disabled || busy}
-        className="min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl border border-gray-300 bg-white text-gray-700 font-semibold disabled:opacity-50">
+    <div className="flex flex-col gap-gutter-sm">
+      <Button look="leave" icon="undo" onClick={() => void reset()} disabled={disabled} busy={busy}>
         {t(busy ? 'common.loading' : 'reachy.resetDoses')}
-      </button>
-      {count !== null && <p role="status" className="rounded-xl bg-blue-50 p-3 text-sm text-blue-800">{t('reachy.resetDosesDone', { count })}</p>}
-      {error && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{t(error)}</p>}
+      </Button>
+      {count !== null && <Notice role="status" icon="check_circle" tone="fine">{t('reachy.resetDosesDone', { count })}</Notice>}
+      {error && <Notice role="alert" icon="error" tone="error">{t(error)}</Notice>}
+      {confirmWindow}
     </div>
   );
 }

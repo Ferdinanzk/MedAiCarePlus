@@ -10,6 +10,12 @@ export const noteDay = (value?: string | null) => {
   return `${date.getMonth() + 1}/${date.getDate()}`;
 };
 
+/** The day of an event (YYYY-MM-DD), with its year when that is not this one. */
+export const eventDay = (date: string) => {
+  const year = date.slice(0, 4);
+  return `${year === String(new Date().getFullYear()) ? '' : `${year}/`}${noteDay(`${date}T00:00`)}`;
+};
+
 export interface MemoryFact {
   kind: MemoryKind;
   subject: string;
@@ -23,28 +29,15 @@ export interface MemoryFact {
   mentions?: number;
 }
 
-export type MemoryGraphNodeKind = 'me' | 'person_hub' | 'group' | MemoryKind;
-export type MemoryGraphLinkType = 'has' | 'about' | 'mentions' | 'same_chat';
-
-export interface MemoryGraphNode {
-  id: string;
-  kind: MemoryGraphNodeKind;
-  label?: string;
-  subject?: string;
-  first_said_at?: string | null;
-  last_said_at?: string | null;
-  mentions?: number;
-  event_date?: string | null;
+/** One person (relation and name, as far as the notes say) or one topic, and the kind and subject of each of its notes.
+ *  Made by the server (services/memory_people.py): a note that names two people is in both. */
+export interface MemoryGroup {
+  kind: MemoryKind;
+  relation: string;
+  name: string;
+  notes: [MemoryKind, string][];
 }
-
-export interface MemoryGraphLink {
-  source: string;
-  target: string;
-  type: MemoryGraphLinkType;
-}
-
-export interface MemoryGraphData { nodes: MemoryGraphNode[]; links: MemoryGraphLink[] }
-export interface MemoryList { enabled: boolean; items: MemoryFact[]; graph?: MemoryGraphData | null }
+export interface MemoryList { enabled: boolean; items: MemoryFact[]; groups?: MemoryGroup[] | null }
 export interface MemoryInput { kind: MemoryKind; text: string; event_date?: string | null }
 
 const where = (kind: MemoryKind, subject: string) =>

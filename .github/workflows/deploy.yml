@@ -13,6 +13,7 @@ permissions: {}   # each job asks for what it needs
 
 env:
   IMAGE: ghcr.io/ferdinanzk/medcareplus
+  LINE_BOT: 387xlhde   # this server's own LINE bot; its QR picture is in frontend_source/public/
 
 jobs:
   # Build, run the server tests in the image, store it under the commit's own tag (nothing installs that by itself).
@@ -42,6 +43,9 @@ jobs:
           c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063  models/objects/yolox_s.onnx
           EOF
 
+      - name: The web app shows this server's LINE bot (frontend_source/src/lib/line-bot.ts)
+        run: echo "VITE_LINE_BOT=$LINE_BOT" > frontend_source/.env.production
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build (the web app's type check is part of it)
@@ -52,6 +56,11 @@ jobs:
           tags: ${{ env.IMAGE }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: The image shows this server's LINE bot, and has no ArcFace file (its licence; docs/SERVER.md)
+        run: |
+          docker run --rm "$IMAGE:$GITHUB_SHA" grep -rlq "$LINE_BOT" static/web/assets
+          docker run --rm "$IMAGE:$GITHUB_SHA" sh -c '! find / -xdev -name "w600k_r50*" 2>/dev/null | grep .'
 
       - name: The server tests, inside the image that will run, with a real PostgreSQL beside it
         run: |
@@ -85,11 +94,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: The robot app's code, one exact commit (0.18.44; change it when the robots get a newer app)
+      - name: The robot app's code, one exact commit (0.18.45; change it when the robots get a newer app)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Pearlyjam21/medcare-reachy-bridge
-          ref: b0b56679ab5e8ef9420182897ffc4eb6312a34da
+          ref: 83ff3548cab2af5c789233f680bf77093cb52a91
           path: robot-app
           persist-credentials: false
 
@@ -103,7 +112,7 @@ jobs:
         run: |
           docker pull -q "$IMAGE:$GITHUB_SHA"
           docker logout ghcr.io
-          APP_IMAGE="$IMAGE:$GITHUB_SHA" ROBOT_DIR="$PWD/robot-app" bash scripts/whole-flow-test.sh
+          TEST_IMAGE="$IMAGE:$GITHUB_SHA" ROBOT_DIR="$PWD/robot-app" bash scripts/whole-flow-test.sh
 
   # Runs no code of either repository: it only names the tested image `latest`.
   release:

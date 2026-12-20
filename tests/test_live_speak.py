@@ -112,9 +112,8 @@ def test_a_reminder_waits_for_patient_speech_then_plays(world):
 
         relay.sleep = sleep
         assert await relay.speak("x", PCM)
-        assert waits and world.clock.now - relay._speech_at >= live_session.WEB_END_SPEECH_GAP_SECONDS
+        assert waits and world.clock.now - relay._speech_at >= live_session.SPEECH_GAP_SECONDS
         assert b"".join(_chunks(world)[before:]) == PCM
-        assert relay._talk_held is None                         # polling is not a web press
         world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(world, running)
 
@@ -122,16 +121,12 @@ def test_a_reminder_waits_for_patient_speech_then_plays(world):
 
 
 @pytest.mark.parametrize("kept_audio", [False, True])
-def test_a_reminder_gives_up_while_patient_words_stay_busy_even_after_the_web_cap(world, kept_audio):
+def test_a_reminder_gives_up_while_patient_words_stay_busy(world, kept_audio):
     async def scenario():
         relay, running = await _begin(world)
         started = world.clock.now
         relay._speech_waiting = kept_audio
         relay._speech_at = started
-        held = (started - live_session.WEB_END_TALK_MAX_SECONDS, started)
-        relay._talk_held = held
-        if not kept_audio:
-            assert relay.patient_speaking() is False             # the web press may end now
         before = len(_chunks(world))
 
         async def sleep(seconds):
@@ -144,7 +139,6 @@ def test_a_reminder_gives_up_while_patient_words_stay_busy_even_after_the_web_ca
         assert world.clock.now - started >= live_session.SPEAK_WAIT_SECONDS
         assert len(_chunks(world)) == before
         assert ("reachy", "x") not in world.db.rows()
-        assert relay._talk_held == held                         # polling never extends the web wait
         relay._speech_waiting = False
         world.robot.inbox.put_nowait({"type": "end", "reason": "stopped"})
         await _over(world, running)
@@ -163,9 +157,7 @@ def test_reminder_patient_speech_check_calls_the_shared_owner():
     calls = [node for node in ast.walk(busy) if isinstance(node, ast.Call)
              and isinstance(node.func, ast.Attribute) and node.func.attr == "patient_speaking"]
     assert len(calls) == 1
-    assert any(arg.arg == "for_web" and isinstance(arg.value, ast.Constant) and arg.value.value is False
-               for arg in calls[0].keywords)
-    assert not {"_patient", "_speech_at", "_side", "_speech_waiting", "_pause_began", "_talk_held"} & {
+    assert not {"_patient", "_speech_at", "_side", "_speech_waiting", "_pause_began"} & {
         node.attr for node in ast.walk(busy) if isinstance(node, ast.Attribute)}
 
 

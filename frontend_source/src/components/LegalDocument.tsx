@@ -1,53 +1,62 @@
 import { useTranslation } from 'react-i18next';
 import type { LegalNotice } from '../lib/consent-api';
 
-function boldText(text: string) {
+/** A line of a notice, with its **bold** words. */
+export function Bold({ children: text }: { children: string }) {
   return text.split(/(\*\*[\s\S]+?\*\*)/g).map((part, index) =>
     part.startsWith('**') && part.endsWith('**')
-      ? <strong key={index}>{part.slice(2, -2)}</strong>
+      ? <strong key={index} className="text-on-surface">{part.slice(2, -2)}</strong>
       : part,
   );
 }
 
-export default function LegalDocument({ document, showChanges = false }: { document: LegalNotice; showChanges?: boolean }) {
+/** A notice of app/legal, word for word and in its own order (what is agreed to is stored with the hash of this text).
+ *  `titled`: the page shows its title itself. On a phone each line of a table is a box of its own, with the name of the
+ *  column before its text, so nobody has to move it sideways. */
+export default function LegalDocument({ document, showChanges = false, titled = false }: { document: LegalNotice; showChanges?: boolean; titled?: boolean }) {
   const { t } = useTranslation();
 
   return (
-    <article lang={document.language} className="min-w-0 space-y-6 break-words text-gray-700 leading-relaxed">
-      <h2 className="text-xl font-bold text-gray-900">{boldText(document.title)}</h2>
+    <article lang={document.language} className="flex min-w-0 flex-col gap-gutter-lg font-body text-body-lg text-on-surface-variant [overflow-wrap:anywhere]">
+      {!titled && <h2 className="font-headline text-headline-md text-on-surface"><Bold>{document.title}</Bold></h2>}
       {showChanges && document.what_changed.length > 0 && (
-        <section className="bg-blue-50 rounded-xl p-4 space-y-2">
-          <h3 className="font-semibold text-[#0057B8]">{t('legal.whatChanged')}</h3>
-          <ul className="list-disc pl-5 space-y-2">
-            {document.what_changed.map((change, index) => <li key={index}>{boldText(change)}</li>)}
+        <section className="flex flex-col gap-gutter-xs rounded-lg border border-outline-variant/40 bg-surface-container-lowest p-gutter-md">
+          <h3 className="font-title text-title-lg text-on-surface">{t('legal.whatChanged')}</h3>
+          <ul className="flex list-disc flex-col gap-gutter-xs pl-gutter-lg">
+            {document.what_changed.map((change, index) => <li key={index}><Bold>{change}</Bold></li>)}
           </ul>
         </section>
       )}
       {document.sections.map(section => (
-        <section key={section.id} id={section.id} className="space-y-3 scroll-mt-20">
-          <h3 className="text-base font-semibold text-gray-900">{boldText(section.heading)}</h3>
+        <section key={section.id} id={section.id} className="flex flex-col gap-gutter-xs">
+          <h3 className="font-title text-title-lg text-on-surface"><Bold>{section.heading}</Bold></h3>
           {section.blocks.map((block, index) => {
-            if (block.type === 'p') return <p key={index}>{boldText(block.text)}</p>;
+            if (block.type === 'p') return <p key={index} className="text-pretty"><Bold>{block.text}</Bold></p>;
             if (block.type === 'list') return (
-              <ul key={index} className="list-disc pl-5 space-y-2">
-                {block.items.map((item, itemIndex) => <li key={itemIndex}>{boldText(item)}</li>)}
+              <ul key={index} className="flex list-disc flex-col gap-gutter-xs pl-gutter-lg">
+                {block.items.map((item, itemIndex) => <li key={itemIndex}><Bold>{item}</Bold></li>)}
               </ul>
             );
             return (
-              <div key={index} role="region" aria-label={section.heading} tabIndex={0} className="max-w-full overflow-x-auto rounded-xl border border-gray-200">
-                <table className="w-full min-w-[30rem] text-left text-sm">
-                  <thead className="bg-gray-50">
-                    <tr>{block.header.map((heading, column) => <th key={column} scope="col" className="p-3 font-semibold">{boldText(heading)}</th>)}</tr>
-                  </thead>
-                  <tbody>
-                    {block.rows.map((row, rowIndex) => (
-                      <tr key={rowIndex} className="border-t border-gray-200">
-                        {row.map((cell, column) => <td key={column} className="p-3 align-top">{boldText(cell)}</td>)}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <table key={index} role="table" className="mt-gutter-xs block w-full text-left font-body text-body-md sm:table">
+                <thead role="rowgroup" className="sr-only sm:not-sr-only sm:table-header-group">
+                  <tr role="row">{block.header.map((heading, column) => (
+                    <th key={column} role="columnheader" scope="col" className="p-gutter-sm font-label text-label-md text-on-surface"><Bold>{heading}</Bold></th>
+                  ))}</tr>
+                </thead>
+                <tbody role="rowgroup" className="flex flex-col gap-gutter-sm sm:table-row-group">
+                  {block.rows.map((row, rowIndex) => (
+                    <tr key={rowIndex} role="row" className="flex flex-col gap-gutter-xs rounded-lg border border-outline-variant/40 bg-surface-container-lowest p-gutter-md sm:table-row sm:rounded-none sm:bg-transparent">
+                      {row.map((cell, column) => (
+                        <td key={column} role="cell" className="block align-top sm:table-cell sm:border-t sm:border-outline-variant/60 sm:p-gutter-sm">
+                          <span aria-hidden="true" className="block font-label text-label-md text-on-surface sm:hidden"><Bold>{block.header[column] ?? ''}</Bold></span>
+                          <Bold>{cell}</Bold>
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             );
           })}
         </section>

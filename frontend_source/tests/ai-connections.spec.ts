@@ -112,7 +112,7 @@ async function mockApi(page: Page, options: { aiDown?: boolean; aiBody?: unknown
 
 // The app starts in Traditional Chinese (i18n.ts sets lng), so switch to English before checking the card's words.
 async function openSettings(page: Page) {
-  await page.goto('/settings');
+  await page.goto('/settings/system');
   await page.getByRole('button', { name: '中文' }).first().click();
 }
 
@@ -182,13 +182,12 @@ test("a refused change shows the card's own words next to what caused it, after 
   const mock = await mockApi(page);
   await openSettings(page);
   const remove = card(page).getByRole('button', { name: 'Remove OpenRouter' });
-  page.once('dialog', dialog => void dialog.dismiss());
+  const question = page.getByRole('dialog', { name: 'Remove OpenRouter?' });
   await remove.click();
+  await question.getByRole('button', { name: 'Cancel' }).click();
   expect(mock.requests.filter(r => r.method === 'DELETE')).toEqual([]);   // dismissed: nothing is removed
-  let question = '';
-  page.once('dialog', dialog => { question = dialog.message(); void dialog.accept(); });
   await remove.click();
-  expect(question).toContain('Remove OpenRouter?');
+  await question.getByRole('button', { name: 'Remove', exact: true }).click();
   const refusal = card(page).getByRole('group', { name: 'OpenRouter', exact: true }).getByRole('alert');
   await expect(refusal).toContainText('A job or the live voice still uses this');
   await expect(refusal).toBeInViewport();
@@ -205,12 +204,12 @@ test('a refused Save jobs shows why where it was pressed, and never says saved',
   await expect(card(page).getByRole('status')).toHaveText('');
 });
 
-test('the rest of Settings keeps working when the AI settings cannot load', async ({ page }) => {
+test('the rest of the page keeps working when the AI settings cannot load', async ({ page }) => {
   await seedSession(page);
   await mockApi(page, { aiDown: true });
   await openSettings(page);
   await expect(card(page)).toContainText('Could not load the AI settings.');
-  await expect(page.locator('section[aria-labelledby="reachy-title"]')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'System', exact: true })).toBeVisible();
 });
 
 test('an incomplete AI settings answer is a load failure, not a crash', async ({ page }) => {
@@ -218,7 +217,7 @@ test('an incomplete AI settings answer is a load failure, not a crash', async ({
   await mockApi(page, { aiBody: { connections: [], models: [], jobs: {}, seeded_at: null, weak_secret: false, no_key_in_use: false } });
   await openSettings(page);
   await expect(card(page)).toContainText('Could not load the AI settings.');
-  await expect(page.locator('section[aria-labelledby="reachy-title"]')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'System', exact: true })).toBeVisible();
 });
 
 test('a job choice not yet saved survives adding another model', async ({ page }) => {
@@ -349,7 +348,7 @@ test('each tested model says whether it can think, in both languages', async ({ 
       retention: '30 days', profile: thinkingProfile({ param: null, levels: [], ms: {}, always: false, temperature: false }),
       tested: true, copied_from_env: false, tested_at: '2026-10-11T10:00:00+00:00', test_ms: 700, last_error: null });
   });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/system');   // the app starts in Traditional Chinese
   const luna = card(page).getByRole('group', { name: 'OpenAI · gpt-6-luna', exact: true });
   // tested before thinking levels existed: its profile has no `thinking`, so nobody has checked yet
   const gemini = card(page).getByRole('group', { name: 'OpenRouter · google/gemini-2.5-flash-lite', exact: true });
@@ -414,7 +413,7 @@ test('a model whose thinking used the whole budget says so, in both languages', 
   await seedSession(page);
   // Task 8: an empty answer cut off with every token spent on thinking is saved as the model's last_error.
   await mockThinking(page, settings => { settings.models.find((m: any) => m.model_ref === 41).last_error = 'thinking_budget'; });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/system');   // the app starts in Traditional Chinese
   const luna = card(page).getByRole('group', { name: 'OpenAI · gpt-6-luna', exact: true });
   await expect(luna).toContainText('上次呼叫失敗：思考用完了允許的回答長度，所以沒有回答。');
   await page.getByRole('button', { name: '中文' }).first().click();
@@ -435,7 +434,7 @@ for (const [what, breakIt] of brokenThinking) {
     await mockApi(page, { aiBody: settings });
     await openSettings(page);
     await expect(card(page)).toContainText('Could not load the AI settings.');
-    await expect(page.locator('section[aria-labelledby="reachy-title"]')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'System', exact: true })).toBeVisible();
   });
 }
 
@@ -446,7 +445,7 @@ const job = (page: Page, name: string) => card(page).getByRole('group', { name, 
 test('each job without a usable model says so and what stops with it, in both languages', async ({ page }) => {
   await seedSession(page);
   await mockApi(page, { aiBody: keylessOpenRouterSettings() });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/system');   // the app starts in Traditional Chinese
   await expect(job(page, '安全檢查')).toContainText('沒有可用的模型：這項工作無法執行。');
   await expect(job(page, '安全檢查')).toContainText('小慈的模型安全檢查已停止。');
   await expect(job(page, '聊天後的摘要與記憶')).toContainText('沒有可用的模型：這項工作無法執行。');
@@ -470,7 +469,7 @@ for (const [what, jobsUsable] of [['missing', undefined], ['incomplete', { reply
     await mockApi(page, { aiBody: { ...startingSettings(), jobs_usable: jobsUsable } });
     await openSettings(page);
     await expect(card(page)).toContainText('Could not load the AI settings.');
-    await expect(page.locator('section[aria-labelledby="reachy-title"]')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'System', exact: true })).toBeVisible();
   });
 }
 
@@ -498,7 +497,7 @@ test('a saved voice-only failure shows the same words as the last call, in both 
     retention: '30 days', profile: null, tested: false, copied_from_env: false, tested_at: null, test_ms: null,
     last_error: 'not_chat_model' });
   await mockApi(page, { aiBody: settings });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/system');   // the app starts in Traditional Chinese
   const row = card(page).getByRole('group', { name: 'OpenRouter · openai/gpt-live-1', exact: true });
   await expect(row).toContainText('上次呼叫失敗：語音專用模型（例如 GPT-Live 或 TTS）：無法撰寫小慈的文字回覆。');
   await page.getByRole('button', { name: '中文' }).first().click();
@@ -598,7 +597,7 @@ for (const [code, en, zh] of liveErrors) {
   test(`a Check that ends in ${code} says why in both languages`, async ({ page }) => {
     await seedSession(page);
     await mockLive(page, settings => { settings.live = checkedLive(); }, { liveCheckError: code });
-    await page.goto('/settings');   // the app starts in Traditional Chinese
+    await page.goto('/settings/system');   // the app starts in Traditional Chinese
     const section = card(page).getByRole('group', { name: '即時語音（測試）', exact: true });
     await expect(section).toContainText('檢查通過：1.2 秒內開始對話。');
     await section.getByRole('button', { name: '檢查', exact: true }).click();
@@ -696,6 +695,6 @@ for (const [what, breakIt] of brokenLive) {
     await mockApi(page, { aiBody: settings });
     await openSettings(page);
     await expect(card(page)).toContainText('Could not load the AI settings.');
-    await expect(page.locator('section[aria-labelledby="reachy-title"]')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'System', exact: true })).toBeVisible();
   });
 }

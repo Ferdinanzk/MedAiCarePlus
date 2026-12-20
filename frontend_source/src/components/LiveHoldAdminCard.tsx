@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, ShieldCheck } from 'lucide-react';
 import { getLiveHold, isLiveHold, setLiveHold } from '../lib/live-admin-api';
+import Card from './ui/Card';
+import Icon from './ui/Icon';
+import Notice from './ui/Notice';
+import SwitchRow, { Switches } from './ui/SwitchRow';
 
 export default function LiveHoldAdminCard() {
   const { t } = useTranslation();
@@ -27,21 +30,16 @@ export default function LiveHoldAdminCard() {
   };
 
   return (
-    <section className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm space-y-4" aria-labelledby="live-hold-title">
-      <div className="flex items-start gap-3">
-        <ShieldCheck aria-hidden="true" className="mt-0.5 w-5 h-5 shrink-0 text-[#0057B8]" />
-        <div>
-          <h2 id="live-hold-title" className="text-lg font-semibold text-gray-900">{t('liveHold.title')}</h2>
-          <p id="live-hold-help" className="text-sm text-gray-600 mt-1">{t('liveHold.help')}</p>
+    <Card aria-labelledby="live-hold-title">
+      <div className="flex items-start gap-gutter-sm">
+        <Icon name="shield" className="mt-[0.1875rem] text-headline-md text-primary" />
+        <div className="flex min-w-0 flex-col gap-gutter-xs">
+          <h2 id="live-hold-title" className="font-title text-title-lg text-on-surface [overflow-wrap:anywhere]">{t('liveHold.title')}</h2>
+          <p id="live-hold-help" className="font-body text-body-md text-on-surface-variant">{t('liveHold.help')}</p>
         </div>
       </div>
-      <label className="flex items-center justify-between gap-4 cursor-pointer">
-        <span className="text-sm font-medium text-gray-900">{t('liveHold.label')}</span>
-        <input type="checkbox" className="w-5 h-5 accent-[#0057B8]" checked={hold} disabled={busy}
-          aria-describedby="live-hold-help" onChange={() => void change()} />
-      </label>
-      {busy && <Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />}
-      {failed && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{t('liveHold.failed')}</p>}
-    </section>
+      <Switches><SwitchRow title={t('liveHold.label')} checked={hold} disabled={busy} onChange={() => void change()} /></Switches>
+      {failed && <Notice role="alert" icon="error" tone="error">{t('liveHold.failed')}</Notice>}
+    </Card>
   );
 }

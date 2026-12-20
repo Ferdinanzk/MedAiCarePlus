@@ -33129,6 +33129,2999 @@
           }
         ]
       }
+    },
+    {
+      "name": "own times: the morning at seven is still the morning of the bag",
+      "today": "2026-10-04",
+      "result": {
+        "med_name": "VITACOBAL CAPSULES 0",
+        "dosage": "N/A",
+        "quantity": "15 錠",
+        "pill_count": 15,
+        "unit": "錠",
+        "frequency_text": "一天3次",
+        "instructions": "一天3次",
+        "times_per_day": 3,
+        "interval_hours": null,
+        "days": 5,
+        "amount_each_intake": "N/A",
+        "units_per_dose": 1,
+        "form": "capsule",
+        "dose_form": "solid_oral",
+        "as_needed": false,
+        "schedule_time": {
+          "morning": true,
+          "noon": true,
+          "night": true,
+          "bedtime": false,
+          "before_meals": false,
+          "after_meals": false
+        },
+        "schedule_source": "text",
+        "stock": 15,
+        "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+        "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+        "warning": "N/A",
+        "pill_description": "N/A",
+        "clinical_uses": "N/A",
+        "manufacturer": "N/A",
+        "hospital": "N/A",
+        "pharmacy": "安心藥局",
+        "prescription_no": "N/A",
+        "use_before": "N/A",
+        "physician": "N/A",
+        "pharmacist": "林小青",
+        "patient_name": "王小華",
+        "date_dispensed": "2026-10-03",
+        "visit_date": "2026-10-03",
+        "document_type": "pharmacy_receipt",
+        "medications": [
+          {
+            "med_name": "VITACOBAL CAPSULES 0",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "錠",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "capsule",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "GASTRO F.C. TABLETS",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "TAB",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "tablet",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "OTOMYX OTIC DROPS.",
+            "dosage": "N/A",
+            "quantity": "1 瓶",
+            "pill_count": 1,
+            "unit": "瓶",
+            "frequency_text": "一天2次",
+            "instructions": "一天2次",
+            "times_per_day": 2,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": null,
+            "form": "ear_drops",
+            "dose_form": "other",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 10,
+            "total_intake": "N/A (partial: 2次/天 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          }
+        ]
+      },
+      "active_medicines": [
+        {
+          "id": 5,
+          "name": "Vitacobal Capsules 0",
+          "dosage": null,
+          "dose_form": "solid_oral",
+          "units_per_dose": 1,
+          "schedule_time": {
+            "morning": false,
+            "noon": true,
+            "night": true,
+            "bedtime": false,
+            "before_meals": false,
+            "after_meals": false,
+            "custom_times": [
+              "07:00"
+            ]
+          },
+          "use_before": "2026-10-07",
+          "pills_remaining": 6,
+          "prescription_meta": {
+            "date_dispensed": "2026-09-28",
+            "course_end": "2026-10-07"
+          },
+          "min_interval_minutes": null,
+          "max_daily_doses": null
+        }
+      ],
+      "expected": {
+        "drafts": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": true,
+                "night": true,
+                "bedtime": false,
+                "custom_times": [
+                  "07:00"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ],
+        "problems": [
+          null,
+          null,
+          null
+        ],
+        "payloads": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "tablet",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": null,
+            "total_pills": 10,
+            "pills_remaining": 10,
+            "instructions": "一天2次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "other",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "1 瓶",
+              "frequency_text": "一天2次",
+              "times_per_day": 2,
+              "days": 5,
+              "form": "ear_drops",
+              "total_intake_calc": "N/A (partial: 2次/天 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          }
+        ],
+        "renewals": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-12",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": false,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": [
+                "07:00"
+              ]
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-12",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          null,
+          null
+        ],
+        "resorted": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": true,
+                "night": true,
+                "bedtime": false,
+                "custom_times": [
+                  "07:00"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "own times: every part of the day changed, and another amount",
+      "today": "2026-10-04",
+      "result": {
+        "med_name": "VITACOBAL CAPSULES 0",
+        "dosage": "N/A",
+        "quantity": "15 錠",
+        "pill_count": 15,
+        "unit": "錠",
+        "frequency_text": "一天3次",
+        "instructions": "一天3次",
+        "times_per_day": 3,
+        "interval_hours": null,
+        "days": 5,
+        "amount_each_intake": "N/A",
+        "units_per_dose": 1,
+        "form": "capsule",
+        "dose_form": "solid_oral",
+        "as_needed": false,
+        "schedule_time": {
+          "morning": true,
+          "noon": true,
+          "night": true,
+          "bedtime": false,
+          "before_meals": false,
+          "after_meals": false
+        },
+        "schedule_source": "text",
+        "stock": 15,
+        "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+        "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+        "warning": "N/A",
+        "pill_description": "N/A",
+        "clinical_uses": "N/A",
+        "manufacturer": "N/A",
+        "hospital": "N/A",
+        "pharmacy": "安心藥局",
+        "prescription_no": "N/A",
+        "use_before": "N/A",
+        "physician": "N/A",
+        "pharmacist": "林小青",
+        "patient_name": "王小華",
+        "date_dispensed": "2026-10-03",
+        "visit_date": "2026-10-03",
+        "document_type": "pharmacy_receipt",
+        "medications": [
+          {
+            "med_name": "VITACOBAL CAPSULES 0",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "錠",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "capsule",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "GASTRO F.C. TABLETS",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "TAB",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "tablet",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "OTOMYX OTIC DROPS.",
+            "dosage": "N/A",
+            "quantity": "1 瓶",
+            "pill_count": 1,
+            "unit": "瓶",
+            "frequency_text": "一天2次",
+            "instructions": "一天2次",
+            "times_per_day": 2,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": null,
+            "form": "ear_drops",
+            "dose_form": "other",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 10,
+            "total_intake": "N/A (partial: 2次/天 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          }
+        ]
+      },
+      "active_medicines": [
+        {
+          "id": 5,
+          "name": "Vitacobal Capsules 0",
+          "dosage": null,
+          "dose_form": "solid_oral",
+          "units_per_dose": 2,
+          "schedule_time": {
+            "morning": false,
+            "noon": false,
+            "night": false,
+            "bedtime": false,
+            "before_meals": false,
+            "after_meals": false,
+            "custom_times": [
+              "07:00",
+              "11:30",
+              "18:30"
+            ]
+          },
+          "use_before": "2026-10-07",
+          "pills_remaining": 6,
+          "prescription_meta": {
+            "date_dispensed": "2026-09-28",
+            "course_end": "2026-10-07"
+          },
+          "min_interval_minutes": null,
+          "max_daily_doses": null
+        }
+      ],
+      "expected": {
+        "drafts": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": false,
+                "night": false,
+                "bedtime": false,
+                "custom_times": [
+                  "07:00",
+                  "11:30",
+                  "18:30"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ],
+        "problems": [
+          null,
+          null,
+          null
+        ],
+        "payloads": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "tablet",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": null,
+            "total_pills": 10,
+            "pills_remaining": 10,
+            "instructions": "一天2次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "other",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "1 瓶",
+              "frequency_text": "一天2次",
+              "times_per_day": 2,
+              "days": 5,
+              "form": "ear_drops",
+              "total_intake_calc": "N/A (partial: 2次/天 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          }
+        ],
+        "renewals": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-12",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": false,
+              "noon": false,
+              "night": false,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": [
+                "07:00",
+                "11:30",
+                "18:30"
+              ]
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-12",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          null,
+          null
+        ],
+        "resorted": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": false,
+                "night": false,
+                "bedtime": false,
+                "custom_times": [
+                  "07:00",
+                  "11:30",
+                  "18:30"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "own times: bedtime added on the card keeps the morning at seven",
+      "today": "2026-10-04",
+      "result": {
+        "med_name": "VITACOBAL CAPSULES 0",
+        "dosage": "N/A",
+        "quantity": "15 錠",
+        "pill_count": 15,
+        "unit": "錠",
+        "frequency_text": "一天3次",
+        "instructions": "一天3次",
+        "times_per_day": 3,
+        "interval_hours": null,
+        "days": 5,
+        "amount_each_intake": "N/A",
+        "units_per_dose": 1,
+        "form": "capsule",
+        "dose_form": "solid_oral",
+        "as_needed": false,
+        "schedule_time": {
+          "morning": true,
+          "noon": true,
+          "night": true,
+          "bedtime": false,
+          "before_meals": false,
+          "after_meals": false
+        },
+        "schedule_source": "text",
+        "stock": 15,
+        "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+        "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+        "warning": "N/A",
+        "pill_description": "N/A",
+        "clinical_uses": "N/A",
+        "manufacturer": "N/A",
+        "hospital": "N/A",
+        "pharmacy": "安心藥局",
+        "prescription_no": "N/A",
+        "use_before": "N/A",
+        "physician": "N/A",
+        "pharmacist": "林小青",
+        "patient_name": "王小華",
+        "date_dispensed": "2026-10-03",
+        "visit_date": "2026-10-03",
+        "document_type": "pharmacy_receipt",
+        "medications": [
+          {
+            "med_name": "VITACOBAL CAPSULES 0",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "錠",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "capsule",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "GASTRO F.C. TABLETS",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "TAB",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "tablet",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "OTOMYX OTIC DROPS.",
+            "dosage": "N/A",
+            "quantity": "1 瓶",
+            "pill_count": 1,
+            "unit": "瓶",
+            "frequency_text": "一天2次",
+            "instructions": "一天2次",
+            "times_per_day": 2,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": null,
+            "form": "ear_drops",
+            "dose_form": "other",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 10,
+            "total_intake": "N/A (partial: 2次/天 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          }
+        ]
+      },
+      "active_medicines": [
+        {
+          "id": 5,
+          "name": "Vitacobal Capsules 0",
+          "dosage": null,
+          "dose_form": "solid_oral",
+          "units_per_dose": 1,
+          "schedule_time": {
+            "morning": false,
+            "noon": true,
+            "night": true,
+            "bedtime": false,
+            "before_meals": false,
+            "after_meals": false,
+            "custom_times": [
+              "07:00"
+            ]
+          },
+          "use_before": "2026-10-07",
+          "pills_remaining": 6,
+          "prescription_meta": {
+            "date_dispensed": "2026-09-28",
+            "course_end": "2026-10-07"
+          },
+          "min_interval_minutes": null,
+          "max_daily_doses": null
+        }
+      ],
+      "edits": [
+        {
+          "slots": {
+            "morning": true,
+            "noon": true,
+            "night": true,
+            "bedtime": true,
+            "before_meals": false,
+            "after_meals": false
+          }
+        }
+      ],
+      "expected": {
+        "drafts": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": true,
+                "night": true,
+                "bedtime": false,
+                "custom_times": [
+                  "07:00"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ],
+        "problems": [
+          null,
+          null,
+          null
+        ],
+        "payloads": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "tablet",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": null,
+            "total_pills": 10,
+            "pills_remaining": 10,
+            "instructions": "一天2次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "other",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "1 瓶",
+              "frequency_text": "一天2次",
+              "times_per_day": 2,
+              "days": 5,
+              "form": "ear_drops",
+              "total_intake_calc": "N/A (partial: 2次/天 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          }
+        ],
+        "renewals": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-12",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": false,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": [
+                "07:00"
+              ]
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-12",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          null,
+          null
+        ],
+        "resorted": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": true,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": true,
+                "night": true,
+                "bedtime": true,
+                "custom_times": [
+                  "07:00"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "own times: two morning times in the list, one on the bag",
+      "today": "2026-10-04",
+      "result": {
+        "med_name": "VITACOBAL CAPSULES 0",
+        "dosage": "N/A",
+        "quantity": "15 錠",
+        "pill_count": 15,
+        "unit": "錠",
+        "frequency_text": "一天3次",
+        "instructions": "一天3次",
+        "times_per_day": 3,
+        "interval_hours": null,
+        "days": 5,
+        "amount_each_intake": "N/A",
+        "units_per_dose": 1,
+        "form": "capsule",
+        "dose_form": "solid_oral",
+        "as_needed": false,
+        "schedule_time": {
+          "morning": true,
+          "noon": true,
+          "night": true,
+          "bedtime": false,
+          "before_meals": false,
+          "after_meals": false
+        },
+        "schedule_source": "text",
+        "stock": 15,
+        "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+        "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+        "warning": "N/A",
+        "pill_description": "N/A",
+        "clinical_uses": "N/A",
+        "manufacturer": "N/A",
+        "hospital": "N/A",
+        "pharmacy": "安心藥局",
+        "prescription_no": "N/A",
+        "use_before": "N/A",
+        "physician": "N/A",
+        "pharmacist": "林小青",
+        "patient_name": "王小華",
+        "date_dispensed": "2026-10-03",
+        "visit_date": "2026-10-03",
+        "document_type": "pharmacy_receipt",
+        "medications": [
+          {
+            "med_name": "VITACOBAL CAPSULES 0",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "錠",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "capsule",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "GASTRO F.C. TABLETS",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "TAB",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "tablet",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "OTOMYX OTIC DROPS.",
+            "dosage": "N/A",
+            "quantity": "1 瓶",
+            "pill_count": 1,
+            "unit": "瓶",
+            "frequency_text": "一天2次",
+            "instructions": "一天2次",
+            "times_per_day": 2,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": null,
+            "form": "ear_drops",
+            "dose_form": "other",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 10,
+            "total_intake": "N/A (partial: 2次/天 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          }
+        ]
+      },
+      "active_medicines": [
+        {
+          "id": 5,
+          "name": "Vitacobal Capsules 0",
+          "dosage": null,
+          "dose_form": "solid_oral",
+          "units_per_dose": 1,
+          "schedule_time": {
+            "morning": false,
+            "noon": true,
+            "night": true,
+            "bedtime": false,
+            "before_meals": false,
+            "after_meals": false,
+            "custom_times": [
+              "06:00",
+              "10:00"
+            ]
+          },
+          "use_before": "2026-10-07",
+          "pills_remaining": 6,
+          "prescription_meta": {
+            "date_dispensed": "2026-09-28",
+            "course_end": "2026-10-07"
+          },
+          "min_interval_minutes": null,
+          "max_daily_doses": null
+        }
+      ],
+      "expected": {
+        "drafts": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": true,
+                "night": true,
+                "bedtime": false,
+                "custom_times": [
+                  "06:00"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ],
+        "problems": [
+          null,
+          null,
+          null
+        ],
+        "payloads": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "tablet",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": null,
+            "total_pills": 10,
+            "pills_remaining": 10,
+            "instructions": "一天2次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "other",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "1 瓶",
+              "frequency_text": "一天2次",
+              "times_per_day": 2,
+              "days": 5,
+              "form": "ear_drops",
+              "total_intake_calc": "N/A (partial: 2次/天 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          }
+        ],
+        "renewals": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-12",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": false,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": [
+                "06:00"
+              ]
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-12",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          null,
+          null
+        ],
+        "resorted": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true,
+              "ownTimes": {
+                "morning": false,
+                "noon": true,
+                "night": true,
+                "bedtime": false,
+                "custom_times": [
+                  "06:00"
+                ]
+              }
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "own times: a time the bag has already is not used twice",
+      "today": "2026-10-04",
+      "result": {
+        "med_name": "VITACOBAL CAPSULES 0",
+        "dosage": "N/A",
+        "quantity": "15 錠",
+        "pill_count": 15,
+        "unit": "錠",
+        "frequency_text": "一天3次",
+        "instructions": "一天3次",
+        "times_per_day": 3,
+        "interval_hours": null,
+        "days": 5,
+        "amount_each_intake": "N/A",
+        "units_per_dose": 1,
+        "form": "capsule",
+        "dose_form": "solid_oral",
+        "as_needed": false,
+        "schedule_time": {
+          "morning": true,
+          "noon": true,
+          "night": true,
+          "bedtime": false,
+          "before_meals": false,
+          "after_meals": false
+        },
+        "schedule_source": "text",
+        "stock": 15,
+        "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+        "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+        "warning": "N/A",
+        "pill_description": "N/A",
+        "clinical_uses": "N/A",
+        "manufacturer": "N/A",
+        "hospital": "N/A",
+        "pharmacy": "安心藥局",
+        "prescription_no": "N/A",
+        "use_before": "N/A",
+        "physician": "N/A",
+        "pharmacist": "林小青",
+        "patient_name": "王小華",
+        "date_dispensed": "2026-10-03",
+        "visit_date": "2026-10-03",
+        "document_type": "pharmacy_receipt",
+        "medications": [
+          {
+            "med_name": "VITACOBAL CAPSULES 0",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "錠",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 6,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "capsule",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": true,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": [
+                "16:00",
+                "06:00"
+              ]
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          }
+        ]
+      },
+      "active_medicines": [
+        {
+          "id": 5,
+          "name": "Vitacobal Capsules 0",
+          "dosage": null,
+          "dose_form": "solid_oral",
+          "units_per_dose": 1,
+          "schedule_time": {
+            "morning": false,
+            "noon": true,
+            "night": true,
+            "bedtime": true,
+            "before_meals": false,
+            "after_meals": false,
+            "custom_times": [
+              "06:00",
+              "16:00"
+            ]
+          },
+          "use_before": "2026-10-07",
+          "pills_remaining": 6,
+          "prescription_meta": {
+            "date_dispensed": "2026-09-28",
+            "course_end": "2026-10-07"
+          },
+          "min_interval_minutes": null,
+          "max_daily_doses": null
+        }
+      ],
+      "expected": {
+        "drafts": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "6",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": true,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [
+              "16:00",
+              "06:00"
+            ],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true
+            }
+          }
+        ],
+        "problems": [
+          null
+        ],
+        "payloads": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": true,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": [
+                "16:00",
+                "06:00"
+              ]
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 6,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          }
+        ],
+        "renewals": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-12",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": true,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": [
+                "16:00",
+                "06:00"
+              ]
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-12",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 6,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          }
+        ],
+        "resorted": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "6",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": true,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [
+              "16:00",
+              "06:00"
+            ],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "own times: an afternoon and a night time have no part of the day on a bag",
+      "today": "2026-10-04",
+      "result": {
+        "med_name": "VITACOBAL CAPSULES 0",
+        "dosage": "N/A",
+        "quantity": "15 錠",
+        "pill_count": 15,
+        "unit": "錠",
+        "frequency_text": "一天3次",
+        "instructions": "一天3次",
+        "times_per_day": 3,
+        "interval_hours": null,
+        "days": 5,
+        "amount_each_intake": "N/A",
+        "units_per_dose": 1,
+        "form": "capsule",
+        "dose_form": "solid_oral",
+        "as_needed": false,
+        "schedule_time": {
+          "morning": true,
+          "noon": true,
+          "night": true,
+          "bedtime": false,
+          "before_meals": false,
+          "after_meals": false
+        },
+        "schedule_source": "text",
+        "stock": 15,
+        "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+        "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+        "warning": "N/A",
+        "pill_description": "N/A",
+        "clinical_uses": "N/A",
+        "manufacturer": "N/A",
+        "hospital": "N/A",
+        "pharmacy": "安心藥局",
+        "prescription_no": "N/A",
+        "use_before": "N/A",
+        "physician": "N/A",
+        "pharmacist": "林小青",
+        "patient_name": "王小華",
+        "date_dispensed": "2026-10-03",
+        "visit_date": "2026-10-03",
+        "document_type": "pharmacy_receipt",
+        "medications": [
+          {
+            "med_name": "VITACOBAL CAPSULES 0",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "錠",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "capsule",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "GASTRO F.C. TABLETS",
+            "dosage": "N/A",
+            "quantity": "15 錠",
+            "pill_count": 15,
+            "unit": "TAB",
+            "frequency_text": "一天3次",
+            "instructions": "一天3次",
+            "times_per_day": 3,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": 1,
+            "form": "tablet",
+            "dose_form": "solid_oral",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 15,
+            "total_intake": "15錠 (3次/天 × 1錠/次 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          },
+          {
+            "med_name": "OTOMYX OTIC DROPS.",
+            "dosage": "N/A",
+            "quantity": "1 瓶",
+            "pill_count": 1,
+            "unit": "瓶",
+            "frequency_text": "一天2次",
+            "instructions": "一天2次",
+            "times_per_day": 2,
+            "interval_hours": null,
+            "days": 5,
+            "amount_each_intake": "N/A",
+            "units_per_dose": null,
+            "form": "ear_drops",
+            "dose_form": "other",
+            "as_needed": false,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "schedule_source": "text",
+            "stock": 10,
+            "total_intake": "N/A (partial: 2次/天 × 5天)",
+            "intake_time_label": "一天3次 [早上 | 中午 | 晚上]",
+            "warning": "N/A",
+            "pill_description": "N/A",
+            "clinical_uses": "N/A",
+            "manufacturer": "N/A"
+          }
+        ]
+      },
+      "active_medicines": [
+        {
+          "id": 5,
+          "name": "Vitacobal Capsules 0",
+          "dosage": null,
+          "dose_form": "solid_oral",
+          "units_per_dose": 1,
+          "schedule_time": {
+            "morning": true,
+            "noon": true,
+            "night": false,
+            "bedtime": false,
+            "before_meals": false,
+            "after_meals": false,
+            "custom_times": [
+              "03:00",
+              "15:00"
+            ]
+          },
+          "use_before": "2026-10-07",
+          "pills_remaining": 6,
+          "prescription_meta": {
+            "date_dispensed": "2026-09-28",
+            "course_end": "2026-10-07"
+          },
+          "min_interval_minutes": null,
+          "max_daily_doses": null
+        }
+      ],
+      "expected": {
+        "drafts": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ],
+        "problems": [
+          null,
+          null,
+          null
+        ],
+        "payloads": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "tablet",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          {
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": null,
+            "total_pills": 10,
+            "pills_remaining": 10,
+            "instructions": "一天2次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-07",
+            "is_active": true,
+            "dose_form": "other",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-07",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "1 瓶",
+              "frequency_text": "一天2次",
+              "times_per_day": 2,
+              "days": 5,
+              "form": "ear_drops",
+              "total_intake_calc": "N/A (partial: 2次/天 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          }
+        ],
+        "renewals": [
+          {
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": null,
+            "total_pills": 15,
+            "pills_remaining": 15,
+            "instructions": "一天3次",
+            "warning": null,
+            "pill_description": null,
+            "use_before": "2026-10-12",
+            "is_active": true,
+            "dose_form": "solid_oral",
+            "units_per_dose": 1,
+            "schedule_time": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false,
+              "custom_times": []
+            },
+            "prescription_meta": {
+              "course_end": "2026-10-12",
+              "pharmacy": "安心藥局",
+              "pharmacist": "林小青",
+              "patient_name": "王小華",
+              "date_dispensed": "2026-10-03",
+              "visit_date": "2026-10-03",
+              "quantity": "15 錠",
+              "frequency_text": "一天3次",
+              "times_per_day": 3,
+              "days": 5,
+              "form": "capsule",
+              "total_intake_calc": "15錠 (3次/天 × 1錠/次 × 5天)",
+              "intake_time_label": "一天3次 [早上 | 中午 | 晚上]"
+            }
+          },
+          null,
+          null
+        ],
+        "resorted": [
+          {
+            "include": false,
+            "name": "VITACOBAL CAPSULES 0",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "renew_check",
+            "block": null,
+            "matchIds": [
+              5
+            ],
+            "renewal": {
+              "medId": 5,
+              "addPills": 15,
+              "oldPills": 6,
+              "oldLastDay": "2026-10-07",
+              "newLastDay": "2026-10-12",
+              "fromDays": true
+            }
+          },
+          {
+            "include": true,
+            "name": "GASTRO F.C. TABLETS",
+            "dosage": "",
+            "doseForm": "solid_oral",
+            "stock": "15",
+            "unitsPerDose": "1",
+            "timesPerDay": "3",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": true,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          },
+          {
+            "include": true,
+            "name": "OTOMYX OTIC DROPS.",
+            "dosage": "",
+            "doseForm": "other",
+            "stock": "10",
+            "unitsPerDose": "1",
+            "timesPerDay": "2",
+            "maxDaily": "",
+            "days": "5",
+            "lastDay": "2026-10-07",
+            "slots": {
+              "morning": true,
+              "noon": false,
+              "night": true,
+              "bedtime": false,
+              "before_meals": false,
+              "after_meals": false
+            },
+            "customTimes": [],
+            "asNeeded": false,
+            "status": "idle",
+            "kind": "new",
+            "block": null,
+            "matchIds": [],
+            "renewal": null
+          }
+        ]
+      }
     }
   ]
 }

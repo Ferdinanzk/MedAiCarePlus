@@ -54,6 +54,7 @@ class _Connection:
         self.events = []
         self.queries = []
         self.queries_vector = []
+        self.old_vector_summary = {"count": 3, "first": None, "last": None}
         self.vector_summary = {"count": 3, "first": datetime.datetime(2026, 11, 8, 9, 0, tzinfo=datetime.timezone.utc),
                                "last": datetime.datetime(2026, 11, 8, 9, 5, tzinfo=datetime.timezone.utc)}
 
@@ -62,9 +63,9 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         assert args == (7,)
-        if "FROM face_vector" in query:
+        if "FROM arcface_vector" in query or "FROM face_vector" in query:
             self.queries_vector.append(query)
-            return self.vector_summary
+            return self.vector_summary if "arcface_vector" in query else self.old_vector_summary
         return None if self.deleted else self.row
 
     async def fetch(self, query, *args):
@@ -136,7 +137,7 @@ def test_export_contains_owned_rows_and_photos_without_password(setup_account):
     with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
         assert set(archive.namelist()) == {"account.json", "face/pearl-0.jpg"}
         account = json.loads(archive.read("account.json"))
-        assert set(account) == set(api_account.EXPORT_TABLES) | {"face_vectors"}
+        assert set(account) == set(api_account.EXPORT_TABLES) | {"face_vectors", "face_vectors_old_model"}
         assert "password_hash" not in account["user"][0]
         assert account["monitor_event"][0]["event_id"] == str(uuid.UUID(int=1))
         assert archive.read("face/pearl-0.jpg") == b"face"
@@ -153,8 +154,8 @@ def test_export_summarises_vectors_without_numbers(setup_account):
     assert account["face_vectors"] == {"count": 3, "first": "2026-11-08T09:00:00+00:00",
                                        "last": "2026-11-08T09:05:00+00:00"}
     assert "vector" not in text.replace("face_vectors", "")
-    assert len(conn.queries_vector) == 1
-    assert "count(*)" in conn.queries_vector[0] and "vector," not in conn.queries_vector[0]
+    assert len(conn.queries_vector) == 2
+    assert all("count(*)" in query and "vector," not in query for query in conn.queries_vector)
 
 
 def test_export_vector_summary_for_an_account_without_vectors(setup_account):
@@ -162,7 +163,10 @@ def test_export_vector_summary_for_an_account_without_vectors(setup_account):
     conn.vector_summary = {"count": 0, "first": None, "last": None}
     response = asyncio.run(api_account.export_account({"u_id": 7}))
     with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
-        assert json.loads(archive.read("account.json"))["face_vectors"] == {"count": 0, "first": None, "last": None}
+        account = json.loads(archive.read("account.json"))
+    assert account["face_vectors"] == {"count": 0, "first": None, "last": None}
+    # Only the previous model's vectors: they are named as such, and the export does not call the face registered.
+    assert account["face_vectors_old_model"]["count"] == 3 and account["user"][0]["face_enrolled"] is False
 
 
 def test_export_still_includes_remaining_photo_files(setup_account):
@@ -175,7 +179,7 @@ def test_export_still_includes_remaining_photo_files(setup_account):
 
 
 def test_account_delete_cascades_vectors(setup_account):
-    """No extra SQL: the one DELETE FROM "user" carries the face_vector rows (ON DELETE CASCADE)."""
+    """No extra SQL: the one DELETE FROM "user" carries the rows of both vector tables (ON DELETE CASCADE)."""
     conn, gallery = setup_account
     executed = []
     original = conn.execute
@@ -189,8 +193,9 @@ def test_account_delete_cascades_vectors(setup_account):
     assert [q for q in executed if "face_vector" in q] == []
     assert sum('DELETE FROM "user"' in q for q in executed) == 1
     init_sql = (pathlib.Path(__file__).resolve().parents[1] / "sql" / "init.sql").read_text(encoding="utf-8")
-    block = init_sql.split("CREATE TABLE IF NOT EXISTS face_vector", 1)[1].split(");", 1)[0]
-    assert "ON DELETE CASCADE" in block
+    for table in ("face_vector", "arcface_vector"):
+        block = init_sql.split(f"CREATE TABLE IF NOT EXISTS {table} ", 1)[1].split(");", 1)[0]
+        assert "ON DELETE CASCADE" in block
 
 
 def test_deletion_reloads_the_gallery_from_the_database_after_commit(setup_account, monkeypatch):

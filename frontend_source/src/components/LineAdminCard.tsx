@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BellOff, BellRing, Loader2 } from 'lucide-react';
 import { getLineAdmin, isLineAdmin, setLineReminders, type LineAdmin } from '../lib/line-admin-api';
 import { formatSince } from './LinePausedBanner';
+import Button from './ui/Button';
+import Card from './ui/Card';
+import Icon from './ui/Icon';
+import Notice from './ui/Notice';
 
 /** The admin's switch for LINE medication reminders. Nothing is rendered for a non-admin (403) or on any error. */
 export default function LineAdminCard() {
@@ -41,30 +44,26 @@ export default function LineAdminCard() {
     : t('lineAdmin.usage', { used: quota.used, limit: quota.limit });
 
   return (
-    <section className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm space-y-4" aria-labelledby="line-admin-title">
-      <div className="flex items-start gap-3">
-        {admin.paused
-          ? <BellOff aria-hidden="true" className="mt-0.5 w-5 h-5 shrink-0 text-amber-700" />
-          : <BellRing aria-hidden="true" className="mt-0.5 w-5 h-5 shrink-0 text-[#0057B8]" />}
-        <div className="min-w-0">
-          <h2 id="line-admin-title" className="text-lg font-semibold text-gray-900">{t('lineAdmin.title')}</h2>
-          <p id="line-admin-state" className="text-sm text-gray-700 mt-1 break-words">
+    <Card aria-labelledby="line-admin-title">
+      <div className="flex items-start gap-gutter-sm">
+        <Icon name={admin.paused ? 'notifications_off' : 'notifications_active'}
+          className={`mt-[0.1875rem] text-headline-md ${admin.paused ? 'text-secondary' : 'text-primary'}`} />
+        <div className="flex min-w-0 flex-col gap-gutter-xs [overflow-wrap:anywhere]">
+          <h2 id="line-admin-title" className="font-title text-title-lg text-on-surface">{t('lineAdmin.title')}</h2>
+          <p id="line-admin-state" className="font-label text-label-md text-on-surface">
             {admin.paused
               ? t('lineAdmin.off', { time: formatSince(admin.since, i18n.language), name: admin.changed_by ?? '—' })
               : t('lineAdmin.on')}
           </p>
-          <p id="line-admin-help" className="text-xs text-gray-500 mt-1">{t('lineAdmin.help')}</p>
-          <p className="text-sm text-gray-700 mt-2">{usage}</p>
+          <p id="line-admin-help" className="font-body text-body-md text-on-surface-variant">{t('lineAdmin.help')}</p>
+          <p className="font-body text-body-md text-on-surface">{usage}</p>
         </div>
       </div>
-      <button type="button" onClick={() => void press()} disabled={busy}
-        aria-describedby="line-admin-state line-admin-help"
-        className={`min-h-12 w-full sm:w-auto px-5 py-3 rounded-xl font-semibold disabled:opacity-50 flex items-center justify-center gap-2 ${
-          admin.paused ? 'bg-[#0057B8] text-white' : 'border border-[#0057B8] bg-white text-[#0057B8]'}`}>
-        {busy && <Loader2 aria-hidden="true" className="w-4 h-4 shrink-0 animate-spin" />}
+      <Button look={admin.paused ? 'strong' : 'outlined'} busy={busy} onClick={() => void press()}
+        aria-describedby="line-admin-state line-admin-help" className="sm:self-start">
         {t(admin.paused ? 'lineAdmin.resume' : 'lineAdmin.pause')}
-      </button>
-      {failed && <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700">{t('lineAdmin.failed')}</p>}
-    </section>
+      </Button>
+      {failed && <Notice role="alert" icon="error" tone="error">{t('lineAdmin.failed')}</Notice>}
+    </Card>
   );
 }

@@ -2,6 +2,7 @@ import datetime
 import json
 from decimal import Decimal
 from typing import Literal, Optional
+from uuid import UUID
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from fastapi import APIRouter, Depends
@@ -9,7 +10,7 @@ from fastapi.responses import JSONResponse
 from app.dependencies import get_consented_user, resolve_u_id as _get_u_id
 from app.database import get_pool
 from app.config import MEDCARE_TIMEZONE
-from app.services import dose_confirmation, dose_emotion, dose_safety, scan_rules, schedule
+from app.services import dose_confirmation, dose_emotion, dose_safety, save_once, scan_rules, schedule
 from app.services.scan_rules import DOSE_FORMS
 
 router = APIRouter(prefix="/api/medications", tags=["medications-api"])
@@ -23,25 +24,36 @@ async def _generate_intake_schedule(
     schedule_time: dict | None,
     use_before: str | None,
     start_at: datetime.datetime | None = None,
-):
-    """Generate future intake rows for the next 30 days (or until use_before).
+    after: datetime.datetime | None = None,
+) -> int:
+    """Generate future intake rows for the next 30 days (or until use_before), and say how many times that was.
 
+    `after`: only the times later than that one, for the job that keeps the 30 days full (jobs/dose_horizon_job.py): it
+    gives the medicine's last row. ASSUMPTION: nobody removes or moves a single future dose. Today they go together and
+    are made again when the medicine goes on (_clear_future_doses), or are the demo medicine's, which the job leaves
+    alone. Whoever adds another way must also store up to when the doses were made, or the job brings a removed last
+    dose back (guard: test_nobody_removes_or_moves_a_single_future_dose).
     A time that already has a row (taken early, skipped ahead, waiting for family) gets none: `intake` has no unique
-    constraint, so the check is in the statement."""
+    constraint, so the check is in the statement. So is the check that the time is still ahead, by the database's clock
+    at that moment: the laptop may sleep between reading the clock and writing, and a dose made late is at once an
+    overdue one, with alerts."""
     now = start_at or datetime.datetime.now(_MEDCARE_TZ)
     if now.tzinfo is None:
         now = now.replace(tzinfo=_MEDCARE_TZ)
     values = [(u_id, med_id, moment)
-              for moment in schedule.occurrences(schedule_time, now, until=schedule.parse_date(use_before))]
+              for moment in schedule.occurrences(schedule_time, now, until=schedule.parse_date(use_before))
+              if after is None or moment > after]
     if values:
         await conn.executemany(
             """
             INSERT INTO intake (u_id, med_id, intake_time_stamp, intake_stats, notify_stats)
             SELECT $1::int, $2::int, $3::timestamptz, 'pending', 'pending'
             WHERE NOT EXISTS (SELECT 1 FROM intake WHERE u_id = $1 AND med_id = $2 AND intake_time_stamp = $3)
+              AND $3 > clock_timestamp()
             """,
             values,
         )
+    return len(values)
 
 
 async def _clear_future_doses(conn, med_id: int, u_id: int) -> None:
@@ -78,6 +90,8 @@ class MedicationPayload(BaseModel):
     # update a field left out keeps the stored value, and an explicit null returns to the default.
     min_interval_minutes: Optional[int] = Field(default=None, ge=30, le=2880)
     max_daily_doses: Optional[int] = Field(default=None, ge=1, le=24)
+    # The page's id for this new medicine or renewal, the same at every retry (services/save_once.py).
+    request_id: Optional[UUID] = None
 
     @field_validator("dose_form")
     @classmethod
@@ -113,6 +127,8 @@ class MedicationPayload(BaseModel):
 class SupplyPayload(BaseModel):
     quantity: Decimal = Field(gt=0, lt=10_000)
     note: Optional[str] = Field(default=None, max_length=200)
+    # The page's id for this refill, the same at every retry (services/save_once.py).
+    request_id: Optional[UUID] = None
 
     @field_validator("quantity")
     @classmethod
@@ -120,6 +136,10 @@ class SupplyPayload(BaseModel):
         if value != value.quantize(Decimal("0.01")):
             raise ValueError("quantity has at most two decimals")
         return value
+
+
+def _id_used() -> JSONResponse:
+    return JSONResponse({"detail": "request_id_used"}, status_code=409)
 
 
 def _number(value) -> float | None:
@@ -508,7 +528,12 @@ async def create_medication(
     pool = get_pool()
     async with pool.acquire() as conn:
         try:
-            return await insert_medication(conn, u_id, payload)
+            # One transaction: the nightly job must not find the medicine before its doses and make them too.
+            async with conn.transaction():
+                return await save_once.save_once(conn, u_id, payload.request_id, "new medicine",
+                                                 lambda: insert_medication(conn, u_id, payload))
+        except save_once.IdUsed:
+            return _id_used()
         except Exception as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
 
@@ -759,7 +784,10 @@ async def renew(med_id: int, payload: MedicationPayload, apply_way: bool = False
     try:
         async with get_pool().acquire() as conn:
             async with conn.transaction():
-                return await renew_medication(conn, u_id, med_id, payload, apply_way=apply_way)
+                return await save_once.save_once(conn, u_id, payload.request_id, f"renewal {med_id}",
+                                                 lambda: renew_medication(conn, u_id, med_id, payload, apply_way=apply_way))
+    except save_once.IdUsed:
+        return _id_used()
     except RenewError as exc:
         return JSONResponse({"detail": exc.code}, status_code=RenewError.STATUS[exc.code])
 
@@ -803,29 +831,42 @@ async def reactivate_medication(med_id: int, user: dict = Depends(get_consented_
     return {"id": row["med_id"], "is_active": True}
 
 
-@router.post("/{med_id}/supply")
-async def add_supply(med_id: int, payload: SupplyPayload, user: dict = Depends(get_consented_user)):
-    """Record a refill: the quantity is added to stock and kept as a supply record."""
-    u_id = await _get_u_id(user)
-    if not u_id:
-        return JSONResponse({"detail": "User not found"}, status_code=404)
-    async with get_pool().acquire() as conn:
-        async with conn.transaction():
-            row = await conn.fetchrow(
-                "UPDATE medication SET pills_remaining=pills_remaining+$3 WHERE med_id=$1 AND u_id=$2 "
-                "RETURNING pills_remaining, units_per_dose, schedule_time, is_active",
-                med_id, u_id, payload.quantity)
-            if row:
-                await conn.execute(
-                    "INSERT INTO medication_supply (u_id, med_id, quantity, note) VALUES ($1,$2,$3,$4)",
-                    u_id, med_id, payload.quantity, (payload.note or "").strip() or None)
+class MedicineMissing(Exception):
+    """No such medicine of this person: 404."""
+
+
+async def refill_medication(conn, u_id: int, med_id: int, payload: SupplyPayload) -> dict:
+    """Add a refill to the stock and keep it as a supply record. The caller owns the transaction."""
+    row = await conn.fetchrow(
+        "UPDATE medication SET pills_remaining=pills_remaining+$3 WHERE med_id=$1 AND u_id=$2 "
+        "RETURNING pills_remaining, units_per_dose, schedule_time, is_active",
+        med_id, u_id, payload.quantity)
     if not row:
-        return JSONResponse({"detail": "Medication not found"}, status_code=404)
+        raise MedicineMissing
+    await conn.execute(
+        "INSERT INTO medication_supply (u_id, med_id, quantity, note) VALUES ($1,$2,$3,$4)",
+        u_id, med_id, payload.quantity, (payload.note or "").strip() or None)
     today = datetime.datetime.now(_MEDCARE_TZ).date()
     supply = schedule.supply(row["pills_remaining"], row["units_per_dose"], row["schedule_time"], today) \
         if row["is_active"] else {}
-    return {"id": med_id, "pills_remaining": _number(row["pills_remaining"]),
+    return {"id": med_id, "quantity": _number(payload.quantity), "pills_remaining": _number(row["pills_remaining"]),
             "days_left": supply.get("days_left"), "run_out_date": supply.get("run_out_date")}
+
+
+@router.post("/{med_id}/supply")
+async def add_supply(med_id: int, payload: SupplyPayload, user: dict = Depends(get_consented_user)):
+    u_id = await _get_u_id(user)
+    if not u_id:
+        return JSONResponse({"detail": "User not found"}, status_code=404)
+    try:
+        async with get_pool().acquire() as conn:
+            async with conn.transaction():
+                return await save_once.save_once(conn, u_id, payload.request_id, f"refill {med_id}",
+                                                 lambda: refill_medication(conn, u_id, med_id, payload))
+    except save_once.IdUsed:
+        return _id_used()
+    except MedicineMissing:
+        return JSONResponse({"detail": "Medication not found"}, status_code=404)
 
 
 @router.get("/{med_id}/supply")

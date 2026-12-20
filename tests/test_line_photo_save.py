@@ -367,7 +367,7 @@ def test_create_medication_still_inserts_the_same_row(monkeypatch):
     payload = api_medications.MedicationPayload(**RECEIPT["expected"]["payloads"][0])
     created, lifted = FakeDB(), FakeDB()
     route_conn, direct_conn = FakeConn(created), FakeConn(lifted)
-    route_conn.in_transaction = direct_conn.in_transaction = True   # the fake insists; the route itself has none
+    direct_conn.in_transaction = True   # the fake insists; the route opens its own
     monkeypatch.setattr(api_medications, "get_pool",
                         lambda: types.SimpleNamespace(acquire=lambda: _Same(route_conn)))
 

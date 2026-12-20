@@ -14,6 +14,8 @@ import re
 import unicodedata
 from decimal import Decimal
 
+from app.services.schedule import PRESET_TIMES
+
 DOSE_FORMS = ("solid_oral", "liquid", "inhaler", "injection", "topical", "other")
 TIME_SLOTS = ("morning", "noon", "night", "bedtime")
 MEAL_SLOTS = ("before_meals", "after_meals")
@@ -320,6 +322,37 @@ def active_medicine_of(row) -> dict:
     }
 
 
+def _clock_times(schedule: dict) -> list[str]:
+    """when-taken.ts clockTimes."""
+    return sorted({PRESET_TIMES[slot] for slot in TIME_SLOTS if schedule.get(slot) is True}
+                  | set(_or(schedule.get("custom_times"), [])))
+
+
+def _slot_of(time: str) -> str | None:
+    """The part of the day a clock time falls in (day-plan.ts partOfHour), None where the form has no button."""
+    hour = int(time[:2])
+    return None if hour < 5 else "morning" if hour < 11 else "noon" if hour < 14 else None if hour < 17 \
+        else "night" if hour < 21 else "bedtime"
+
+
+def _minutes(time: str) -> int:
+    return int(time[:2]) * 60 + int(time[3:5])
+
+
+def at_own_times(bag: dict, stored: dict) -> dict:
+    """when-taken.ts atOwnTimes: the bag's dose times at the clock times the patient has set. A bag names a part of the
+    day, and 08:00 is only what the app makes of it."""
+    times = bag
+    for slot in TIME_SLOTS:
+        usual = PRESET_TIMES[slot]
+        own = min((time for time in _clock_times(stored) if _slot_of(time) == slot),
+                  key=lambda time: abs(_minutes(time) - _minutes(usual)), default=None)
+        if bag.get(slot) is True and own is not None and own not in _clock_times(bag):
+            times = {**times, slot: False,
+                     "custom_times": sorted([time for time in times["custom_times"] if time != usual] + [own])}
+    return times
+
+
 def same_way(draft: dict, medicine: dict) -> str:
     schedule = _object(medicine.get("schedule_time"))
     meta = _object(medicine.get("prescription_meta"))
@@ -328,14 +361,15 @@ def same_way(draft: dict, medicine: dict) -> str:
     weekdays = schedule.get("weekdays")
     some_days = isinstance(weekdays, list) and not all(
         any(_is_number(day) and day == wanted for day in weekdays) for wanted in range(1, 8))
+    own_times = at_own_times({**draft["slots"], "custom_times": draft["customTimes"]}, schedule)
     limits = dose_limits(draft)
     other_limit = any(_is_number(limits.get(key)) and limits[key] != medicine.get(key)
                       for key in ("max_daily_doses", "min_interval_minutes"))
     changed = draft["doseForm"] != _or(medicine.get("dose_form"), "solid_oral") \
         or units != _or(medicine.get("units_per_dose"), 1) \
         or draft["asNeeded"] != (meta.get("as_needed") is True) \
-        or any(draft["slots"].get(slot) != (schedule.get(slot) is True) for slot in SLOTS) \
-        or sorted(draft["customTimes"]) != sorted(_or(schedule.get("custom_times"), [])) \
+        or any(draft["slots"].get(slot) != (schedule.get(slot) is True) for slot in MEAL_SLOTS) \
+        or _clock_times(own_times) != _clock_times(schedule) \
         or some_days \
         or strength == "different" \
         or other_limit
@@ -375,6 +409,8 @@ def renewal_for(draft: dict, medicine: dict, result: dict, today: str) -> dict:
             from_days = True
         elif end != "":
             new_last_day = ""
+    times = {**{slot: draft["slots"][slot] for slot in TIME_SLOTS}, "custom_times": draft["customTimes"]}
+    own_times = at_own_times(times, _object(medicine.get("schedule_time")))
     return {
         "medId": medicine["id"],
         "addPills": _num(stock) if math.isfinite(stock) and stock > 0 else 0,
@@ -382,6 +418,7 @@ def renewal_for(draft: dict, medicine: dict, result: dict, today: str) -> dict:
         "oldLastDay": _or(medicine.get("use_before"), ""),
         "newLastDay": new_last_day,
         "fromDays": from_days,
+        **({"ownTimes": own_times} if own_times is not times else {}),
     }
 
 
@@ -558,10 +595,13 @@ def medication_payload(draft: dict, result: dict) -> dict:
 
 
 def renewal_payload(draft: dict, result: dict) -> dict:
-    """The new last day is a course end only when it was worked out from the days, never a printed date."""
+    """The new last day is a course end only when it was worked out from the days, never a printed date; the dose times are
+    at the patient's own clock times."""
     renewal = draft.get("renewal")
     body = medication_payload({**draft, "lastDay": renewal["newLastDay"] if renewal else ""}, result)
     meta = {key: value for key, value in body["prescription_meta"].items() if key != "course_end"}
     if renewal and renewal.get("fromDays"):
         meta["course_end"] = renewal["newLastDay"]
+    if renewal and renewal.get("ownTimes") and body["schedule_time"]:
+        body = {**body, "schedule_time": {**body["schedule_time"], **renewal["ownTimes"]}}
     return {**body, "prescription_meta": meta}

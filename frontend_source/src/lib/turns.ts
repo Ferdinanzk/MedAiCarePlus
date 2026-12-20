@@ -35,3 +35,6 @@ export function voiceSoundsSad(turn: { role: string; metrics: Record<string, unk
   const source = typeof emotion.source === 'string' ? emotion.source.split('+') : [];
   return !(emotion.label === 'sad' && source.includes('voice'));
 }
+
+/** Milliseconds as seconds, for the staff's response times: 0.85, 1.2. */
+export const seconds = (ms: number) => (ms / 1000).toFixed(ms < 1000 ? 2 : 1);

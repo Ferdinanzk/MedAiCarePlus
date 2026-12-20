@@ -26,7 +26,10 @@ MOVES = {
     # a button on the dashboard; never while family is being asked
     "by_hand_taken": (("pending", "missed", "skipped"), ("taken",),
                       "actual_intake_time = NOW(), detection_confidence = NULL, taken_notified = FALSE"),
-    "by_hand_not_taken": (("pending", "missed", "skipped", "taken"), ("pending", "missed", "skipped"), _NOT_TAKEN),
+    # ... a skip only for a dose that is still open: a page with an old list must not turn "taken" into "skipped" and put
+    # the pill back (20 Dec 2026). A record is taken back to open, by the way that asks first.
+    "by_hand_skipped": (("pending", "missed"), ("skipped",), _NOT_TAKEN),
+    "by_hand_not_taken": (("pending", "missed", "skipped", "taken"), ("pending", "missed"), _NOT_TAKEN),
     # the patient calls the robot by name after a visit that found nobody
     "name_call": (("pending", "missed", "skipped"), ("pending",), ""),
     "demo_reset": (("taken", "pending_confirmation", "skipped", "missed"), ("pending",),

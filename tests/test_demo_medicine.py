@@ -37,7 +37,7 @@ async def database():
     try:
         # shadow every table used by this service, including the durable outbox
         await conn.execute('''
-            CREATE TEMP TABLE "user" (u_id int PRIMARY KEY, name text, line_id text);
+            CREATE TEMP TABLE "user" (u_id int PRIMARY KEY, name text, line_id text, face_label text);
             CREATE TEMP TABLE medication (med_id int PRIMARY KEY, med_name text, is_active bool);
             CREATE TEMP TABLE notification_settings (u_id int PRIMARY KEY, remind_after_retries int,
                 medicine_search_seconds int DEFAULT 30, medicine_retry_seconds int DEFAULT 10,
@@ -52,7 +52,7 @@ async def database():
                                                relationship text, notify_skipped bool);
             CREATE TEMP TABLE notification_outbox (outbox_id bigserial PRIMARY KEY, dedupe_key text UNIQUE,
                 u_id int, recipient_contact_id int, recipient_line_id text, kind text, priority int, payload jsonb);
-            INSERT INTO "user" VALUES (1, 'Demo Patient', 'patient-line'), (2, 'Other Patient', 'other-line');
+            INSERT INTO "user" VALUES (1, 'Demo Patient', 'patient-line', 'demo'), (2, 'Other Patient', 'other-line', 'other');
             INSERT INTO medication VALUES (11, 'Acetal 500mg', TRUE);
             INSERT INTO intake VALUES (101, 1, 11, 'pending', FALSE), (102, 1, 11, 'taken', FALSE),
                                       (201, 2, 11, 'pending', FALSE);
@@ -110,6 +110,22 @@ def test_acetal_reminds_at_sixteen_and_tells_family_once_at_thirty_leaving_dose_
             assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
             assert await conn.fetchval("SELECT status FROM reachy_task WHERE task_id=$1", tid) == "not_found"
             assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=201") == "pending"
+    asyncio.run(scenario())
+
+
+def test_family_never_read_that_nobody_was_there_when_the_face_is_not_registered():
+    """21 Dec 2026: after a change of the face model nobody is recognised until they register again, also when they
+    stand in front of the robot. Family must not be told that the patient was not found."""
+    async def scenario():
+        async with database() as conn:
+            with patch.object(demo.FaceRecognitionService, "knows", side_effect=lambda label: label != "demo"):
+                tid = await task(conn)
+                await demo.begin(conn, tid, T0)
+                await demo.sweep(T0 + timedelta(seconds=31))
+            final = [p["messages"][0]["text"] for s, r, p in await stages(conn) if r == "guardian-line"]
+            assert final == ["用藥提醒：小慈沒有記錄到Demo Patient吃藥。小慈還不認得Demo Patient的臉，人在面前也認不出來，請您聯絡關心一下。\n"
+                             "藥物：Acetal 500mg\n請Demo Patient登入 App 重新拍臉部照片；這次吃了藥，請在 App 的「今天的藥」記錄。"]
+            assert await conn.fetchval("SELECT intake_stats FROM intake WHERE intk_id=101") == "pending"
     asyncio.run(scenario())
 
 

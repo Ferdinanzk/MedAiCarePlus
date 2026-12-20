@@ -19,6 +19,7 @@ def start_scheduler():
     from app.jobs.dose_confirmation_job import run_dose_confirmation_maintenance
     from app.jobs.conversation_retention_job import purge_old_transcripts
     from app.jobs.after_chat_job import run_after_chat_sweep
+    from app.jobs.dose_horizon_job import keep_doses_ahead
     from app.services.dose_video import maintain as maintain_dose_videos
     from app.services.context_info import refresh as refresh_checkin_background
     from app.services.reminders import sweep as sweep_reminders
@@ -115,6 +116,18 @@ def start_scheduler():
         id="voice_lines",
         replace_existing=True,
         max_instances=1,
+        misfire_grace_time=None,
+        coalesce=True,
+    )
+    # The doses are made 30 days ahead, so one night without this job does no harm; the first run comes right after the
+    # start, because the laptop is often off at night, and a run that comes late still runs, once.
+    scheduler.add_job(
+        keep_doses_ahead,
+        CronTrigger(hour=3, minute=45, timezone=TZ_TAIPEI),
+        id="dose_horizon",
+        replace_existing=True,
+        max_instances=1,
+        next_run_time=datetime.now(TZ_TAIPEI),
         misfire_grace_time=None,
         coalesce=True,
     )

@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import inspect
 import json
 import sys
 import time
@@ -968,6 +969,27 @@ def test_medication_emotion_list_and_detail_are_the_patients_own(monkeypatch):
     conn.rows = []
     missing = asyncio.run(api_emotion.medication_emotion_detail(9, {"u_id": 8}))
     assert missing.status_code == 404
+
+
+def test_a_reading_carries_its_own_day_in_the_patients_time_zone(monkeypatch):
+    # 00:10 in Taipei on 7 Dec, for a dose that was due at 23:50 on the 6th: the mood page puts it on the 7th.
+    moment = datetime.datetime(2026, 12, 6, 16, 10, tzinfo=UTC)
+    conn = _RowsConn([{"id": 1, "intk_id": 9, "resolved_at": moment, "dominant": "sad", "score": 0.7}])
+    monkeypatch.setattr(api_emotion, "get_pool", lambda: _RowsPool(conn))
+    assert asyncio.run(api_emotion.medication_emotions({"u_id": 7}, 20))[0]["day"] == "2026-12-07"
+    conn.rows = [{"id": 2, "emotion_type": "Sad", "emotion_score": 0.25, "recorded_at": moment, "own": True, "intk_id": None}]
+    assert asyncio.run(api_emotion.emotion_history({"u_id": 7}))[0]["day"] == "2026-12-07"
+
+
+def test_a_stored_mood_says_whether_the_patient_noted_it_or_the_camera_read_it_and_for_which_dose(monkeypatch):
+    conn = _RowsConn([])
+    monkeypatch.setattr(api_emotion, "get_pool", lambda: _RowsPool(conn))
+    asyncio.run(api_emotion.emotion_history({"u_id": 7}))
+    query, args = conn.queries[-1]
+    assert "e.context IS DISTINCT FROM $2) AS own" in query and "i.emot_id = e.emot_id" in query
+    assert args == (7, api_emotion.CAMERA_CONTEXT)
+    # the word intake_repository stores with the reading of a dose it records
+    assert f"'{api_emotion.CAMERA_CONTEXT}'" in inspect.getsource(intake_repository)
 
 
 def test_medication_emotion_routes_require_consent():

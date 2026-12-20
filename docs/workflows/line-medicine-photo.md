@@ -58,7 +58,9 @@ Words used below:
   A limit the card does not state changes nothing, so a stored limit that the newer bag no longer states is kept by
   a plain renewal (a known limit of ruling R2: it cannot be told from a limit typed by hand). A medicine taken only
   on some days of the week is always "changed", because a paper cannot say that. One empty strength gives "cannot
-  tell".
+  tell". Since 20 Dec 2026 a part of the day on the paper (早上) is the clock time the patient has set for it: breakfast
+  at 7 is still the morning (`when-taken.atOwnTimes`, `scan_rules.at_own_times`), so a refill stays a plain renewal, and
+  a confirmed check-first renewal writes the patient's own time (`Renewal.ownTimes`), not 08:00.
 
 Tested in this order (`scan.ts:433-470`):
 
@@ -285,6 +287,14 @@ The reader (`app/services/ocr_service.py`) now tells the medicine's date from th
 
 ### 7. The Scan page's cards
 
+**New layout, 19 Dec 2026 (the rules, posts and reads below did not change).** The page goes in three steps: photo,
+check one medicine at a time, save (`docs/OCR.md`, "The Scan page"). Where this part says *tick box*, step 2 now has the
+answers "Yes, add it" / "Yes, renew" (ticked) and "Do not add this medicine" / "Not now" (not ticked), and step 3
+says each medicine's state in words; a card that cannot be ticked has no such answer. Amber and blue boxes are now sand
+("look at this") and pale green ("for your information"), always with a drawing. The renewal's figures are sentences
+(`scan.renewPills`: 「原本還有 6 顆，加上這包 15 顆，一共 21 顆。」), the select for several matches is one button per medicine,
+and Remove and Discard all are under 「其他選項」 in step 2 (Discard all also in step 3, Add a medicine only there).
+
 `frontend_source/src/pages/Scan.tsx` and `frontend_source/src/i18n.ts` (keys `scan.*`) as Task 6, its two fix
 rounds and Part 2 of the final fix wave left them (the rulings are in the build folder: `task-6-fix-1.md`, letters
 A to E; `task-6-fix-2.md`, letters G to J; `final-fix.md`, P1 to P5). Checked against the code on 30 Nov, while the
@@ -330,8 +340,8 @@ re-review of Part 2 was still running. Functions and keys are named; their lines
   so a random token of its own. `withToken` puts the token in `prescription_meta.scan_token` of both bodies. What
   the server does with it: part 3.
 - **What each card says.** `repeated`: `scan.kindRepeated`; `same_bag`: `scan.kindSameBag`; `renew`:
-  `scan.kindRenew`; `renew_check`: `scan.kindRenewCheck`, or `scan.renewPickFirst` while several medicines match
-  and none is picked; `ended`: `scan.blockEnded` (`scan.blockEndedRenew` on a renewal card); `expired`:
+  `scan.kindRenew`; `renew_check`: `scan.kindRenewCheck`, or `scan.renewWhich` with `scan.renewPickFirst` while several
+  medicines match and none is picked; `ended`: `scan.blockEnded` (`scan.blockEndedRenew` on a renewal card); `expired`:
   `scan.blockExpired`. The tick box is disabled for `repeated`, `same_bag`, every block and an unpicked
   several-match card. Amber with the warning icon is only for `repeated`, `same_bag` and the two blocks. The renew,
   check-first and pick-first notices are blue with an information icon, and those cards are not faded while
@@ -384,7 +394,7 @@ re-review of Part 2 was still running. Functions and keys are named; their lines
   card is saved or settled, no card is failed, no ticked card is left unsaved, and no renewal card waits for a tick
   (`waitsForTick`: a `renew` or `renew_check` card that is not blocked, not saved and not settled). It is checked
   after a press, and after a card is removed or unticked (`finishIfAllSaved`). When renewal cards wait, the green
-  box says `scan.renewalsWaiting` (「還有 {{count}} 個藥可以續藥，等您勾選。」). This is ruling P3: it took back the
+  box says `scan.renewalsWaiting` (「還有 {{count}} 個藥可以續藥，按那個藥就可以決定。」). This is ruling P3: it took back the
   earlier call that a list was finished while a renewal card was never ticked, because LINE's Renew then answered
   "Already saved" for a renewal that never happened.
 - **A hint removed.** `scan.courseEnded`, which invited clearing a passed last day, is gone in both languages
@@ -402,7 +412,7 @@ re-review of Part 2 was still running. Functions and keys are named; their lines
 | `tests/test_line_photo_receive.py` | The list: marks, renewal line, buttons (`test_a_renewal_line_and_four_buttons`, `test_marks_for_every_blocked_kind`), the year (`test_a_renewal_into_another_year_names_the_year`), the open sentence (`test_the_open_sentence_can_be_left_out`), a stated limit (`test_a_limit_the_paper_states_again_is_read_from_the_medicine`) |
 | `tests/test_line_photo_save.py` | The presses: `test_save_all_renews_nothing`, `test_renew_renews_and_leaves_the_new_ones`, `test_only_the_plain_renewal_of_four_is_renewed`, `test_two_photos_of_one_bag_saved_at_the_same_moment_save_once`, `test_an_unread_strength_between_two_read_ones_never_drops_a_read_one`, the fresh list (`test_the_fresh_list_is_read_after_the_press_writes`). Its fake database deletes and inserts dose rows as PostgreSQL does and keeps the two limits of a saved medicine (`test_a_saved_medicine_keeps_its_limits_for_the_next_read`) |
 | `tests/test_ocr_service.py` | The two dates |
-| `frontend_source/tests/scan.spec.ts` | The Scan page's cards (64 tests after the page's last change, `task-6-report.md`, "Occurrence number") |
+| `frontend_source/tests/scan.spec.ts` | The Scan page's cards (64 tests after the page's last change, `task-6-report.md`, "Occurrence number"; the same checks in the new layout plus 15 since 19-20 Dec) |
 
 Not done: no real photo of a medicine bag read with the new code (the running app was rebuilt
 on 30 Nov 02:32 and tested on LINE with made-up sample lists). semgrep was run on 30 Nov over the
@@ -454,7 +464,7 @@ part is right (not committed when it was written; branch `version-4-competition`
 | Log outcomes of a button press | `refused`, `already`, `gone`, `expired`, `consent`, `change`, `discarded`, `partial`, `saved`, `failed` (since 29 Nov also `renewed`) |
 
 `APP_LINK_URL` is the address the patient's phone opens the web app at. Since 15 Nov 2026 it is the tunnel's
-second hostname, `https://medcareplus.ferexpro.my.id`, which works from any network, lets the phone's camera work
+second hostname, `https://medcare.example.com`, which works from any network, lets the phone's camera work
 and sits behind Cloudflare Access: [web-app-over-tunnel.md](web-app-over-tunnel.md). A LAN address
 (`http://<this PC's address>:8080`, never 8001, the robot's port) also works, but only on the home network and
 without the camera. Empty means the answer to Change items has no button, only the words.

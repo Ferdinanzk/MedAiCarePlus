@@ -275,8 +275,6 @@ APP_ERRORS = {"robot_not_paired": "小慈還沒配對到訪客帳號（先執行
               "checkin_consent_required": "訪客帳號缺少聊天同意（先執行 setup）",
               "robot_consent_required": "訪客帳號缺少機器人同意（先執行 setup）",
               "slot_busy": "小慈正在進行另一個吃藥流程，請先結束或稍等",
-              "chat_ending": "對話正在結束，請稍等再按",
-              "patient_speaking": "訪客還在說話，請稍等再按",
               "medicine_in_progress": "吃藥流程進行中，請稍等再按",
               "no_chat_running": "目前沒有對話",
               "invalid_call_name": "這個名字不能用：請用 1 到 8 個中文字，或 20 個以內的英文字母（不可有數字或符號）",

@@ -87,6 +87,7 @@ Full tables are in sections 21 and 22.
 flowchart TD
   A["POST /api/medications"] --> B["_generate_intake_schedule<br/>pending rows, 30 days ahead"]
   B --> C[("intake")]
+  K["dose_horizon_job every night and after a start"] -- "the days after the last row" --> B
   J["missed_dose_job every 1 min"] --> C
   J --> D{"Where is the slot?"}
   D -- "0 to 5 min before" --> U["Patient LINE reminder<br/>robot task reason upcoming"]
@@ -101,7 +102,7 @@ flowchart TD
    - It inserts `pending` intake rows from `schedule.occurrences()`: 30 days ahead (`HORIZON_DAYS`) or until `use_before` (`app/services/schedule.py:20,99-118`). `ON CONFLICT DO NOTHING`.
    - Times: presets 08:00 / 12:00 / 20:00 / 22:00 plus `custom_times`, at most 8 a day, and an optional ISO weekday filter (`schedule.py:16,19,44,56-60`).
 2. **Edit.** `PATCH /api/medications/ID` deletes future pending/missed rows and regenerates them, but only when the times, weekdays, `use_before` or `active` changed (`api_medications.py:43-54,516-569`). `/archive` clears future rows; `/reactivate` regenerates from now (`:576-612`).
-3. **No top-up.** Nothing extends a schedule, so it ends 30 days after its last edit (`CLAUDE.md:173`).
+3. **Kept 30 days ahead** (since 20 Dec 2026; before, a schedule ended 30 days after its last edit). `keep_doses_ahead` (`app/jobs/dose_horizon_job.py`) runs every night at 03:45 and right after each start. It calls the same `_generate_intake_schedule` for the time after the medicine's last row, so a skipped dose stays so, nothing is made twice, and after a long switch-off (or a sleep in the middle of a run) nothing is made in the past: the insert itself refuses a time that the database's clock has passed. Stopped medicines, medicines without times, courses after `use_before`, closed accounts, accounts that withdrew `core` consent and the demo medicine get nothing. Its result is the `doses` stage of `[STARTUP]` and `GET /health`: an ERROR when a medicine could not be extended, or has dose times but no dose in the next 7 days.
 4. **Reminder job.** `check_missed_doses` runs every minute (`app/jobs/missed_dose_job.py:49-255`). Settings defaults come from `notification_settings`: remind 5 min before, then every 10 min, 3 retries, notify family on missed.
    - Doses are grouped per (patient, 5-minute slot) (`SLOT_WINDOW_MINUTES`, `:17,20-28,90-93`).
    - Each dose gets an overdose-protection verdict on the run's clock (`dose_safety.verdicts`, `:137-142`). The robot is sent only for allowed doses, and held-back doses get their refusal sentence in the patient's LINE text (`:38-46`).
@@ -113,6 +114,7 @@ flowchart TD
    - Take Now: `POST /api/medications/ID/intake-now` reuses the nearest open dose or inserts an ad-hoc row whose time is never a whole minute (`api_medications.py:222-366`; `app/services/dose_safety.py:87-90`).
    - Mark taken, skipped, missed or pending from the app: `PATCH /api/medications/intake/ID {status}` → `transition_intake` (`api_medications.py:369-395`; `app/services/intake_repository.py:127-160`).
      - A dose awaiting a caregiver's answer is refused (409 `awaiting_caregiver_confirmation`, `:141-142`).
+     - A taken dose is never skipped (409 `already_taken`, nothing changes): the page that asks has an old list. It is taken back to pending or missed only.
      - `taken` runs `dose_safety.check(lock=True)` and takes stock; leaving `taken` returns the stock (`:146-155`).
      - A refusal returns the 409 sentence only. **No double-dose alert:** a button press is no evidence of a second pill (`:147-148`).
    - Skip: `api_intake.py` sends a direct LINE notice (`app/routers/api_intake.py:107`).
@@ -638,7 +640,7 @@ flowchart LR
 
 | Route | Consent | Behaviour | Lines |
 |---|---|---|---|
-| `GET /api/memory` | limited mode | items plus the chats that taught them | 39-49 |
+| `GET /api/memory` | limited mode | items plus the chats that taught them, and `groups`: the people and topics they are about (`memory_people.groups`) | 39-49 |
 | `POST /api/memory` | core + memory scopes | add (403 `memory_consent_required`, 422 `invalid_fact`) | 52-69 |
 | `PATCH /api/memory/fact?kind=&subject=` | core + memory scopes | correct a fact | 72-80 |
 | `DELETE /api/memory/fact` | limited mode | delete one | 91-97 |

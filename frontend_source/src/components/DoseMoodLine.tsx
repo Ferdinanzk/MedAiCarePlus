@@ -15,7 +15,7 @@ export default function DoseMoodLine({ mood }: { mood: DoseMood | null | undefin
   const reading = mood.confidence === null ? emotion
     : t('doseDetails.moodPercent', { emotion, percent: percent(mood.confidence) });
   return (
-    <span className="block text-base text-gray-900">
+    <span className="block font-body text-body-md text-on-surface">
       {t(names.length > 1 ? 'doseDetails.moodMany' : 'doseDetails.moodOne', { sources, mood: reading })}
     </span>
   );

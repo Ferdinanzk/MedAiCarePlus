@@ -136,6 +136,10 @@ async def transition_intake(u_id: int, intk_id: int, new_status: str, *, method:
             raise ValueError("awaiting_caregiver_confirmation")
         if previous == new_status:
             return {"intk_id": intk_id, "status": new_status, "changed": False}
+        why = {"taken": "by_hand_taken", "skipped": "by_hand_skipped"}.get(new_status, "by_hand_not_taken")
+        if previous not in dose_state.MOVES[why][0]:
+            # Only a skip of a taken dose: the camera or the robot recorded it after the page read its list.
+            raise ValueError("already_taken")
         units = None
         if new_status == "taken":
             # Only 'taken' records a pill, so only it is checked. Skipping (or resetting) a later dose stays allowed.
@@ -148,13 +152,13 @@ async def transition_intake(u_id: int, intk_id: int, new_status: str, *, method:
         elif previous == "taken":
             await return_stock(conn, row["med_id"], row["units_taken"])
         if new_status == "taken":
-            await dose_state.move(conn, u_id, [intk_id], "by_hand_taken", detection_method=method, units_taken=units)
+            await dose_state.move(conn, u_id, [intk_id], why, detection_method=method, units_taken=units)
         else:
-            await dose_state.move(conn, u_id, [intk_id], "by_hand_not_taken", to=new_status)
+            await dose_state.move(conn, u_id, [intk_id], why, to=new_status)
         if previous == "taken" and new_status != "taken":
             # A later manual correction must retire the evidence row. Without
             # this, /recent and the global undo endpoint can act on a stale
-            # monitored event after the dose has been skipped or reset.
+            # monitored event after the dose has been reset.
             await conn.execute(
                 "UPDATE monitor_event SET outcome='rejected', corrected_at=NOW() "
                 "WHERE u_id=$1 AND intk_id=$2 AND outcome='taken'",

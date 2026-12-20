@@ -781,6 +781,12 @@ class ConversationTurnPayload(BaseModel):
     text: str = Field(min_length=1, max_length=conversation.MAX_TEXT)
     metrics: dict[str, Any] | None = None   # how the robot heard this utterance; kept on the patient turn
 
+    @field_validator("text")
+    @classmethod
+    def _in_taiwans_characters(cls, value: str) -> str:
+        """The robot's recogniser writes Simplified (SenseVoice always, Whisper at times); family read these words."""
+        return conversation.traditional(value)
+
     @field_validator("metrics")
     @classmethod
     def _flat_metrics(cls, value: dict | None) -> dict | None:
@@ -928,7 +934,7 @@ async def conversation_start(payload: ConversationStartPayload, device: dict = D
     screen now, or wake.confirm's kept in the task, reachy_tasks.wake_risk) is answered with the help line (end and
     risk true) and family alerted, as a keyword turn is; other words are judged by the risk model in the background
     (_late_risk_check) and 小慈 asks for them again (live_session.REPEAT_LINES), since this chat's reply model never
-    heard them."""
+    heard them. 409 in a visit whose chat End conversation ended (live_session.LEASED_TASK_SQL): the robot rests."""
     await _checkin_consent(device)
     language = conversation.language_of(payload.language)
     conversation_id = str(uuid.uuid4())
@@ -936,6 +942,8 @@ async def conversation_start(payload: ConversationStartPayload, device: dict = D
     words = wake_risk = words_turn = None
     async with get_pool().acquire() as conn, conn.transaction():
         task = await _leased_task(conn, device, payload.task_id)
+        if payload.companion and not payload.watch and task.get("ended_on_web"):
+            raise HTTPException(409, "Conversation has ended")
         # The name: the memory 'name' entry (memory on), else the Reachy card's call name, else the registered name.
         name = await memory.call_name(conn, device["u_id"], memory_on)
         followup = await memory.pick_followup(conn, device["u_id"], memory.local_today()) if memory_on else None

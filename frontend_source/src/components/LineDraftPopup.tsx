@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { MessageCircle } from 'lucide-react';
 import { getFaceAuthHeaders } from '../lib/face-auth';
 import { useNow } from '../hooks/useNow';
 import {
   forgetWantedLineDraft, lineDraftRows, timeLeft, wantedLineDraft, type LineDraftRow,
 } from '../lib/line-drafts';
+import Button from './ui/Button';
+import Dialog from './ui/Dialog';
 
 const LATER_KEY = 'medcare.lineDraftLater';
 
@@ -55,47 +56,14 @@ export default function LineDraftPopup() {
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 z-[60] flex items-center justify-center p-4">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="line-draft-popup-title"
-        aria-describedby="line-draft-popup-body"
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') later();
-        }}
-        className="bg-white rounded-2xl w-full max-w-sm shadow-2xl p-5 space-y-4"
-      >
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-full bg-green-50 flex items-center justify-center shrink-0">
-            <MessageCircle className="w-5 h-5 text-green-600" />
-          </div>
-          <div className="space-y-1">
-            <h2 id="line-draft-popup-title" className="text-lg font-bold text-gray-900">
-              {t('linePopup.title', { count: row.count })}
-            </h2>
-            <p id="line-draft-popup-body" className="text-base text-gray-600">{t('linePopup.body')}</p>
-            {left && (
-              <p className="text-sm text-gray-500">{t('linePopup.timeLeft', left)}</p>
-            )}
-          </div>
-        </div>
-        <div className="flex gap-3">
-          <button
-            autoFocus
-            onClick={() => navigate(`/scan?line=${encodeURIComponent(row.id)}`)}
-            className="flex-1 py-3 bg-[#0057B8] text-white text-base rounded-xl font-medium hover:bg-[#003D82] active:scale-95 transition-all touch-target-large"
-          >
-            {t('linePopup.review')}
-          </button>
-          <button
-            onClick={later}
-            className="flex-1 py-3 bg-gray-100 text-gray-700 text-base rounded-xl font-medium hover:bg-gray-200 active:scale-95 transition-all touch-target-large"
-          >
-            {t('linePopup.later')}
-          </button>
-        </div>
-      </div>
-    </div>
+    <Dialog title={t('linePopup.title', { count: row.count })} icon="mark_chat_unread" onClose={later} buttons={(
+      <>
+        <Button onClick={later}>{t('linePopup.later')}</Button>
+        <Button look="filled" data-first onClick={() => navigate(`/scan?line=${encodeURIComponent(row.id)}`)}>{t('linePopup.review')}</Button>
+      </>
+    )}>
+      <p>{t('linePopup.body')}</p>
+      {left && <p className="mt-gutter-sm text-body-md">{t('linePopup.timeLeft', left)}</p>}
+    </Dialog>
   );
 }

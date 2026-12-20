@@ -196,6 +196,22 @@ test('a changed dose time', () => {
   assert.equal(sorted(current(), [inList({ schedule_time: SIX(['morning', 'night']) })])[0].kind, 'renew_check');
 });
 
+test('a bag in the morning is the morning the patient has set: a refill keeps breakfast at seven', () => {
+  const atSeven = inList({ schedule_time: { ...SIX(['noon', 'night']), custom_times: ['07:00'] } });
+  const result = current();
+  const [first] = sorted(result, [atSeven]);
+  assert.equal(sameWay(first, atSeven), 'same');
+  assert.equal(first.kind, 'renew');                              // only pills: nothing about the times is written
+  // Where something else differs, the confirmed renewal writes the patient's own time, not eight o'clock.
+  const [check] = sorted(result, [{ ...atSeven, units_per_dose: 2 }]);
+  assert.equal(check.kind, 'renew_check');
+  const sent = renewalPayload(check, result).schedule_time!;
+  assert.deepEqual([sent.morning, sent.noon, sent.night, sent.custom_times], [false, true, true, ['07:00']]);
+  // Another number of doses a day is still a change.
+  const twice = inList({ schedule_time: { ...SIX(['night']), custom_times: ['07:00'] } });
+  assert.equal(sorted(result, [twice])[0].kind, 'renew_check');
+});
+
 test('a strength on one side only', () => {
   const result = oneMedicine({ dosage: '500mg' });
   const [first] = sorted(result);

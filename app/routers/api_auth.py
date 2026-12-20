@@ -9,7 +9,7 @@ from app.services.session_tokens import SESSION_COOKIE, SESSION_MAX_AGE
 from app.dependencies import get_current_user, get_consented_user
 from app.routers.api_face import FrameUploadError, log_login, read_login_frames, run_login
 from app.services.face_recognition_service import FaceRecognitionService
-from app.services import consent_service
+from app.services import consent_service, face_vectors
 
 router = APIRouter(prefix="/api/auth", tags=["auth-api"])
 
@@ -297,11 +297,11 @@ async def _resolve_user_row(conn, user: dict):
     """Fetch the user row for either a face token (u_id) or Supabase token (sub)."""
     if "u_id" in user:
         return await conn.fetchrow(
-            'SELECT u_id, face_enrolled, onboarding_complete FROM "user" WHERE u_id=$1 AND user_active=TRUE',
+            'SELECT u_id, onboarding_complete FROM "user" WHERE u_id=$1 AND user_active=TRUE',
             user["u_id"],
         )
     return await conn.fetchrow(
-        'SELECT u_id, face_enrolled, onboarding_complete FROM "user" WHERE supabase_id=$1 AND user_active=TRUE',
+        'SELECT u_id, onboarding_complete FROM "user" WHERE supabase_id=$1 AND user_active=TRUE',
         user.get("sub"),
     )
 
@@ -313,11 +313,12 @@ async def onboarding_status(user: dict = Depends(get_current_user)):
     pool = get_pool()
     async with pool.acquire() as conn:
         row = await _resolve_user_row(conn, user)
-    if not row:
-        return {"onboarding_complete": False, "face_enrolled": False}
+        if not row:
+            return {"onboarding_complete": False, "face_enrolled": False}
+        face = await face_vectors.status(conn, row["u_id"])
     return {
         "onboarding_complete": bool(row["onboarding_complete"]),
-        "face_enrolled": bool(row["face_enrolled"]),
+        "face_enrolled": face["enrolled"],
     }
 
 

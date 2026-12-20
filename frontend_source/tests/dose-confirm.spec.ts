@@ -52,7 +52,7 @@ test('a dose waiting for family is answered Taken on the Dashboard', async ({ pa
   await seedSession(page);
   const posts = await mockApi(page, { status: 200, json: { resolution: 'confirmed', intk_ids: [81], refused: [],
     not_due: [], stock_empty: [] } });
-  await page.goto('/dashboard');
+  await page.goto('/today');
   await expect(page.getByText('小慈無法確認這次服藥，請確認是否已經吃了。')).toBeVisible();
   const taken = page.getByRole('button', { name: '已服用', exact: true });
   await expect(taken).toBeVisible();
@@ -66,7 +66,7 @@ test('a dose waiting for family is answered Taken on the Dashboard', async ({ pa
 test('an answer that came too late says so', async ({ page }) => {
   await seedSession(page);
   const posts = await mockApi(page, { status: 404, json: { detail: 'no_open_confirmation' } });
-  await page.goto('/dashboard');
+  await page.goto('/today');
   await page.getByRole('button', { name: '未服用', exact: true }).click();
   expect(posts).toEqual([{ answer: 'not_taken' }]);
   await expect(page.getByText('這個確認已經回覆過或已過期。')).toBeVisible();
@@ -77,7 +77,7 @@ test('desktop layout of the waiting dose', async ({ page }) => {
   await page.setViewportSize({ width: 1366, height: 900 });
   await seedSession(page);
   await mockApi(page, { status: 200, json: { resolution: 'confirmed', intk_ids: [81], refused: [], not_due: [], stock_empty: [] } });
-  await page.goto('/dashboard');
+  await page.goto('/today');
   await expect(page.getByRole('button', { name: '已服用', exact: true })).toBeVisible();
   await page.screenshot({ path: `${process.env.SHOT_DIR}/dose-confirm-desktop.png`, fullPage: true });
 });

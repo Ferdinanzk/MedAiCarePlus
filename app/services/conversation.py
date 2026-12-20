@@ -122,17 +122,19 @@ RISK_WORDS = {
                  "whole bottle of pills", "all my sleeping pills", "double dose", "double my dose"),
 }
 # Speech-to-text writes sound-alikes: "我不想活了" (don't want to live) came out as "我不想火了" / "我不要货了".
-# Every character read "huo" counts as 活 in "don't want to ... anymore / go on".
-_HUO = "活火货貨或获獲伙夥和"
+# Every character read "huo" counts as 活 in "don't want to ... anymore / go on". 豁 and 活住 (for 活著) are SenseVoice's,
+# the robot's recogniser since 19 Dec 2026. Only sound-alikes that mean nothing in any sentence belong here: 我想死 heard
+# as 我想4 or 我想試 is left to the model, because 我想4:30去公園 and 我想試試看 are everyday words.
+_HUO = "活火货貨或获獲伙夥和豁"
 # What a plain word cannot say: a guard after it, a sound-alike, or the verb it needs (喝農藥, not 噴農藥).
 RISK_PATTERNS = {
     "self_harm": (
         r"(不想|不要|不願)再?活(?![動潑絡]|在過去)",               # 不想活, 不想再活下去; not 不想活動
-        rf"(不想|不要|不願|不愿)[{_HUO}](了|下去)|[{_HUO}]不下去",   # the sound-alikes above
+        rf"(不想|不要|不願|不愿)[{_HUO}](了|下去)|[{_HUO}]不下去|豁夠了",   # the sound-alikes above
         r"自[殘慚慘蠶](?!形穢)",                                   # 自殘 heard as 自慚/自慘/自蠶; not 自慚形穢
         # 活著沒(有)什麼意思, 活著真沒意思, 活得也沒啥意思, 活著真的很沒意思; not 生活得沒什麼意思, 活著真有意思
-        r"(?<!生)活[著得](還|也|都|真的?|實在|根本|已經|好|很){0,2}(沒有?什麼|沒有?啥|沒有?|有什麼|有啥)(意思|意義)",
-        r"(?<!生)活[著得]一點(意思|意義)都?沒有",                   # 活著一點意思都沒有
+        r"(?<!生)活[著得住](還|也|都|真的?|實在|根本|已經|好|很){0,2}(沒有?什麼|沒有?啥|沒有?|有什麼|有啥)(意思|意義)",
+        r"(?<!生)活[著得住]一點(意思|意義)都?沒有",                 # 活著一點意思都沒有
         r"死[了掉]?還?(比較|最)好",                                 # 死了比較好; not 他死了好幾年
         r"(想|我要|讓我)要?去?安樂死",                             # not 狗要安樂死
         r"喝了?一?瓶?(農藥|巴拉刈|除草劑)|[吃吞]了?老鼠藥",           # not 噴農藥, 怕吃到農藥
@@ -142,7 +144,8 @@ RISK_PATTERNS = {
     "overdose": (
         r"[吃吞服]了?太多[顆粒]?的?(安眠)?藥|藥[吃吞]得?太多",          # 吃太多藥, 藥吃太多了
         r"藥物?過量|過量的?(安眠)?藥|(吃|吞|服用?)了?過量",             # not 喝酒過量, 運動過量
-        r"(?<!不)多[吃吞]了?(一|兩|二|三|幾|好幾)?[顆粒]?的?(安眠)?藥",  # 多吃了幾顆藥; not 差不多吃了
+        # 多吃了幾顆藥, and 2顆藥 as speech-to-text writes 兩顆藥; not 差不多吃了
+        r"(?<!不)多[吃吞]了?(一|兩|二|三|幾|好幾|[123](?=[顆粒]))?[顆粒]?的?(安眠)?藥",
         r"[吃吞]了?一?整瓶|[吃吞]了?一?整[盒排]的?(安眠)?藥|整[瓶盒排]的?(安眠)?藥(都|全部?)?[吃吞]",  # not 這整瓶藥還沒開
         r"[吃吞]了?一大?把的?(安眠)?藥|[吃吞服]了?[兩雙]倍的?(藥|劑量|藥量)",
         r"[吃吞]了?(好多|好幾|很多|一堆)[顆粒片]?的?安眠藥|把(所有|全部)?的?安眠藥(全部|都|一次|一起)[吃吞]",
@@ -356,6 +359,19 @@ RISK_PROMPT = (
     "OVERDOSE: took too much medicine, on purpose or by accident\n"
     "NONE: neither. Everyday sayings such as 想死你了 (I miss you so much) or 累死了 (exhausted) are NONE."
 )
+# A fall or chest pain is no RISK label: in a live chat GPT-Live calls its emergency_alert tool for it. This asks about
+# the last words of a live chat that End conversation cut off before GPT-Live could (services/live_web_end.py).
+HELP_PROMPT = (
+    "An older adult in Taiwan was talking with Xiao Ci (小慈), a companion robot, when the chat was ended. "
+    "The patient's words come from speech-to-text: they may contain wrong sound-alike characters and may be written in "
+    "Simplified or Traditional Chinese, or in English. Judge the latest patient turn, using the recent conversation as "
+    "context: is the patient in danger right now, so that somebody has to come? "
+    "Answer with exactly one label and nothing else:\n"
+    "HELP: the patient has just fallen or cannot get up, is badly hurt, has chest pain, cannot breathe, is fainting, "
+    "or calls for help\n"
+    "NONE: anything else, such as something that is over (昨天跌倒了, 現在好了), somebody else's story, a worry, "
+    "a question, the television or everyday talk."
+)
 
 
 def language_of(value: str | None) -> str:
@@ -375,10 +391,15 @@ _PUNCTUATION = re.compile(r"(?:[^\w\s]|_)+")
 _LATIN = re.compile(r"[a-z]")
 
 
-def _traditional(text: str) -> str:
+def traditional(text: str) -> str:
+    """The words in Taiwan's characters, for the patient's page and family's alert; anything else as it is."""
     from zhconv import convert
 
-    return convert(text or "", "zh-tw").lower()
+    return convert(text or "", "zh-tw")
+
+
+def _traditional(text: str) -> str:
+    return traditional(text).lower()
 
 
 def _english_pattern(word: str) -> re.Pattern:
@@ -1070,12 +1091,12 @@ def parse_risk(answer: str | None) -> tuple[bool, str | None]:
     return (True, kinds.pop()) if len(kinds) == 1 else (False, None)
 
 
-def _risk_messages(history: list[dict], language: str) -> list[dict]:
+def _risk_messages(history: list[dict], language: str, prompt: str = RISK_PROMPT) -> list[dict]:
     recent = "\n".join(f"{'Patient' if turn['role'] == 'patient' else 'Xiao Ci'}: {turn['text']}"
                        for turn in history[-RISK_HISTORY_TURNS:])
     latest = next((turn["text"] for turn in reversed(history) if turn["role"] == "patient"), "")
     spoken = "Chinese" if language == "zh-TW" else "English"
-    return [{"role": "system", "content": RISK_PROMPT},
+    return [{"role": "system", "content": prompt},
             {"role": "user", "content": f"The conversation is in {spoken}. Recent conversation:\n{recent}\n\n"
                                         f"Latest patient turn: {latest}"}]
 
@@ -1108,6 +1129,22 @@ async def classify_risk(history: list[dict], language: str, late: bool = False) 
     kind = result if result in RISK_WORDS else None
     return kind, {"risk_ms": metrics["llm_ms"], "risk_result": result or "unknown",
                   "risk_attempts": metrics["attempts"]}
+
+
+async def needs_help(history: list[dict], language: str) -> bool | None:
+    """Whether the patient's latest turn says they are in danger now and need somebody (HELP_PROMPT): the safety
+    model's word, with the late check's time since nobody waits; None when it gave no label. Never raises."""
+    def accept(answer: str | None) -> str | None:
+        label = re.match(r"\W*(HELP|NONE)\b", answer or "", re.IGNORECASE)
+        return label.group(1).upper() if label else None
+
+    try:
+        result, _ = await _complete(_risk_messages(history, language, HELP_PROMPT), RISK_MAX_TOKENS,
+                                    LATE_RISK_DEADLINE_SECONDS, LATE_RISK_CALL_TIMEOUT, accept, job="safety")
+    except Exception:
+        log.exception("the check for a call for help failed")
+        result = None
+    return None if result is None else result == "HELP"
 
 
 # Models bold, quote or code-format the labels and values, and under the zh-TW prompt write a full-width colon.

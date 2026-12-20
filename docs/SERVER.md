@@ -26,6 +26,21 @@ them: `git pull` in the server's folder, then
 set `MEDCARE_TAG=<that run's full commit id>` in `.env`, then `docker compose up -d --wait app`. Other commits have no
 image, or one that failed its tests. To follow `latest` again: remove the line, then
 `docker compose pull app && docker compose up -d --wait app`.
+The versions before ArcFace (until 19 Dec 2026) know only the faces that were registered with them, and those after it only
+the ones registered since: each has its own table, and neither touches the other's.
+
+## The face model is not in the image
+
+The image is public and the licence of ArcFace's file does not let us pass it on (non-commercial research only,
+`models/face_recognition/arcface/SOURCE.md`). So the app gets it itself, from InsightFace's own release: after its start
+it downloads 289 MB, checks the one file it needs (174 MB) and recognises people from then on, without a restart. It keeps
+the file in the volume `medclips` (`/var/medcare/clips/arcface/`), so later updates do not download it again.
+
+Until the file is there the app runs but **recognises nobody**: no face login, no medicine visit with the robot, no Intake
+page. The log says so (`docker compose logs app | grep "faces:"`), and so does `/health` (`"face_recognition": false`).
+When a download fails it tries again after 1, 2, 4 and so on up to 60 minutes. By hand, from a computer that has the file:
+`docker compose exec app mkdir -p /var/medcare/clips/arcface`,
+`docker compose cp w600k_r50.onnx app:/var/medcare/clips/arcface/`, then `docker compose restart app`, not during a visit.
 
 ## When something breaks
 
@@ -95,6 +110,8 @@ Do not let Portainer deploy this project from git: on a change it removes and do
   `scripts/line-tunnel.ps1` and `scripts/medcare-boot.ps1` there would move the webhook away from this server.
 - A free LINE plan sends about 200 messages a month, counted per person. When they are used up, **every alert fails
   without a notice**, safety alerts too. Look at the LINE card in Settings every week.
+- The web app shows the QR code of the bot named by `LINE_BOT` in `.github/workflows/deploy.yml`. A new bot: that one name,
+  and its picture as `frontend_source/public/line-bot-qr-<name>.png`.
 - "Sent" only means that LINE accepted a message. Somebody who has not added the bot never gets it, and LINE still says yes.
 
 ## The move from the old server

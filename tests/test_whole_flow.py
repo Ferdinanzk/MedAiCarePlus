@@ -1,4 +1,4 @@
-"""One robot/server acceptance test, six stories. Run scripts/whole-flow-test.sh.
+"""One robot/server acceptance test, seven stories and a few shorter ones. Run scripts/whole-flow-test.sh.
 
 The camera and audio are fake; authentication, routes, leases, dose decisions,
 family answers and notification outbox writes use the two real applications.
@@ -37,7 +37,9 @@ os.environ.update(REACHY_DEMO_MODE="1", LIVE_VOICE_TEST="1", LIVE_TOOLS="1", FAM
                   LINE_CHANNEL_SECRET="", OPENAI_API_KEY="", OPENROUTER_API_KEY="", GEMINI_API_KEY="")
 
 import asyncpg
+import cv2
 import httpx
+import numpy as np
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from itsdangerous import URLSafeTimedSerializer
@@ -73,6 +75,8 @@ class WholeFlow:
         self.clock.monotonic = lambda: self.clock.t + time.monotonic() - self.real_origin
         self.last_heartbeat = self.clock.monotonic()
         self.patient_visible = False
+        self.audience = 0       # so many people stand in view instead of the patient (look_at_the_audience) ...
+        self.look_alikes = ()   # ... and these of them match the patient's face
         self.clock.wall = lambda: datetime.now(timezone.utc)
 
     async def __aenter__(self):
@@ -285,8 +289,34 @@ class WholeFlow:
         self.stream.latest_at = self.clock.monotonic()
         self.stream.frame_seq = state.last_frame_seq
 
+    async def look_at_the_audience(self):
+        """One real face check of the camera session; only the models are replaced. The first three people stand near
+        enough for the landmark model too."""
+        registry = monitor_service.registry
+        state = registry.sessions[self.stream.attached["session_id"]]
+        people = [{"label": state.face_label if i in self.look_alikes else "Unknown", "distance": 0.2,
+                   "box": [5 + 94 * (i % 5), 10 + 120 * (i // 5), 80 - 2 * i, 80 - 2 * i]} for i in range(self.audience)]
+        faces = [{"box": [x / 480, y / 360, w / 480, h / 360], "points": [[x / 480, y / 360]] * 9}
+                 for x, y, w, h in (face["box"] for face in people[:3])]
+
+        def identify_faces(frame, choose):
+            return {"faces": [people[i] for i in choose([face["box"] for face in people])], "error": None,
+                    "boxes": [face["box"] for face in people]}
+
+        self.patch.setattr(FaceRecognitionService, "get_instance",
+                           lambda: SimpleNamespace(identify_faces=identify_faces))
+        seq = state.last_frame_seq + 1
+        state.verified_at -= 0.5   # a check is due twice a second; the fake clock runs ahead of the server's
+        await registry.landmarks(state, {"frame_seq": seq, "timestamp": self.clock.monotonic(), "width": 480,
+                                         "height": 360, "faces": faces, "poses": [], "hands": []})
+        frame = cv2.imencode(".jpg", np.zeros((360, 480, 3), dtype=np.uint8))[1].tobytes()
+        self.stream.latest = await registry.vision(state, seq, frame, None)
+        self.stream.latest_at, self.stream.frame_seq = self.clock.monotonic(), seq
+
     async def tick(self):
-        if self.stream.attached:
+        if self.stream.attached and self.audience:
+            await self.look_at_the_audience()
+        elif self.stream.attached:
             self.see(self.patient_visible)
         if self.slot and not self.slot.done:
             await asyncio.wait_for(self.slot.tick(), 15)
@@ -483,6 +513,31 @@ async def patient_is_absent_then_calls_xiaoci(flow):
                      "藥物：Acetal\n阿美回來後說「小慈」，就可以繼續這次服藥。"], texts
 
 
+async def audience_is_asked_to_step_back_and_the_patient_is_found(flow):
+    """19 Dec 2026: at the presentation of 18 Dec 小慈 searched a full room in silence. Two of these ten people match
+    the patient's face, the last one far down the row: nobody is found, and the line is said all the same. Then a
+    crowd steps in front of the patient during the watch."""
+    await flow.medicine_time()
+    flow.audience, flow.look_alikes = 10, (0, 9)
+    await flow.wait(8)
+    assert flow.slot.state == "SEARCHING"
+    await flow.check(status="pending", lines=["dose_search", "too_many_people"])   # once, and the search goes on
+    flow.audience = 0
+    await flow.find_patient()
+    await flow.wait(4)   # the first crowd has been gone for 3 s: the line may be said once more
+    flow.audience, flow.look_alikes = 8, ()
+    await flow.wait(9)
+    assert flow.slot.state == "WATCHING"
+    lines = ["dose_search", "too_many_people", *flow.opening[1:], "too_many_people"]
+    await flow.check(status="pending", lines=lines)
+    flow.audience = 0
+    flow.see()
+    await flow.wait(1)
+    await flow.pill_seen()
+    await flow.check(status="pending_confirmation", lines=[*lines, "intake_mid"],
+                     messages=[("med_reminder", "U-patient"), ("dose_confirm", "U-family")])
+
+
 async def skipped_doses_are_never_praised(flow):
     await flow.medicine_time()  # Already leased: exercise the robot's real refresh after a dashboard change.
     await flow.request("PATCH", f"/api/medications/intake/{flow.dose}", json={"status": "skipped"})
@@ -490,6 +545,17 @@ async def skipped_doses_are_never_praised(flow):
     await flow.until("SLEEP")
     assert "already_taken" not in flow.heard
     await flow.check(status="skipped", lines=["dose_search"], messages=[("med_reminder", "U-patient")])
+
+
+async def late_skip_never_undoes_a_recorded_dose(flow):
+    await patient_takes_the_medicine(flow)
+    before = await flow.snapshot()
+    # A dashboard that still shows the dose as open
+    answer = await flow.browser.patch(f"/api/medications/intake/{flow.dose}", json={"status": "skipped"})
+    assert (answer.status_code, answer.json()) == (409, {"detail": "already_taken"})
+    assert await flow.snapshot() == before
+    async with flow.pool.acquire() as conn:
+        assert await conn.fetchval("SELECT pills_remaining FROM medication WHERE med_id = $1", flow.med) == 29
 
 
 async def overdue_dose_is_protected_only_while_the_visit_runs(flow):
@@ -519,7 +585,9 @@ async def overdue_dose_is_protected_only_while_the_visit_runs(flow):
     family_answers_not_taken_after_a_long_wait,
     patient_refuses_twice,
     patient_is_absent_then_calls_xiaoci,
+    audience_is_asked_to_step_back_and_the_patient_is_found,
     skipped_doses_are_never_praised,
+    late_skip_never_undoes_a_recorded_dose,
     overdue_dose_is_protected_only_while_the_visit_runs,
 ], ids=lambda story: story.__name__)
 def test_whole_medicine_flow(monkeypatch, tmp_path, story):
@@ -754,6 +822,56 @@ def test_patient_talks_during_the_pill_watch_and_gets_a_short_reply(monkeypatch,
                     "SELECT end_reason FROM conversation WHERE conversation_id = $1", chat["conversation_id"])
             assert ended == "finished"
             await flow.check(status="taken")
+
+    asyncio.run(scenario())
+
+
+def test_end_conversation_ends_the_talk_and_never_the_medicine_visit(monkeypatch, tmp_path):
+    """The web page's End conversation (19 Dec 2026) in the middle of a medicine visit: the talk during the pill watch
+    ends and the watch goes on; a dose waiting for family's answer is not touched; and the chat after the dose is over for
+    the robot at the patient's next words, and no other chat opens in that visit."""
+    from medcare_reachy.bridge.app_client import SessionLost
+
+    async def scenario():
+        async with WholeFlow(monkeypatch, tmp_path, wake=True) as flow:   # check-in consent
+            async def running():
+                return (await flow.request("GET", "/api/reachy/status"))["chat_id"]
+
+            async def press(chat):
+                return (await flow.browser.post("/api/reachy/checkin/end", json={"conversation_id": chat})).json()
+
+            await flow.medicine_time()
+            await flow.find_patient()
+            flow.voice.watch_words = "今天的藥好苦喔"
+            await flow.tick()
+            await flow.wait(3)
+            talk = await running()
+            assert await press(talk) == {"ended": True, "live": False}
+            assert await press(talk) == {"detail": "no_chat_running"} and await running() is None
+            flow.voice.watch_words = "有沒有糖果"   # the robot learns of it here, and talks no more in this watch
+            await flow.tick()
+            await flow.wait(3)
+            assert flow.slot.state == "WATCHING" and flow.slot.status == "in_progress"
+            await flow.check(status="pending", lines=flow.opening)
+
+            await flow.pill_seen()                     # family is asked
+            assert await press(talk) == {"detail": "no_chat_running"}
+            await flow.check(status="pending_confirmation")
+            await flow.family_says("taken")
+            await flow.until("CHECKIN")
+            await flow.tick()
+            chat = await running()
+            assert chat is not None and chat != talk
+            assert await press(chat) == {"ended": True, "live": False}
+            with pytest.raises(SessionLost):
+                await flow.client.conversation_start(flow.slot.task_id, "zh-TW", companion=True)
+            flow.voice.utterances.append(("小慈你還在嗎", {}))
+            await flow.until("SLEEP")
+            assert flow.heard[-1] == "wind_down"
+            data = await flow.check(status="taken")
+            outcomes = json.loads(next(task["detail"] for task in data["tasks"]
+                                       if str(task["task_id"]) == flow.slot.task_id))["outcomes"]
+            assert str(flow.dose) in outcomes and outcomes["checkin"] == "stopped"   # nothing lost
 
     asyncio.run(scenario())
 

@@ -1,5 +1,7 @@
 # Face vectors instead of face photos
 
+> **Changed on 19 Dec 2026:** the model is now ArcFace (512 numbers) and its vectors are in the table `arcface_vector`; everybody registers again. The steps below are the same, with that table in place of `face_vector` and 2048 bytes in place of 1024. What changed and why: "Face vectors" in `CLAUDE.md` and `models/face_recognition/arcface/SOURCE.md`.
+
 Built 8 Nov 2026 (the last commit landed just after midnight, 9 Nov), branch `version-4-competition`. Commits, oldest first: `2e74d47` (the table and a gallery built from it), `133f73e` (each label from the owning account), `4f44c79` (three vectors in the database, no photos), `67a052e` (the duplicate check reads the stored vectors first), `e39d858` (deletion by cascade, export summary), `fcd07a2` (one-time conversion, docs), `9ab2260` and `7f16f2b` (conversion skip rules), `e96ecf6` (HANDOFF measurement), `6cffa83` (the conversion refuses a face already under another account, safer reloads, deploy notes).
 
 ## What it does

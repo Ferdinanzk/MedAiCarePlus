@@ -57,7 +57,8 @@ def test_every_line_has_its_words_in_both_languages():
         "wake_greeting", "reminder", "searching", "waiting_for_patient", "waiting_for_tablet", "say_when_done",
         "med_prompt_generic", "already_taken", "confirm_with_caregiver", "help", "thanks", "ack", "thinking_1",
         "thinking_2", "thinking_3", "family_no_answer", "retry_limit", "intake_low", "intake_mid", "intake_high",
-        "wake_ack", "medicine_invitation", "medicine_not_found", "refuse_encourage", "opening", "reminder_lead", "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call")
+        "wake_ack", "medicine_invitation", "medicine_not_found", "refuse_encourage", "opening", "reminder_lead", "not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check", "meal_not_yet", "demo_patient_call",
+        "too_many_people")
 
 
 MANIFEST = Path(__file__).resolve().parents[2] / "medcare-reachy-bridge" / "medcare_reachy" / "bridge" / "clips" / \
@@ -131,7 +132,7 @@ def test_the_dose_lines_carry_the_call_name_or_none():
     assert voice_lines.line_text("family_taken", "en", None) == (
         "Your family confirmed you've taken your medicine. Well done! You're getting healthier every day!")
     assert set(voice_lines.DOSE_LINES) == {"not_patient", "dose_search", "family_not_taken", "family_taken", "meal_check",
-                                           "meal_not_yet", "demo_patient_call"}
+                                           "meal_not_yet", "demo_patient_call", "too_many_people"}
     assert set(voice_lines.DOSE_LINES) < set(voice_lines.PATIENT_LINES)
 
 
@@ -681,14 +682,31 @@ def test_a_render_ahead_that_fails_is_logged_and_never_raises(voice, caplog, mon
     ("en", None, "You're not the person I'm looking for. Please ask them to come in front of me to take their medicine."),
 ])
 def test_not_patient_words_and_dose_consent(voice, language, name, expected):
+    _patient_line_words_and_dose_consent(voice, "not_patient", language, name, expected)
+
+
+@pytest.mark.parametrize("language,name,expected", [
+    ("zh-TW", "王奶奶", "不好意思，人太多了，我看不清楚王奶奶。請其他人往後站一點，請王奶奶到我面前來吃藥。"),
+    ("zh-TW", None, "不好意思，人太多了，我看不清楚。請其他人往後站一點，請要吃藥的人到我面前來。"),
+    ("en", "Aisha", "Excuse me, there are too many people and I can't see Aisha clearly. Everyone else, please step "
+                    "back a little. Aisha, please come in front of me to take your medicine."),
+    ("en", None, "Excuse me, there are too many people and I can't see clearly. Please step back a little, and let "
+                 "the person who takes this medicine come in front of me."),
+])
+def test_too_many_people_words_and_dose_consent(voice, language, name, expected):
+    """The robot's own copy of the words (bridge/session.py _search_text) is the same, so it knows their echo."""
+    _patient_line_words_and_dose_consent(voice, "too_many_people", language, name, expected)
+
+
+def _patient_line_words_and_dose_consent(voice, line_id, language, name, expected):
     voice.name = name
     voice.consent = {"core": CHECKIN["core"], "robot_camera": CHECKIN["robot_camera"]}
-    assert voice_lines.line_text("not_patient", language, name) == expected
-    assert "not_patient" in voice_lines.DOSE_LINES
-    assert asyncio.run(voice_lines.line(7, "not_patient", language)) is not None
+    assert voice_lines.line_text(line_id, language, name) == expected
+    assert line_id in voice_lines.DOSE_LINES
+    assert asyncio.run(voice_lines.line(7, line_id, language)) is not None
     assert voice.renders[-1][0] == expected
     voice.consent = {"core": CHECKIN["core"]}
-    assert asyncio.run(voice_lines.locate(7, "not_patient", language)) is None
+    assert asyncio.run(voice_lines.locate(7, line_id, language)) is None
 
 
 def test_not_patient_clip_route_uses_patient_line_and_etag(env, voice):

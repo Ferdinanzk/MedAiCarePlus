@@ -1,24 +1,27 @@
-import { clockTime } from '../lib/doses';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2 } from 'lucide-react';
 import DoseEmotionChip from './DoseEmotionChip';
 import DoseMoodLine from './DoseMoodLine';
+import Button from './ui/Button';
+import Icon from './ui/Icon';
+import Notice from './ui/Notice';
 import { fetchDoseDetails, minutesFromSchedule, type DoseDetails, type FamilyAnswer } from '../lib/dose-details';
+import { clockTime } from '../lib/doses';
 
 const PHASES = ['before', 'during', 'after'] as const;
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="sm:grid sm:grid-cols-[11rem_1fr] sm:gap-3">
-      <dt className="text-sm text-gray-500">{label}</dt>
-      <dd className="text-base text-gray-900">{children}</dd>
+    <div>
+      <dt className="font-label text-label-md text-on-surface-variant">{label}</dt>
+      <dd className="font-body text-body-lg text-on-surface">{children}</dd>
     </div>
   );
 }
 
-/** A taken dose in plain sentences: when, how it was recorded, the AI's estimate, family's answers, the mood and the
- * video. Loads GET /api/history/intakes/{id} when opened (Dashboard and History "Taken" rows). */
+/** A taken dose, or one that waits for family, in plain sentences: when, how it was recorded, the AI's estimate,
+ * family's answers, the mood and the video. Loads GET /api/history/intakes/{id} when opened (the Today page and the
+ * Record). */
 export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
   const { t, i18n } = useTranslation();
   const zh = i18n.language.startsWith('zh');
@@ -36,18 +39,16 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
 
   if (failed) {
     return (
-      <p role="alert" className="text-sm text-red-700">
-        {t('doseDetails.failed')}{' '}
-        <button onClick={() => { setFailed(false); setAttempt((n) => n + 1); }} className="font-medium underline">
-          {t('doseDetails.retry')}
-        </button>
-      </p>
+      <Notice role="alert" icon="error" tone="error"
+        action={<Button look="link" icon="refresh" onClick={() => { setFailed(false); setAttempt((n) => n + 1); }}>{t('doseDetails.retry')}</Button>}>
+        {t('doseDetails.failed')}
+      </Notice>
     );
   }
   if (!details) {
     return (
-      <p role="status" className="flex items-center gap-2 text-sm text-gray-500">
-        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> {t('doseDetails.loading')}
+      <p role="status" className="flex items-center gap-gutter-sm font-body text-body-md text-on-surface-variant">
+        <Icon name="progress_activity" className="animate-spin text-title-lg text-primary" />{t('doseDetails.loading')}
       </p>
     );
   }
@@ -72,7 +73,7 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
   const emotion = details.emotion;
 
   return (
-    <dl className="space-y-3">
+    <dl className="flex flex-col gap-gutter-md [overflow-wrap:anywhere]">
       {details.taken_at && (
         <Row label={t('doseDetails.when')}>
           {t('doseDetails.takenAt', { time: clockTime(details.taken_at) })}{timing ? ` · ${timing}` : ''}
@@ -84,16 +85,16 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
       {recorded && (
         <Row label={t('doseDetails.aiEstimate')}>
           <span>{zh ? recorded.ai_zh : recorded.ai_en}</span>
-          {notes.map((note) => <span key={note} className="block text-sm text-amber-800">{note}</span>)}
+          {notes.map((note) => <span key={note} className="block text-body-md text-on-secondary-container">{note}</span>)}
           {recorded.scored && (
-            <span className="block text-sm text-gray-500">{zh ? recorded.footnote_zh : recorded.footnote_en}</span>
+            <span className="block text-body-md text-on-surface-variant">{zh ? recorded.footnote_zh : recorded.footnote_en}</span>
           )}
         </Row>
       )}
       {details.label_check && (
         <Row label={t('doseDetails.labelCheck')}>{zh ? details.label_check.zh : details.label_check.en}</Row>
       )}
-      {amount !== null && (
+      {amount !== null && details.status === 'taken' && (
         <Row label={t('doseDetails.amount')}>
           {t('doseDetails.amountTaken', { count: amount })}
           {details.pills_remaining !== null ? ` · ${t('doseDetails.left', { count: details.pills_remaining })}` : ''}
@@ -101,11 +102,11 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
       )}
       {details.family.length > 0 && (
         <Row label={t('doseDetails.family')}>
-          <ul className="space-y-1">
+          <ul className="flex flex-col gap-gutter-xs">
             {details.family.map((row) => (
               <li key={row.asked_at}>
                 {t('doseDetails.asked', { time: clockTime(row.asked_at), reason: t(`doseDetails.reason.${row.reason}`) })}
-                <span className="block text-gray-700">{answer(row)}</span>
+                <span className="block">{answer(row)}</span>
               </li>
             ))}
           </ul>
@@ -114,7 +115,7 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
       {(emotion?.dominant || emotion?.mood) && (
         <Row label={t('doseDetails.mood')}>
           {emotion.dominant && (
-            <span className="flex flex-wrap gap-1.5">
+            <span className="flex flex-wrap gap-gutter-xs">
               <DoseEmotionChip dominant={emotion.dominant} score={emotion.score} occluded={emotion.mostly_occluded}
                 uncertain={emotion.uncertain} notTaken={emotion.not_taken} />
               {emotion.phases && PHASES.map((phase) => {
@@ -127,11 +128,12 @@ export default function TakenDoseDetails({ intakeId }: { intakeId: number }) {
             </span>
           )}
           <DoseMoodLine mood={emotion.mood} />
+          <span className="mt-gutter-xs block text-body-md text-on-surface-variant">{t('doseEmotion.disclaimer')}</span>
         </Row>
       )}
       {details.videos.length > 0 && (
         <Row label={t('doseDetails.video')}>
-          <ul className="space-y-1">
+          <ul className="flex flex-col gap-gutter-xs">
             {details.videos.map((video) => (
               <li key={video.created_at}>
                 {clockTime(video.created_at)} · {!video.sent ? t('doseDetails.videoNotSent')

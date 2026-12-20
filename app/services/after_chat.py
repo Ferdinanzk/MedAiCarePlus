@@ -44,6 +44,7 @@ NOT_SUPPRESSED_SQL = "NOT COALESCE((metrics->'live'->>'suppressed')::boolean, FA
 _running: set[str] = set()   # one process serves both ports and the scheduler (app.serve)
 _risk_checks: dict[str, set] = {}   # conversation id -> its late risk checks still running (api_device)
 _turns: dict[str, set] = {}   # conversation id -> its robot turns still being answered (api_device.conversation_turn)
+_reading: dict[str, asyncio.Task] = {}   # conversation id -> its last words are still being read (track_reading)
 # The longest post-chat work waits for those turns: the reply's deadline and the risk check's (they run side by side,
 # after the wait for the opening's dose status), plus a margin
 TURN_WAIT_SECONDS = config.LLM_DEADLINE_SECONDS + conversation.RISK_DEADLINE_SECONDS + 10
@@ -60,6 +61,13 @@ def track_risk_check(conversation_id: str, task: asyncio.Task) -> None:
             del _risk_checks[conversation_id]
 
     task.add_done_callback(finished)
+
+
+def track_reading(conversation_id: str, task: asyncio.Task) -> None:
+    """The last words of a chat ended on the web page are being read (live_web_end): the summary waits for them, however
+    long that takes. The chat stays pending meanwhile, so after a restart the sweep does its post-chat work."""
+    _reading[conversation_id] = task
+    task.add_done_callback(lambda done: _reading.pop(conversation_id, None))
 
 
 @contextlib.contextmanager
@@ -114,6 +122,8 @@ async def process(conversation_id: str, u_id: int) -> str | None:
         return None
     _running.add(conversation_id)   # before the wait, so the sweep can't start it twice meanwhile
     try:
+        if (reading := _reading.get(conversation_id)) is not None:   # it registers the risk checks of what it reads
+            await asyncio.wait({reading})
         await _wait_for_turns(conversation_id)   # first: a turn registers its late risk check before it answers
         await _wait_for_risk_checks(conversation_id)
         return await _process(conversation_id, u_id)

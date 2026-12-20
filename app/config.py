@@ -16,8 +16,12 @@ FACE_REC_BASE = Path(os.getenv(
 FACE_GALLERY_DIR  = FACE_REC_BASE / "face_gallery"
 INTEL_MODELS_DIR  = FACE_REC_BASE / "intel"
 FACE_DET_MODEL    = INTEL_MODELS_DIR / "face-detection-adas-0001" / "FP32" / "face-detection-adas-0001.xml"
-FACE_REID_MODEL   = INTEL_MODELS_DIR / "face-reidentification-retail-0095" / "FP32" / "face-reidentification-retail-0095.xml"
 LANDMARKS_MODEL   = INTEL_MODELS_DIR / "landmarks-regression-retail-0009" / "FP32" / "landmarks-regression-retail-0009.xml"
+# Whose face it is (services/arcface.py; models/face_recognition/arcface/SOURCE.md): downloaded, never in git.
+ARCFACE_MODEL_PATH = Path(os.getenv(
+    "ARCFACE_MODEL_PATH",
+    str(FACE_REC_BASE / "arcface" / "w600k_r50.onnx")
+))
 
 EMOTION_MODEL_PATH = Path(os.getenv(
     "EMOTION_MODEL_PATH",
@@ -98,10 +102,6 @@ FACE_LOGIN_FRAMES      = max(1, int(os.getenv("FACE_LOGIN_FRAMES", "5")))
 FACE_LOGIN_MIN_MATCHES = min(FACE_LOGIN_FRAMES, max(1, int(os.getenv("FACE_LOGIN_MIN_MATCHES", "3"))))
 # Lower-cased and trimmed; services.face_login.blocks_liveness / liveness_mode_problem say what a value means.
 FACE_LIVENESS_MODE     = os.getenv("FACE_LIVENESS_MODE", "log").strip().lower()
-# Demo booth, 9 Dec 2026 (the owner's choice): a robot camera session verifies the patient on any match, however many
-# faces are in view (monitor_service.vision: no 4-face limit, the closest of several patient matches, the check-in's
-# size rule instead of the MediaPipe gate). Off by default; on only through .env for the demo.
-ROBOT_CROWD_MATCH      = os.getenv("ROBOT_CROWD_MATCH", "").strip().lower() in ("1", "true", "yes")
 # Passive liveness model (services/liveness_service.py): MiniFASNetV2 of Silent-Face-Anti-Spoofing, models/liveness/
 # SOURCE.md. Its score is the probability the face is real. The source publishes no probability threshold: it calls a
 # face real when "real" is the most likely of its 3 classes (argmax). 0.5 is the lowest threshold that always means
@@ -155,6 +155,10 @@ DOSE_VIDEO_DIR  = Path(os.getenv("DOSE_VIDEO_DIR", "/tmp/medcare_dose_videos"))
 # Spoken medication prompts for the robot (services/med_clips.py): one WAV per medicine, position and language,
 # rendered once with OpenAI's speech API through the live voice connection and kept here.
 MED_CLIP_DIR    = Path(os.getenv("MED_CLIP_DIR", "/tmp/medcare_med_clips"))
+# An image without the ArcFace file (the public one GitHub builds: its licence does not let us pass it on): the server
+# gets the file itself (app/serve.py) and keeps it on the clips' volume, where the next image finds it.
+if not os.getenv("ARCFACE_MODEL_PATH") and not ARCFACE_MODEL_PATH.is_file():
+    ARCFACE_MODEL_PATH = MED_CLIP_DIR / "arcface" / ARCFACE_MODEL_PATH.name
 
 # ── Deployment mode, legal notice, consent (Phase 1) ─────────────────────────
 APP_ENV = os.getenv("APP_ENV", "dev").strip().lower()          # "dev" | "prod"

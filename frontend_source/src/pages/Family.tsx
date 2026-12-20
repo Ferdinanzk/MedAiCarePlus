@@ -1,541 +1,283 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
-import { getFaceAuthHeaders } from '../lib/face-auth';
-import { notifyApi } from '../lib/notify-api';
-import { LINE_BOT_QR } from '../lib/line-bot';
+import { useSearchParams } from 'react-router-dom';
 import DoseVideoCard from '../components/DoseVideoCard';
-import {
-  Users,
-  Plus,
-  Trash2,
-  Edit3,
-  Bell,
-  BellOff,
-  CheckCircle2,
-  XCircle,
-  Loader2,
-  Copy,
-  X,
-  User,
-  Settings,
-  Send,
-} from 'lucide-react';
+import FamilyConnect from '../components/FamilyConnect';
+import FamilyPerson from '../components/FamilyPerson';
+import Badge from '../components/ui/Badge';
+import Button from '../components/ui/Button';
+import Card from '../components/ui/Card';
+import { PageTitle } from '../components/ui/Heading';
+import Notice from '../components/ui/Notice';
+import Row from '../components/ui/Row';
+import { Empty, Failed, Loading } from '../components/ui/States';
+import { useQuestion } from '../components/ui/useQuestion';
+import { useStillHere } from '../hooks/useStillHere';
+import { getFaceAuthHeaders, getFaceSession } from '../lib/face-auth';
+import { goneIsDone } from '../lib/gone';
+import { formOf, NEW_PERSON, type FamilyContact, type FamilyForm, type Step, type SwitchedOff } from '../lib/family';
+import { notifyApi } from '../lib/notify-api';
 
-interface GlobalNotifySettings {
-  notify_family_on_missed: boolean;
-  notify_family_on_bad_mood: boolean;
-  notify_family_on_taken: boolean;
+/** Who is being added or connected. Kept in the page's memory, so a reload goes back to the list. */
+interface Flow {
+  /** null until the person is added. */
+  id: number | null;
+  /** Somebody already in the list has only the two LINE steps. */
+  isNew: boolean;
+  form: FamilyForm;
+  code: string;
 }
 
-interface FamilyContact {
-  id: number;
-  name: string;
-  relationship: string;
-  phone: string | null;
-  line_id: string | null;
-  verified: boolean;
-  verification_code: string | null;
-  notify_missed: boolean;
-  notify_emotion: boolean;
-  notify_weekly: boolean;
-  notify_taken: boolean;
-  share_summary: boolean;
-}
+const send = (path: string, method: string, body?: unknown) => fetch(`/api/family/contacts${path}`, {
+  method,
+  headers: { ...getFaceAuthHeaders(), 'Content-Type': 'application/json' },
+  body: body === undefined ? undefined : JSON.stringify(body),
+}).catch(() => null);
 
-function getAuthHeaders(): Record<string, string> {
-  return getFaceAuthHeaders();
-}
-
-function getInitials(name: string): string {
-  return name
-    .split(' ')
-    .map((n) => n[0])
-    .join('')
-    .toUpperCase()
-    .slice(0, 2);
-}
-
-function getAvatarColor(name: string): string {
-  const colors = [
-    'bg-blue-100 text-blue-600',
-    'bg-green-100 text-green-600',
-    'bg-purple-100 text-purple-600',
-    'bg-orange-100 text-orange-600',
-    'bg-pink-100 text-pink-600',
-    'bg-teal-100 text-teal-600',
-  ];
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) {
-    hash = name.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  return colors[Math.abs(hash) % colors.length];
-}
-
+/** Who gets a message about the patient, and is their LINE connected? The list first; one person's settings, and the
+ *  way to connect a LINE, each have a screen of their own (?person=, ?step=, so the phone's back key goes one back). */
 export default function Family() {
   const { t } = useTranslation();
-  const navigate = useNavigate();
-  const [contacts, setContacts] = useState<FamilyContact[]>([]);
-  const [globalSettings, setGlobalSettings] = useState<GlobalNotifySettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [showForm, setShowForm] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [generatingCode, setGeneratingCode] = useState<number | null>(null);
-  const [testingId, setTestingId] = useState<number | null>(null);
-  const [testFeedback, setTestFeedback] = useState<{ id: number; ok: boolean } | null>(null);
-  const [verificationCode, setVerificationCode] = useState<string | null>(null);
-  const [codeContactName, setCodeContactName] = useState('');
+  const [params, setParams] = useSearchParams();
+  const [contacts, setContacts] = useState<FamilyContact[] | null>(null);
+  const [unread, setUnread] = useState(false);
+  const [off, setOff] = useState<SwitchedOff>({});
+  const [flow, setFlow] = useState<Flow | null>(null);
+  const [connectingId, setConnectingId] = useState<number | null>(null);
+  const [failedId, setFailedId] = useState<number | null>(null);
+  /** Said on the list, also when the answer came after the person had left that screen. */
+  const [notice, setNotice] = useState<{ text: string; failed?: boolean } | null>(null);
+  const asked = useRef(0);
+  const removing = useQuestion<number>();
 
-  const [modalCode, setModalCode] = useState<string | null>(null);
-
-  const [form, setForm] = useState({
-    name: '',
-    relationship: 'family',
-    notify_missed: true,
-    notify_emotion: true,
-    notify_weekly: false,
-    notify_taken: true,
-    share_summary: false,
-  });
-
-  useEffect(() => {
-    fetchContacts();
-    fetchGlobalSettings();
+  /** The people as the server has them now; null when they cannot be read. The list shows only the newest answer. */
+  const fetchContacts = useCallback(async (): Promise<FamilyContact[] | null> => {
+    const request = ++asked.current;
+    const response = await fetch('/api/family/contacts', { headers: getFaceAuthHeaders() }).catch(() => null);
+    const rows = response?.ok ? await response.json().catch(() => null) as FamilyContact[] | null : null;
+    if (request === asked.current) {
+      setUnread(rows === null);
+      if (rows) setContacts(rows);
+    }
+    return rows;
   }, []);
 
-  const fetchContacts = async () => {
-    setLoading(true);
-    const headers = getAuthHeaders();
-    const resp = await fetch('/api/family/contacts', { headers }).catch(() => null);
-    if (resp?.ok) {
-      const data = await resp.json();
-      setContacts(data as FamilyContact[]);
-    }
-    setLoading(false);
-  };
-
-  const fetchGlobalSettings = async () => {
-    const headers = getAuthHeaders();
-    const resp = await fetch('/api/notify/settings', { headers }).catch(() => null);
-    if (resp?.ok) {
-      const data = await resp.json();
-      setGlobalSettings({
-        notify_family_on_missed: !!data.notify_family_on_missed,
-        notify_family_on_bad_mood: !!data.notify_family_on_bad_mood,
-        notify_family_on_taken: !!data.notify_family_on_taken,
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void fetchContacts(); }, 0);
+    fetch('/api/notify/settings', { headers: getFaceAuthHeaders() }).then(async response => {
+      if (!response.ok) return;
+      const settings = await response.json();
+      setOff({
+        notify_missed: !settings.notify_family_on_missed,
+        notify_emotion: !settings.notify_family_on_bad_mood,
+        notify_taken: !settings.notify_family_on_taken,
       });
+    }).catch(() => undefined);
+    return () => window.clearTimeout(timer);
+  }, [fetchContacts]);
+
+  // A step that no longer fits (a reload, or back after the person was added) shows the list. "Done" also needs the
+  // server's word that this very person is connected.
+  const wanted = params.get('step') as Step | null;
+  const fits = wanted === 'who' || wanted === 'name' ? flow?.id === null
+    : wanted === 'done' ? !!contacts?.some(contact => contact.id === flow?.id && contact.verified) : flow?.id != null;
+  const step = flow && wanted && fits ? wanted : null;
+  const person = step ? undefined : contacts?.find(contact => String(contact.id) === params.get('person'));
+  const view = step ? `${step} ${flow?.id}` : person ? `person ${person.id}` : 'list';
+  useEffect(() => { window.scrollTo(0, 0); }, [view]);
+  // The list then says so in its address too. Not at once: a new step's person is there a moment before the step itself
+  useEffect(() => {
+    if (!wanted || step) return;
+    const timer = window.setTimeout(() => setParams({}, { replace: true }), 300);
+    return () => window.clearTimeout(timer);
+  }, [wanted, step, setParams]);
+  const stillHere = useStillHere(view);
+
+  const showList = () => setParams({}, { replace: true });
+
+  const startAdding = () => {
+    setNotice(null);
+    setFlow({ id: null, isNew: true, form: NEW_PERSON, code: '' });
+    setParams({ step: 'who' });
+  };
+
+  const generateCodeForContact = async (contactId: number, form: FamilyForm): Promise<boolean> => {
+    const here = stillHere();
+    const { code } = await notifyApi.generateCode(contactId).catch(() => ({ code: undefined }));
+    setFailedId(code ? null : contactId);
+    if (!code) return false;
+    void fetchContacts();
+    if (!here()) return true;
+    setFlow({ id: contactId, isNew: false, form, code });
+    setParams({ step: 'friend' });
+    return true;
+  };
+
+  const connect = async (contact: FamilyContact) => {
+    setNotice(null);
+    setConnectingId(contact.id);
+    await generateCodeForContact(contact.id, formOf(contact));
+    setConnectingId(null);
+  };
+
+  const create = async (form: FamilyForm): Promise<boolean> => {
+    if (!getFaceAuthHeaders().Authorization) return false;
+    const here = stillHere();
+    const response = await send('', 'POST', form);
+    if (!response?.ok) {
+      if (!here()) setNotice({ text: t('family.addFailedFor', { name: form.name }), failed: true });
+      return false;
     }
+    const { id, name, code } = await response.json();
+    void fetchContacts();
+    if (!here()) return true;
+    if (!code) { showList(); return true; }
+    setFlow({ id, isNew: true, form: { ...form, name }, code });
+    setParams({ step: 'friend' }, { replace: true });   // back never adds the same person twice
+    return true;
   };
 
-  const missedOffGlobal = !!globalSettings && !globalSettings.notify_family_on_missed;
-  const moodOffGlobal = !!globalSettings && !globalSettings.notify_family_on_bad_mood;
-  const takenOffGlobal = !!globalSettings && !globalSettings.notify_family_on_taken;
-
-  const resetForm = () => {
-    setForm({ name: '', relationship: 'family', notify_missed: true, notify_emotion: true, notify_weekly: false, notify_taken: true, share_summary: false });
-    setEditingId(null);
-    setModalCode(null);
-    setShowForm(false);
+  const changed = async (text: string, here: () => boolean) => {
+    await fetchContacts();
+    setNotice({ text });
+    if (here()) showList();
   };
 
-  const handleEdit = (c: FamilyContact) => {
-    setForm({
-      name: c.name,
-      relationship: c.relationship || 'family',
-      notify_missed: c.notify_missed,
-      notify_emotion: c.notify_emotion,
-      notify_weekly: c.notify_weekly,
-      notify_taken: c.notify_taken,
-      share_summary: !!c.share_summary,
-    });
-    setEditingId(c.id);
-    setShowForm(true);
-  };
-
-  const handleDelete = async (id: number) => {
-    if (!confirm(t('common.delete') + '?')) return;
-    const headers = getAuthHeaders();
-    await fetch(`/api/family/contacts/${id}`, { method: 'DELETE', headers });
-    fetchContacts();
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    const headers = getAuthHeaders();
-    if (!headers.Authorization) { setSaving(false); return; }
-
-    const payload = { ...form };
-
-    if (editingId) {
-      await fetch(`/api/family/contacts/${editingId}`, {
-        method: 'PATCH',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      resetForm();
-      fetchContacts();
-    } else {
-      const resp = await fetch('/api/family/contacts', {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.code) {
-          setModalCode(data.code);
-          setVerificationCode(data.code);
-          setCodeContactName(data.name);
-        } else {
-          resetForm();
-        }
-      }
-      fetchContacts();
+  /** A change of one person, then back to the list; `done` and `failed` say how it went there, with the name. */
+  const change = async (request: Promise<Response | null>, name: string, done: string, failed: string): Promise<boolean> => {
+    const here = stillHere();
+    const response = await request;
+    if (!response?.ok) {
+      if (!here()) setNotice({ text: t(failed, { name }), failed: true });
+      return false;
     }
-    setSaving(false);
+    await changed(t(done, { name }), here);
+    return true;
   };
 
-  const generateCodeForContact = async (contactId: number, contactName: string) => {
-    setGeneratingCode(contactId);
-    try {
-      const result = await notifyApi.generateCode(contactId);
-      if (result.code) {
-        setVerificationCode(result.code);
-        setCodeContactName(contactName);
-      }
-    } catch (e) {
-      console.error('Failed to generate code:', e);
-    }
-    setGeneratingCode(null);
-    fetchContacts();
+  const remove = async ({ id, name }: FamilyContact) => {
+    const here = stillHere();
+    const answer = await removing.send(async () => !!goneIsDone(await send(`/${id}`, 'DELETE'))?.ok);
+    if (answer === 'done') await changed(t('family.removed', { name }), here);
+    if (answer === 'failed' && !here()) setNotice({ text: t('family.removeFailedFor', { name }), failed: true });
   };
 
-  const sendTestNotification = async (contactId: number) => {
-    setTestingId(contactId);
-    setTestFeedback(null);
-    const headers = getAuthHeaders();
-    let ok = false;
-    try {
-      const resp = await fetch(`/api/family/contacts/${contactId}/test`, {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-      });
-      ok = resp.ok;
-    } catch {
-      ok = false;
-    }
-    setTestingId(null);
-    setTestFeedback({ id: contactId, ok });
-    setTimeout(() => setTestFeedback((f) => (f && f.id === contactId ? null : f)), 4000);
+  /** Whether the code has arrived; null: it could not be asked. Only the person on the screen can become connected. */
+  const check = async (id: number): Promise<boolean | null> => {
+    const here = stillHere();
+    const rows = await fetchContacts();
+    if (!rows) return null;
+    const arrived = rows.some(contact => contact.id === id && contact.verified);
+    if (arrived && here()) setParams({ step: 'done' });
+    return arrived;
   };
 
-  const copyCode = () => {
-    if (verificationCode) navigator.clipboard.writeText(verificationCode);
-  };
-
-  if (loading) {
+  if (flow && step) {
     return (
-      <div className="flex flex-col items-center justify-center h-64 gap-3">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#0057B8]"></div>
-        <span className="text-gray-500 text-base">{t('common.loading')}</span>
+      <div className={`mx-auto max-w-xl ${step === 'friend' ? 'lg:max-w-4xl' : ''}`}>
+        <FamilyConnect key={view} step={step} isNew={flow.isNew} form={flow.form} code={flow.code} off={off}
+          onForm={form => setFlow({ ...flow, form })}
+          onWho={relationship => {
+            setFlow({ ...flow, form: { ...flow.form, relationship, name: relationship === 'user' ? getFaceSession()?.name ?? '' : '' } });
+            setParams({ step: 'name' });
+          }}
+          onCreate={() => create(flow.form)}
+          onStep={next => setParams({ step: next })}
+          onCheck={() => check(flow.id!)}
+          onClose={() => { setFlow(null); showList(); }} />
       </div>
     );
   }
 
-  return (
-    <div className="space-y-6 relative">
-      <div className="flex items-center justify-between">
-        <h2 className="text-2xl font-bold text-gray-900">{t('family.title')}</h2>
+  /** Whether this person's LINE gets messages, in words. */
+  const state = (contact: FamilyContact) => {
+    if (!contact.verified) return <Badge tone="look" icon="link_off">{t('family.notConnected')}</Badge>;
+    return contact.notify_missed || contact.notify_taken || contact.notify_emotion || contact.notify_weekly
+      ? <Badge tone="fine" icon="check_circle">{t('family.connected')}</Badge>
+      : <Badge tone="quiet" icon="notifications_off">{t('family.connectedSilent')}</Badge>;
+  };
+
+  if (person) {
+    return (
+      <div className="mx-auto flex max-w-2xl flex-col gap-gutter-md">
+        <PageTitle badge={state(person)}>{person.name}</PageTitle>
+        <FamilyPerson key={person.id} contact={person} off={off}
+          onSave={form => change(send(`/${person.id}`, 'PATCH', form), form.name, 'family.saved', 'family.saveFailedFor')}
+          removing={removing} onRemove={() => void remove(person)}
+          onTest={async () => !!(await send(`/${person.id}/test`, 'POST'))?.ok}
+          onConnect={() => generateCodeForContact(person.id, formOf(person))} />
       </div>
+    );
+  }
 
-      {/* Family notification context */}
-      {missedOffGlobal || moodOffGlobal ? (
-        <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex items-start gap-3">
-          <BellOff className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-          <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium text-amber-800">{t('family.someAlertsOff')}</p>
-            <ul className="mt-1 space-y-0.5">
-              {missedOffGlobal && <li className="text-xs text-amber-700">• {t('family.missedAlertsOffGlobal')}</li>}
-              {moodOffGlobal && <li className="text-xs text-amber-700">• {t('family.moodAlertsOffGlobal')}</li>}
-            </ul>
-            <button
-              onClick={() => navigate('/settings')}
-              className="mt-2 inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 hover:text-amber-900"
-            >
-              <Settings className="w-3.5 h-3.5" /> {t('family.goToSettings')}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 flex items-start gap-3">
-          <Bell className="w-5 h-5 text-[#0057B8] shrink-0 mt-0.5" />
-          <p className="flex-1 text-sm text-gray-600">{t('family.familyReceivesHint')}</p>
-        </div>
-      )}
-
-      <DoseVideoCard />
-
-      {/* Add Member Form Modal */}
-      {showForm && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-sm px-4 pb-4">
-          <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl max-h-[90vh] flex flex-col border border-gray-100">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
-              <div className="flex items-center gap-2">
-                <User className="w-5 h-5 text-[#0057B8]" />
-                <h3 className="font-semibold text-gray-900">{editingId ? t('family.editContact') : t('family.addContact')}</h3>
-              </div>
-              <button onClick={resetForm} className="p-1.5 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            {modalCode ? (
-              <div className="p-5 space-y-4 text-center">
-                <p className="text-sm text-gray-600">Ask <strong>{codeContactName}</strong> to scan this QR code to add the LINE bot:</p>
-                <img
-                  src={LINE_BOT_QR}
-                  alt="LINE Bot QR Code"
-                  className="w-44 h-44 mx-auto rounded-xl border border-gray-200 shadow-sm object-contain"
-                />
-                <p className="text-sm text-gray-600">Then have them send this verification code to the bot:</p>
-                <div className="bg-gray-50 border-2 border-[#0057B8] rounded-2xl p-4">
-                  <p className="text-3xl font-bold text-[#0057B8] tracking-[0.3em]">{modalCode}</p>
+  const switchedOff = (['notify_missed', 'notify_emotion'] as const).filter(kind => off[kind]);
+  let help = '';
+  let people: ReactNode;
+  if (!contacts) {
+    people = unread ? <Failed title={t('family.unread')} onRetry={() => { setUnread(false); void fetchContacts(); }} /> : <Loading />;
+  } else if (contacts.length === 0) {
+    people = (
+      <Empty icon="family_restroom" title={t('family.empty')} action={<Button look="filled" icon="person_add" onClick={startAdding}>{t('family.add')}</Button>}>
+        {t('family.emptyHelp')}
+      </Empty>
+    );
+  } else {
+    // Who is not connected yet comes first, with the way to connect; the page's one filled button is the first one's
+    const waiting = contacts.filter(contact => !contact.verified);
+    const connected = contacts.filter(contact => contact.verified);
+    help = [connected.length > 0 ? t('family.connectedCount', { count: connected.length }) : '',
+      waiting.length > 0 ? t('family.waitingCount', { count: waiting.length }) : ''].filter(Boolean).join(t('family.and')) + t('family.stop');
+    const settings = (contact: FamilyContact) => { setNotice(null); setParams({ person: String(contact.id) }); };
+    const role = (contact: FamilyContact) => t(contact.relationship === 'user' ? 'family.roleUser' : 'family.roleFamily');
+    people = (
+      <>
+        {(waiting.length > 0 || switchedOff.length === 0) && (
+          <Notice icon="info">{switchedOff.length === 0 && t('family.receives')} {waiting.length > 0 && t('family.waitingHelp')}</Notice>
+        )}
+        {switchedOff.length > 0 && (
+          <Notice icon="notifications_off" tone="look" action={<Button look="link" to="/settings/reminders" end="chevron_right">{t('family.goToSettings')}</Button>}>
+            {t('family.someOff', { kinds: switchedOff.map(kind => t(`family.kind.${kind}.title`)).join(t('family.lookalike.comma')) })}
+          </Notice>
+        )}
+        <div className="grid grid-cols-1 items-start gap-gutter-md empty:hidden lg:grid-cols-2">
+          {waiting.map((contact, index) => (
+            <Card key={contact.id} as="article" edge={index === 0 ? 'now' : 'none'} raised={index === 0} className="min-w-0">
+              <div className="flex flex-col items-start gap-gutter-sm">
+                <div className="min-w-0 max-w-full">
+                  <h2 className="font-title text-title-lg text-on-surface [overflow-wrap:anywhere]">{contact.name}</h2>
+                  <p className="font-body text-body-md text-on-surface-variant">{role(contact)}</p>
                 </div>
-                <p className="text-xs text-gray-400">Their LINE will be linked automatically when the code is received.</p>
-                <div className="flex gap-3 pt-2">
-                  <button
-                    onClick={() => { navigator.clipboard.writeText(modalCode); }}
-                    className="flex-1 py-3 rounded-xl bg-gray-100 text-gray-700 text-sm font-medium hover:bg-gray-200 flex items-center justify-center gap-2"
-                  >
-                    <Copy className="w-4 h-4" /> Copy Code
-                  </button>
-                  <button
-                    onClick={resetForm}
-                    className="flex-1 py-3 rounded-xl bg-[#0057B8] text-white text-sm font-semibold hover:bg-[#003D82] flex items-center justify-center gap-2"
-                  >
-                    Done
-                  </button>
-                </div>
+                {state(contact)}
               </div>
-            ) : (
-            <form onSubmit={handleSubmit} className="overflow-y-auto flex-1 p-5 space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1.5">{t('register.name')}</label>
-                <input
-                  type="text"
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  className="w-full px-4 py-3 rounded-xl bg-gray-50 border border-gray-200 text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#0057B8]/30 focus:border-[#0057B8] transition-all"
-                  required
-                />
+              {failedId === contact.id && <Notice role="alert" icon="error" tone="error">{t('family.codeFailed')}</Notice>}
+              <div className="flex flex-col gap-gutter-sm">
+                <Button look={index === 0 ? 'filled' : 'strong'} icon="link" busy={connectingId === contact.id} disabled={connectingId !== null}
+                  onClick={() => void connect(contact)} aria-label={`${t('family.connect')}: ${contact.name}`}>{t('family.connect')}</Button>
+                <Button end="chevron_right" onClick={() => settings(contact)} aria-label={`${t('family.open')}: ${contact.name}`}>{t('family.open')}</Button>
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1.5">{t('family.relationship')}</label>
-                <select
-                  value={form.relationship}
-                  onChange={(e) => setForm({ ...form, relationship: e.target.value })}
-                  className="w-full px-4 py-3 rounded-xl bg-gray-50 border border-gray-200 text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#0057B8]/30 focus:border-[#0057B8] transition-all"
-                >
-                  <option value="family">{t('family.roleFamily')}</option>
-                  <option value="user">{t('family.roleUser')}</option>
-                </select>
-              </div>
-              <div className="space-y-2">
-                <p className="text-sm font-medium text-gray-700">{t('family.notifications')}</p>
-                {[
-                  { key: 'notify_missed' as const, label: t('family.notifyMissed'), offGlobal: missedOffGlobal, hint: t('family.missedAlertsOffGlobal') },
-                  { key: 'notify_taken' as const, label: t('family.notifyTaken'), offGlobal: takenOffGlobal, hint: t('family.takenAlertsOffGlobal') },
-                  { key: 'notify_emotion' as const, label: t('family.notifyEmotion'), offGlobal: moodOffGlobal, hint: t('family.moodAlertsOffGlobal') },
-                  { key: 'notify_weekly' as const, label: t('family.notifyWeekly'), offGlobal: false, hint: '' },
-                  { key: 'share_summary' as const, label: t('family.shareSummary'), offGlobal: false, hint: '' },
-                ].map((item) => (
-                  <div key={item.key}>
-                    <label className={`flex items-center gap-2 ${item.offGlobal ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}>
-                      <input
-                        type="checkbox"
-                        checked={form[item.key]}
-                        disabled={item.offGlobal}
-                        onChange={(e) => setForm({ ...form, [item.key]: e.target.checked })}
-                        className="w-4 h-4 text-[#0057B8] rounded border-gray-300 focus:ring-[#0057B8] disabled:opacity-50"
-                      />
-                      <span className="text-sm text-gray-600">{item.label}</span>
-                      {item.offGlobal && (
-                        <span className="text-2xs px-1.5 py-0.5 bg-amber-50 border border-amber-200 text-amber-700 rounded-full">
-                          {t('family.offInSettings')}
-                        </span>
-                      )}
-                    </label>
-                    {item.offGlobal && <p className="text-2xs text-amber-600 ml-6 mt-0.5">{item.hint}</p>}
-                  </div>
-                ))}
-              </div>
-              <div className="flex gap-3 pt-2">
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="flex-1 py-4 rounded-xl bg-[#0057B8] text-white text-base font-semibold hover:bg-[#003D82] active:scale-95 transition-all disabled:opacity-50 flex items-center justify-center gap-2 touch-target-large"
-                >
-                  {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : t('common.save')}
-                </button>
-                <button
-                  type="button"
-                  onClick={resetForm}
-                  className="flex-1 py-4 bg-gray-100 text-gray-700 text-base rounded-xl font-medium hover:bg-gray-200 active:scale-95 transition-all touch-target-large"
-                >
-                  {t('common.cancel')}
-                </button>
-              </div>
-            </form>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Verification Code */}
-      {verificationCode && (
-        <div className="bg-white rounded-2xl border border-gray-100 shadow-sm hover:shadow-md transition-all duration-300 hover:border-gray-200 p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="font-semibold text-gray-900">{t('family.verificationCode')}</h3>
-            <button onClick={() => setVerificationCode(null)} className="text-sm text-gray-400 hover:text-gray-600 transition-colors">
-              {t('common.close')}
-            </button>
-          </div>
-
-          {/* LINE Bot QR Code */}
-          <div className="flex flex-col items-center gap-2 py-2">
-            <img
-              src={LINE_BOT_QR}
-              alt="LINE Bot QR Code"
-              className="w-48 h-48 object-contain rounded-xl border border-gray-200 shadow-sm"
-            />
-            <p className="text-base text-gray-600 text-center font-medium">
-              Scan to add LINE bot, then send the code below.
-            </p>
-          </div>
-
-          <p className="text-base text-gray-500">{t('family.codeHelp')} ({codeContactName})</p>
-          <div className="flex items-center gap-3">
-            <div className="flex-1 rounded-xl px-4 py-3 border border-gray-200 text-center bg-gray-50">
-              <span className="text-2xl font-bold text-[#0057B8] tracking-widest">{verificationCode}</span>
-            </div>
-            <button onClick={copyCode} className="p-3 rounded-xl bg-[#0057B8] text-white hover:bg-[#003D82] transition-colors shadow-sm" title="Copy">
-              <Copy className="w-5 h-5" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {contacts.length === 0 ? (
-        <div className="flex flex-col items-center py-12 text-center">
-          <Users className="w-16 h-16 text-gray-200 mb-4" />
-          <h3 className="text-xl font-semibold text-gray-900 mb-2">{t('family.title')}</h3>
-          <p className="text-base text-gray-500 mb-6 max-w-xs">{t('family.noContacts')}</p>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          {contacts.map((c) => (
-            <div key={c.id} className="bg-white rounded-2xl border border-gray-100 shadow-sm hover:shadow-md transition-all duration-300 hover:border-gray-200 p-5">
-              <div className="flex items-start gap-3">
-                <div className={`w-12 h-12 rounded-full flex items-center justify-center shrink-0 text-sm font-bold ${getAvatarColor(c.name)}`}>
-                  {getInitials(c.name)}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <p className="font-semibold text-gray-900 text-base">{c.name}</p>
-                    <span className="text-2xs px-2 py-0.5 bg-gray-100 text-gray-600 rounded-full">{c.relationship === 'user' ? t('family.roleUser') : t('family.roleFamily')}</span>
-                  </div>
-                  <div className="flex items-center gap-2 mt-1">
-                    {c.verified ? (
-                      <span className="text-2xs px-2 py-0.5 bg-green-50 border border-green-200 text-green-600 rounded-full flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" />{t('family.verified')}
-                      </span>
-                    ) : (
-                      <span className="text-2xs px-2 py-0.5 bg-gray-50 border border-gray-200 text-gray-500 rounded-full flex items-center gap-1">
-                        <XCircle className="w-3 h-3" />{t('family.notVerified')}
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-2 space-y-1">
-                    {c.line_id && <p className="text-sm text-gray-500">LINE: {c.line_id}</p>}
-                  </div>
-                  <div className="flex items-center gap-2 mt-2">
-                    {c.notify_missed && (
-                      <span title={missedOffGlobal ? t('family.missedAlertsOffGlobal') : t('family.notifyMissed')} className="flex">
-                        <Bell className={`w-3.5 h-3.5 ${missedOffGlobal ? 'text-gray-300' : 'text-[#0057B8]'}`} />
-                      </span>
-                    )}
-                    {c.notify_taken && (
-                      <span title={takenOffGlobal ? t('family.takenAlertsOffGlobal') : t('family.notifyTaken')} className="flex">
-                        <Bell className={`w-3.5 h-3.5 ${takenOffGlobal ? 'text-gray-300' : 'text-green-600'}`} />
-                      </span>
-                    )}
-                    {c.notify_emotion && (
-                      <span title={moodOffGlobal ? t('family.moodAlertsOffGlobal') : t('family.notifyEmotion')} className="flex">
-                        <Bell className={`w-3.5 h-3.5 ${moodOffGlobal ? 'text-gray-300' : 'text-amber-500'}`} />
-                      </span>
-                    )}
-                    {c.notify_weekly && (
-                      <span title={t('family.notifyWeekly')} className="flex">
-                        <Bell className="w-3.5 h-3.5 text-green-500" />
-                      </span>
-                    )}
-                    {!c.notify_missed && !c.notify_taken && !c.notify_emotion && !c.notify_weekly && (
-                      <span className="flex items-center gap-1 text-sm text-gray-400">
-                        <BellOff className="w-3.5 h-3.5" /> {t('family.noNotifications')}
-                      </span>
-                    )}
-                  </div>
-                  {!c.verified && (
-                    <button
-                      onClick={() => generateCodeForContact(c.id, c.name)}
-                      disabled={generatingCode === c.id}
-                      className="mt-3 text-sm px-3 py-2 bg-blue-50 border border-blue-200 text-[#0057B8] rounded-lg hover:bg-blue-100 transition-colors disabled:opacity-50 flex items-center gap-1 touch-target"
-                    >
-                      {generatingCode === c.id ? <Loader2 className="w-3 h-3 animate-spin" /> : t('family.generateCode')}
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-1 mt-3 pt-3 border-t border-gray-50">
-                {c.verified && c.line_id && (
-                  <div className="flex items-center gap-2 mr-auto">
-                    <button
-                      onClick={() => sendTestNotification(c.id)}
-                      disabled={testingId === c.id}
-                      className="text-sm px-3 py-2 bg-blue-50 border border-blue-200 text-[#0057B8] rounded-lg hover:bg-blue-100 transition-colors disabled:opacity-50 flex items-center gap-1.5 touch-target"
-                    >
-                      {testingId === c.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                      {t('family.sendTest')}
-                    </button>
-                    {testFeedback && testFeedback.id === c.id && (
-                      <span className={`text-xs font-medium flex items-center gap-1 ${testFeedback.ok ? 'text-green-600' : 'text-red-500'}`}>
-                        {testFeedback.ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
-                        {testFeedback.ok ? t('family.testSent') : t('family.testFailed')}
-                      </span>
-                    )}
-                  </div>
-                )}
-                <button onClick={() => handleEdit(c)} className="p-2 text-gray-400 hover:text-[#0057B8] hover:bg-blue-50 rounded-lg transition-colors">
-                  <Edit3 className="w-4 h-4" />
-                </button>
-                <button onClick={() => handleDelete(c.id)} className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors">
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+            </Card>
           ))}
         </div>
-      )}
+        <div className="flex flex-col gap-gutter-sm empty:hidden">
+          {connected.map(contact => (
+            <Row key={contact.id} icon="person" title={contact.name} badge={state(contact)} onClick={() => settings(contact)}>
+              {role(contact)} · {t('family.open')}
+            </Row>
+          ))}
+        </div>
+        <Button look="strong" icon="person_add" onClick={startAdding}>{t('family.add')}</Button>
+      </>
+    );
+  }
 
-      {/* FAB - Add Contact */}
-      <button
-        onClick={() => { resetForm(); setShowForm(true); }}
-        className="fixed right-4 bottom-24 sm:bottom-6 w-14 h-14 bg-[#0057B8] text-white rounded-full shadow-fab hover:bg-[#003D82] active:scale-95 transition-all flex items-center justify-center z-40"
-        aria-label={t('family.addContact')}
-      >
-        <Plus className="w-6 h-6" />
-      </button>
+  return (
+    <div className="flex flex-col gap-gutter-md">
+      <PageTitle help={help}>{t('family.title')}</PageTitle>
+      {notice && (
+        <Notice role={notice.failed ? 'alert' : 'status'} icon={notice.failed ? 'error' : 'check_circle'} tone={notice.failed ? 'error' : 'fine'}>{notice.text}</Notice>
+      )}
+      {people}
+      <DoseVideoCard />
     </div>
   );
 }

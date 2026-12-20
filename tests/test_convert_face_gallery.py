@@ -1,4 +1,4 @@
-"""Face vectors (8 Nov 2026): the one-time conversion of the old face photos into face_vector rows.
+"""Face vectors (8 Nov 2026): the one-time conversion of the old face photos into arcface_vector rows.
 
 The real FacesDatabase reads the folder; the models are fakes whose descriptor depends on the photo's pixels, so no
 OpenVINO model is loaded.
@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from app.services import face_recognition_service as frs
+from app.services.arcface import VECTOR_SIZE
 from app.services.face_recognition_service import FaceRecognitionService
 
 
@@ -33,7 +34,7 @@ def convert_module():
 
 
 def _vec(seed: int) -> np.ndarray:
-    return np.random.default_rng(seed).standard_normal(256).astype(np.float32)
+    return np.random.default_rng(seed).standard_normal(VECTOR_SIZE).astype(np.float32)
 
 
 class _FakeLandmarks:
@@ -92,7 +93,7 @@ class _Transaction:
 
 
 class _Conn:
-    """"user" rows {u_id: (face_label, active)}, face_vector rows (vector_id, u_id, face_label, vector, source),
+    """"user" rows {u_id: (face_label, active)}, arcface_vector rows (vector_id, u_id, its account's label, vector, source),
     the 'account' deletion_ledger rows (object_id, deleted_at) and each account's created_at (OLD_ACCOUNT when not
     given)."""
 
@@ -130,11 +131,12 @@ class _Conn:
 
     async def execute(self, sql, *args):
         if sql.startswith("LOCK TABLE"):
-            assert sql == "LOCK TABLE face_vector IN SHARE ROW EXCLUSIVE MODE" and self.in_transaction
+            assert sql == "LOCK TABLE arcface_vector IN SHARE ROW EXCLUSIVE MODE" and self.in_transaction
             self.locked = True
             return
-        assert sql.startswith("INSERT INTO face_vector") and "'photo'" in sql
-        u_id, label, vector = args
+        assert sql.startswith("INSERT INTO arcface_vector") and "'photo'" in sql
+        u_id, vector = args
+        label = self.users[u_id][0]
         if self.tamper:
             vector = _vec(999).astype("<f4").tobytes()
         self.vectors.append((len(self.vectors) + 1, u_id, label, vector, "photo"))
@@ -169,7 +171,7 @@ def test_conversion_writes_one_row_per_photo(convert_module, tmp_path):
         by_user.setdefault(u_id, []).append(vector)
     assert sorted(v[0] for v in by_user[1]) == sorted([_vec(11)[0], _vec(12)[0]])
     assert np.array_equal(by_user[2][0], _vec(13))
-    assert all(len(vector) == 1024 for *_, vector, _ in conn.vectors)
+    assert all(len(vector) == 2048 for *_, vector, _ in conn.vectors)
     assert conn.commits == 1 and conn.rollbacks == 0
 
 
@@ -310,7 +312,7 @@ def test_two_folder_labels_with_the_same_face_are_both_checked(convert_module, t
 
 
 def test_the_face_check_uses_logins_threshold(convert_module, tmp_path, monkeypatch):
-    # distance <= FACE_MATCH_THRESHOLD is a match, as login's FaceIdentifier.postprocess: a vector exactly at the
+    # distance <= FACE_MATCH_THRESHOLD is a match, as login's ArcFace.postprocess: a vector exactly at the
     # threshold skips the label, one just above it does not.
     from app import config
     _photo(tmp_path, "pearl-0.png", 11)

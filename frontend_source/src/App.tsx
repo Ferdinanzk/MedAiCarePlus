@@ -1,8 +1,7 @@
-import { BrowserRouter, Routes, Route, Navigate, Outlet, Link } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, Outlet } from 'react-router-dom';
 import { rememberWantedLineDraft } from './lib/line-drafts';
 import { useState, useEffect, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2 } from 'lucide-react';
 import { getFaceSession, type FaceAuthUser } from './lib/face-auth';
 import { ConsentApiError, fetchConsentStatus, logoutAccount, watchConsentRequired } from './lib/consent-api';
 import './i18n';
@@ -11,6 +10,7 @@ import Layout from './components/Layout';
 import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
 import Medications from './pages/Medications';
+import Today from './pages/Today';
 import Schedule from './pages/Schedule';
 import Intake from './pages/Intake';
 import Emotion from './pages/Emotion';
@@ -22,7 +22,9 @@ import Conversations from './pages/Conversations';
 import Register from './pages/Register';
 import Settings from './pages/Settings';
 import ConsentGate from './components/ConsentGate';
-import LanguageSwitcher from './components/LanguageSwitcher';
+import Button from './components/ui/Button';
+import Frame from './components/ui/Frame';
+import { Failed, Loading } from './components/ui/States';
 import LegalPage from './pages/LegalPage';
 import PrivacySettings from './pages/PrivacySettings';
 
@@ -77,16 +79,11 @@ function App() {
 
   const protectedPage = (page: ReactNode, onboarding = false) => {
     if (!isLoggedIn) return <Navigate to="/login" />;
-    if (consent === 'loading') return (
-      <div role="status" className="min-h-64 flex items-center justify-center gap-3 text-gray-600">
-        <Loader2 className="w-8 h-8 animate-spin text-[#0057B8]" />{t('common.loading')}
-      </div>
-    );
+    if (consent === 'loading') return <Loading />;
     if (consent === 'error') return (
-      <div className="space-y-4">
-        <p role="alert">{t('legal.loadFailed')}</p>
-        <button onClick={() => { setConsent('loading'); setStatusAttempt(value => value + 1); }} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-medium">{t('legal.retry')}</button>
-        <Link to="/privacy-settings" className="block py-3 text-[#0057B8] underline">{t('legal.privacyCardTitle')}</Link>
+      <div className="flex flex-col items-center gap-gutter-md">
+        <Failed title={t('legal.loadFailed')} onRetry={() => { setConsent('loading'); setStatusAttempt(value => value + 1); }} />
+        <Button to="/privacy-settings">{t('legal.privacyCardTitle')}</Button>
       </div>
     );
     if (consent === 'required') return <ConsentGate />;
@@ -106,27 +103,14 @@ function App() {
           path="/register"
           element={isLoggedIn ? <Navigate to={rootRedirect()} /> : <Register />}
         />
-        <Route element={!isLoggedIn ? <Navigate to="/login" /> : consent === 'current' ? <Layout faceUser={faceUser} /> : (
-          <div className="min-h-screen bg-[#F8F9FA]">
-            <header className="bg-white border-b border-gray-100">
-              <div className="max-w-3xl mx-auto px-4 min-h-14 flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-[#0057B8]">MedAiCarePlus</span>
-                <LanguageSwitcher />
-              </div>
-            </header>
-            <main className="max-w-3xl mx-auto px-4 py-6">
-              {consent === 'loading' ? (
-                <div role="status" className="min-h-64 flex items-center justify-center gap-3 text-gray-600">
-                  <Loader2 className="w-8 h-8 animate-spin text-[#0057B8]" />{t('common.loading')}
-                </div>
-              ) : <Outlet />}
-            </main>
-          </div>
+        <Route element={!isLoggedIn ? <Navigate to="/login" /> : consent === 'current' ? <Layout /> : (
+          <Frame>{consent === 'loading' ? <Loading /> : <Outlet />}</Frame>
         )}>
           <Route
             path="/dashboard"
             element={protectedPage(<Dashboard />)}
           />
+          <Route path="/today" element={protectedPage(<Today />)} />
           <Route
             path="/medications"
             element={protectedPage(<Medications />)}
@@ -164,7 +148,7 @@ function App() {
             element={protectedPage(<Conversations />)}
           />
           <Route
-            path="/settings"
+            path="/settings/:section?"
             element={protectedPage(<Settings />)}
           />
           <Route

@@ -88,6 +88,7 @@ def _quiet_start(monkeypatch, calls):
         monkeypatch.setattr(main, service, types.SimpleNamespace(get_instance=lambda: None))
     monkeypatch.setattr(main.face_vectors, "reload", nothing)                       # no database here
     monkeypatch.setattr(main.face_vectors, "photos_without_vectors", nothing)
+    monkeypatch.setattr(main.face_vectors, "to_ask", nothing)
     for name in ("start_scheduler", "stop_scheduler"):
         monkeypatch.setattr(main, name, lambda: None)
     for name in ("start_dispatcher", "stop_dispatcher"):

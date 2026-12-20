@@ -304,7 +304,7 @@ The liveness model returns 3 numbers; after softmax, index 1 is the chance that 
         return identities[index].label, distance
 ```
 
-The face's 256-number descriptor is compared with each registered label (smallest distance, `MIN_DIST`). A distance above `FACE_MATCH_THRESHOLD` means no label.
+The face's descriptor (ArcFace, 512 numbers since 19 Dec 2026) is compared with each registered label (smallest distance, `MIN_DIST`). A distance above `FACE_MATCH_THRESHOLD` means no label.
 
 ### Step 7: the decision over all frames
 

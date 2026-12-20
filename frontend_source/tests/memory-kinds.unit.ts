@@ -10,7 +10,7 @@ const owner = join(src, 'lib', 'memory-api.ts');
 const source = readFileSync(owner, 'utf8');
 // Avoid loading the browser API's extensionless imports in Node. No requests are made.
 const pureSource = source.replace(/^import \{ call \} from '\.\/reachy-api';\r?\n/m, '');
-const { MEMORY_KINDS, noteDay } = await import(
+const { MEMORY_KINDS, eventDay, noteDay } = await import(
   `data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(pureSource)).toString('base64')}`
 );
 
@@ -27,6 +27,13 @@ test('noteDay keeps the old local unpadded month/day format', () => {
     const date = new Date(value);
     assert.equal(noteDay(value), `${date.getMonth() + 1}/${date.getDate()}`);
   }
+});
+
+test('the day of an event says its year when it is not this one', () => {
+  const year = new Date().getFullYear();
+  assert.equal(eventDay(`${year}-12-05`), '12/5');
+  assert.equal(eventDay(`${year + 1}-12-25`), `${year + 1}/12/25`);
+  assert.equal(eventDay(`${year - 1}-01-02`), `${year - 1}/1/2`);
 });
 
 function sourceFiles(directory: string): string[] {

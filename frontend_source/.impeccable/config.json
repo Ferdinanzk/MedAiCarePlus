@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "border-accent-on-rounded",
+        "value": "*",
+        "files": [
+          "src/pages/Scan.tsx"
+        ],
+        "createdAt": "2026-12-15T13:19:58.328Z",
+        "reason": "Claude: camera alignment corner brackets, not a card accent border"
+      },
+      {
+        "rule": "border-accent-on-rounded",
+        "value": "*",
+        "files": [
+          "src/pages/Login.tsx"
+        ],
+        "createdAt": "2026-12-15T13:19:58.524Z",
+        "reason": "Claude: camera alignment corner brackets, not a card accent border"
+      }
+    ]
+  }
+}

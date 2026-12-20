@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from app import config
 from app.database import get_pool
 from app.services.dose_medicine import dose_medicine_names
+from app.services.face_recognition_service import FaceRecognitionService
 from app.services.reminder_settings import REMINDER_DEFAULTS, reminder_sql
 from app.services import consent_service, dose_state, line_pause, outbox, robot_timings, visits
 
@@ -44,11 +45,15 @@ async def _notice(conn, task, stage, *, dose_ids=None):
     state = await consent_service.fetch_state(conn, task["u_id"])
     if not consent_service.is_current(state, "core"):
         return
-    head = await conn.fetchrow('SELECT name, line_id FROM "user" WHERE u_id = $1', task["u_id"])
+    head = await conn.fetchrow('SELECT name, line_id, face_label FROM "user" WHERE u_id = $1', task["u_id"])
     names = await dose_medicine_names(
         conn, task["u_id"], dose_ids if dose_ids is not None else task["intk_ids"])
     name = (head["name"] if head else None) or "您"
-    if stage == SEARCH_SECONDS:
+    if stage == SEARCH_SECONDS and head and not FaceRecognitionService.knows(head["face_label"] or ""):
+        # Nobody can be recognised as this patient, also not when they stand there: "not found" would be a false alarm
+        text = (f"用藥提醒：小慈沒有記錄到{name}吃藥。小慈還不認得{name}的臉，人在面前也認不出來，請您聯絡關心一下。\n"
+                f"藥物：{names}\n請{name}登入 App 重新拍臉部照片；這次吃了藥，請在 App 的「今天的藥」記錄。")
+    elif stage == SEARCH_SECONDS:
         search = detail(task).get("demo_search") or {}
         # Found and then lost from view is not "not found" (retry_stopped, patient_found).
         absent = "" if search.get("retry_stopped") else f"小慈找了{search.get('demo_round', 1)}次都沒有找到人，"

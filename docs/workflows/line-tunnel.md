@@ -4,33 +4,33 @@ Built 8 Nov 2026 in commit `cf8cf0b` ("LINE tunnel: a named Cloudflare tunnel on
 
 ## What it does
 
-LINE has to reach our home server from the internet. It does this to deliver messages (the "webhook") and to let family download dose videos. The server has no public address, so a Cloudflare tunnel carries the traffic. A tunnel is a program (`cloudflared`) inside Docker that keeps an outgoing connection open to Cloudflare. Before 8 Nov we used a "quick tunnel", which got a new random `*.trycloudflare.com` address on every restart, so LINE's webhook had to be updated every time. Now a **named tunnel** on our own domain has one fixed address, `https://line.ferexpro.my.id`, so a restart does not break LINE any more. Only two kinds of request can pass through it: LINE's webhook and the dose-video links. Everything else in the app stays private.
+LINE has to reach our home server from the internet. It does this to deliver messages (the "webhook") and to let family download dose videos. The server has no public address, so a Cloudflare tunnel carries the traffic. A tunnel is a program (`cloudflared`) inside Docker that keeps an outgoing connection open to Cloudflare. Before 8 Nov we used a "quick tunnel", which got a new random `*.trycloudflare.com` address on every restart, so LINE's webhook had to be updated every time. Now a **named tunnel** on our own domain has one fixed address, `https://line.example.com`, so a restart does not break LINE any more. Only two kinds of request can pass through it: LINE's webhook and the dose-video links. Everything else in the app stays private.
 
 ## The flow
 
-1. **One-time setup in Cloudflare (by hand, in the dashboard).** You create a named tunnel. You add a route (Cloudflare calls it a "public hostname") that sends `line.ferexpro.my.id` to `http://line-webhook-proxy:8080`. You copy the tunnel's token into `.env` as `CLOUDFLARE_TUNNEL_TOKEN`. You set `PUBLIC_BASE_URL=https://line.ferexpro.my.id` in `.env`.
+1. **One-time setup in Cloudflare (by hand, in the dashboard).** You create a named tunnel. You add a route (Cloudflare calls it a "public hostname") that sends `line.example.com` to `http://line-webhook-proxy:8080`. You copy the tunnel's token into `.env` as `CLOUDFLARE_TUNNEL_TOKEN`. You set `PUBLIC_BASE_URL=https://line.example.com` in `.env`.
 2. **The tunnel container starts** (`docker compose --profile line up -d`). `cloudflared tunnel run` reads the token from the `TUNNEL_TOKEN` variable and connects to Cloudflare. Cloudflare sends it the route, and it logs `Updated to new configuration` and four `Registered tunnel connection` lines.
    - *Refusal:* if `CLOUDFLARE_TUNNEL_TOKEN` is empty or wrong, cloudflared stops with an error. Because of `restart: unless-stopped`, Docker keeps restarting it. LINE then cannot reach the server.
 3. **You run `scripts/line-tunnel.ps1`** (or `scripts/medcare-boot.ps1` runs it for you at logon). It starts only the proxy and the tunnel (`--no-deps`, so the app and the database are never recreated from here).
    - *Failure:* `Could not start the LINE tunnel containers`.
-4. **The script reads the fixed address.** It looks for `PUBLIC_BASE_URL=https://...` in `.env`. Then, at the start of each round (see step 6), it checks that the tunnel container exists and prints `Tunnel: https://line.ferexpro.my.id`.
+4. **The script reads the fixed address.** It looks for `PUBLIC_BASE_URL=https://...` in `.env`. Then, at the start of each round (see step 6), it checks that the tunnel container exists and prints `Tunnel: https://line.example.com`.
    - *Failure:* `The line-tunnel container is not there (docker compose --profile line ps)`.
    - *Fallback:* if `PUBLIC_BASE_URL` is empty, it waits up to 90 s for a quick tunnel's `trycloudflare.com` address in the tunnel log. If none appears: `The tunnel did not report an address within 90 s (docker compose --profile line logs line-tunnel)`. With the named tunnel this fallback never finds an address, so `PUBLIC_BASE_URL` must be set.
-5. **The script tells LINE the webhook address.** A small Python program runs inside the app container. It sends `PUT .../webhook/endpoint` with `https://line.ferexpro.my.id/api/notify/webhook/line`, up to 12 times, 5 s apart. It prints `set webhook: <status> <body> <endpoint>`.
+5. **The script tells LINE the webhook address.** A small Python program runs inside the app container. It sends `PUT .../webhook/endpoint` with `https://line.example.com/api/notify/webhook/line`, up to 12 times, 5 s apart. It prints `set webhook: <status> <body> <endpoint>`.
    - *Refusal:* `LINE_CHANNEL_ACCESS_TOKEN is empty in .env`.
    - *Refusal:* `LINE refused the webhook address`.
 6. **The script asks LINE to test the webhook.** LINE sends a real, signed test request through Cloudflare, the tunnel, the proxy and the app. The script tries up to 6 times and prints `LINE test: <status> <body>`. Then it asks LINE where it now sends, and prints `LINE now sends to: <endpoint> | active: <True/False>`.
    - *Failure, first round:* `LINE could not reach the webhook through the tunnel: recreating the tunnel container once`. The tunnel container is recreated (a fresh connection to Cloudflare) and steps 5-6 run again.
    - *Failure, second round:* `LINE could not reach the webhook through the tunnel, also after a fresh tunnel`. Note: a wrong `LINE_CHANNEL_SECRET` also ends here, because the app answers LINE's test with 401 (step 8). Read the `LINE test:` line: its body shows the status code LINE got.
-7. **Success.** The script writes `logs\line-tunnel.stamp` with three lines: `started_at=...`, `address=https://line.ferexpro.my.id` and `fixed=1`. It prints `LINE webhook is set and reachable.`
+7. **Success.** The script writes `logs\line-tunnel.stamp` with three lines: `started_at=...`, `address=https://line.example.com` and `fixed=1`. It prints `LINE webhook is set and reachable.`
 8. **A real LINE message arrives.** LINE sends it to Cloudflare, Cloudflare sends it down the tunnel to the nginx proxy, and the proxy forwards it to the app.
    - *Proxy refusals:* any other path gets `404`. A non-POST request to the webhook path, or a non-GET/HEAD request to a video link, gets `403`. A body over 256 KB gets `413`. (The app's second webhook path, `/line/webhook`, is therefore not reachable from the internet.)
    - *App refusals:* the app checks the `X-Line-Signature` header (an HMAC-SHA256 of the body made with the channel secret, so only LINE can make it). No secret configured gives `401 {"error": "LINE channel secret not configured"}`. A missing or wrong signature gives `401 {"error": "Invalid signature"}`. Both happen before the body is parsed or the database is touched.
    - *Success:* the app logs `[LINE] webhook event: <type>`, handles the event and answers `{"status": "ok"}`.
-9. **The app builds dose-video links.** For a dose video, the family's LINE app downloads the clip from `https://line.ferexpro.my.id/api/media/line/<43-character token>.mp4` (and `.jpg` for the preview). Because `PUBLIC_BASE_URL` is set and starts with `https://`, the app uses it directly.
+9. **The app builds dose-video links.** For a dose video, the family's LINE app downloads the clip from `https://line.example.com/api/media/line/<43-character token>.mp4` (and `.jpg` for the preview). Because `PUBLIC_BASE_URL` is set and starts with `https://`, the app uses it directly.
    - *Refusal:* if `PUBLIC_BASE_URL` is set but not `https://`, there is no public link. The log says `dose videos: no public link (PUBLIC_BASE_URL is not https); ...` and clips stay unsent.
    - *Only when `PUBLIC_BASE_URL` is empty:* the app asks LINE for the webhook address and probes it with a secret test link (reasons: `no LINE token`, `LINE webhook endpoint error`, `tunnel not answering`, `tunnel reaches another server`).
-10. **The app's startup report.** Shortly after start (after the network probes, `app/startup_report.py:272-279`), the app logs `[STARTUP] line: OK channel token set; public link https://line.ferexpro.my.id`. If there is no public link it logs `[STARTUP] line: DEGRADED: ...; no public link: <reason>: family get no videos`.
+10. **The app's startup report.** Shortly after start (after the network probes, `app/startup_report.py:272-279`), the app logs `[STARTUP] line: OK channel token set; public link https://line.example.com`. If there is no public link it logs `[STARTUP] line: DEGRADED: ...; no public link: <reason>: family get no videos`.
     - *Important:* with `PUBLIC_BASE_URL` set, this check does **not** contact the tunnel. "OK" here means "the address is configured", not "the tunnel is up". The real end-to-end check is LINE's test in step 6.
 11. **The boot script keeps watch.** `scripts/medcare-boot.ps1 -Reconcile` runs every 5 minutes. `Get-TunnelDrift` compares the tunnel container with the stamp. With `fixed=1` in the stamp, a tunnel restart is **ignored** (the address did not change). It reruns `line-tunnel.ps1` only when the container is missing (`the tunnel container is not there`), not running (`the tunnel container is exited`, for example), or the stamp has no address (`no address in logs\line-tunnel.stamp`). At logon (no `-Reconcile`), it always reruns `line-tunnel.ps1`, so every boot re-registers the webhook and runs LINE's test.
 
@@ -38,7 +38,7 @@ LINE has to reach our home server from the internet. It does this to deliver mes
 
 ```mermaid
 flowchart TD
-    A["Cloudflare dashboard (one time):<br/>route line.ferexpro.my.id to http://line-webhook-proxy:8080<br/>token into .env CLOUDFLARE_TUNNEL_TOKEN<br/>.env PUBLIC_BASE_URL"] --> B["line-tunnel container:<br/>cloudflared tunnel run, TUNNEL_TOKEN"]
+    A["Cloudflare dashboard (one time):<br/>route line.example.com to http://line-webhook-proxy:8080<br/>token into .env CLOUDFLARE_TUNNEL_TOKEN<br/>.env PUBLIC_BASE_URL"] --> B["line-tunnel container:<br/>cloudflared tunnel run, TUNNEL_TOKEN"]
     B -->|token empty or wrong| B1["cloudflared stops with an error,<br/>Docker restarts it; LINE cannot reach us"]
     B -->|connected| C["scripts/line-tunnel.ps1:<br/>up -d --no-deps proxy + tunnel"]
     C -->|compose fails| C1["Could not start the LINE tunnel containers"]
@@ -103,7 +103,7 @@ flowchart TD
 
 Both containers belong to the `line` profile, so they start only when asked (`--profile line`). `tunnel run` with `TUNNEL_TOKEN` is how a named tunnel starts: the token says which tunnel this is, and the route comes from Cloudflare, not from this file. The old comment at lines 69-70 still describes the quick tunnel; the comment at lines 74-76 is the current one.
 
-The route itself lives only in the Cloudflare dashboard. You can see what Cloudflare sent in the tunnel log: `Updated to new configuration config="{"ingress":[{"hostname":"line.ferexpro.my.id", "service":"http://line-webhook-proxy:8080"}, {"service":"http_status:404"}] ...`. Any other hostname gets Cloudflare's own 404.
+The route itself lives only in the Cloudflare dashboard. You can see what Cloudflare sent in the tunnel log: `Updated to new configuration config="{"ingress":[{"hostname":"line.example.com", "service":"http://line-webhook-proxy:8080"}, {"service":"http_status:404"}] ...`. Any other hostname gets Cloudflare's own 404.
 
 `.env.example:63-67`
 
@@ -433,8 +433,8 @@ In reconcile mode with no drift, it just records OK. Otherwise (and always at lo
 | Setting | Default | Where it is read | What it changes |
 |---|---|---|---|
 | `CLOUDFLARE_TUNNEL_TOKEN` (in `.env`, secret) | empty | `docker-compose.yml:79` (passed to cloudflared as `TUNNEL_TOKEN`) | Which named tunnel cloudflared joins. Empty or wrong: cloudflared stops with an error. Never print its value. |
-| `PUBLIC_BASE_URL` (in `.env`) | empty | `scripts/line-tunnel.ps1:87` (only an `https://` value), `app/config.py:112` | The fixed address for LINE's webhook and dose-video links. Empty: quick-tunnel fallback in the script, and the probe path in the app. Not `https://`: no dose-video links. Here: `https://line.ferexpro.my.id`. |
-| Route in the Cloudflare dashboard | none | Cloudflare, sent to cloudflared at start (log line `Updated to new configuration`) | Hostname `line.ferexpro.my.id` to service `http://line-webhook-proxy:8080`. Must match `PUBLIC_BASE_URL`. |
+| `PUBLIC_BASE_URL` (in `.env`) | empty | `scripts/line-tunnel.ps1:87` (only an `https://` value), `app/config.py:112` | The fixed address for LINE's webhook and dose-video links. Empty: quick-tunnel fallback in the script, and the probe path in the app. Not `https://`: no dose-video links. Here: `https://line.example.com`. |
+| Route in the Cloudflare dashboard | none | Cloudflare, sent to cloudflared at start (log line `Updated to new configuration`) | Hostname `line.example.com` to service `http://line-webhook-proxy:8080`. Must match `PUBLIC_BASE_URL`. |
 | `LINE_CHANNEL_ACCESS_TOKEN` (secret) | empty | `app/config.py:89`, used by `scripts/line-tunnel.ps1:50,61`, `scripts/medcare-boot.ps1:391` | Needed to set and test the webhook. Empty: the script stops, and the boot script skips the `line` stage. |
 | `LINE_CHANNEL_SECRET` (secret) | empty | `app/config.py:90`, used at `app/routers/api_notify.py:86-92` | Checks LINE's signature. Wrong or empty: every webhook call (and LINE's test) gets 401. |
 | `TUNNEL_PROVIDER` | empty | `app/config.py:127`; required by `app/startup_checks.py:20` | The provider name shown in the privacy text (should be "Cloudflare"). |
@@ -461,7 +461,7 @@ docker logs medcareai2-app-1 2>&1 | Select-String "\[STARTUP\] line|\[LINE\] web
 
 Lines you can see there:
 
-- `[STARTUP] line: OK channel token set; public link https://line.ferexpro.my.id`
+- `[STARTUP] line: OK channel token set; public link https://line.example.com`
 - `[STARTUP] line: DEGRADED: ...; no public link: <reason>: family get no videos`
 - `[LINE] webhook event: message` (the event type only, never an ID or text)
 - `dose videos: no public link (<reason>); clips of doses waiting for family stay unsent until one answers`
@@ -500,18 +500,18 @@ Get-Content .\logs\line-tunnel.stamp
 
 **Manual check** (PowerShell, in the repo folder):
 
-1. Run the script. You should see `Tunnel: https://line.ferexpro.my.id`, `set webhook: 200 ...`, `LINE test: 200 {'success': True, ...}` and `LINE webhook is set and reachable.`
+1. Run the script. You should see `Tunnel: https://line.example.com`, `set webhook: 200 ...`, `LINE test: 200 {'success': True, ...}` and `LINE webhook is set and reachable.`
    ```powershell
    & .\scripts\line-tunnel.ps1
    ```
 2. Check the proxy blocks other paths. Both should fail with 404 (other path) and 403 (GET on the webhook):
    ```powershell
-   try { Invoke-WebRequest https://line.ferexpro.my.id/ -UseBasicParsing } catch { $_.Exception.Response.StatusCode.value__ }
-   try { Invoke-WebRequest https://line.ferexpro.my.id/api/notify/webhook/line -UseBasicParsing } catch { $_.Exception.Response.StatusCode.value__ }
+   try { Invoke-WebRequest https://line.example.com/ -UseBasicParsing } catch { $_.Exception.Response.StatusCode.value__ }
+   try { Invoke-WebRequest https://line.example.com/api/notify/webhook/line -UseBasicParsing } catch { $_.Exception.Response.StatusCode.value__ }
    ```
 3. Check an unsigned POST is refused by the app with 401 `Invalid signature`:
    ```powershell
-   try { Invoke-WebRequest https://line.ferexpro.my.id/api/notify/webhook/line -Method Post -Body '{}' -ContentType 'application/json' -UseBasicParsing } catch { $_.Exception.Response.StatusCode.value__ }
+   try { Invoke-WebRequest https://line.example.com/api/notify/webhook/line -Method Post -Body '{}' -ContentType 'application/json' -UseBasicParsing } catch { $_.Exception.Response.StatusCode.value__ }
    ```
 4. Restart the tunnel and confirm nothing else is needed: `docker restart medcareai2-line-tunnel-1`, wait for four `Registered tunnel connection` lines, then send a message to the LINE bot and look for `[LINE] webhook event: message` in the app log. The next reconcile run should not rerun `line-tunnel.ps1`.
 

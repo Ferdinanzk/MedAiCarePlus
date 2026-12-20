@@ -234,6 +234,7 @@ All jobs use timezone Asia/Taipei (`app/jobs/scheduler.py:7-9`).
 | `emotion_alerts` | every 30 min | 49-54 | Sad or Angry with score ≥ 0.6 in the last 30 min → family (`app/jobs/emotion_alert_job.py:12-28`) |
 | `reachy_tasks` | every 1 min | 55-60 | Expire tasks, re-queue lapsed leases, robot-offline notice (`app/services/reachy_tasks.py:230-252`) |
 | `dose_confirmations` | every 1 min | 61-66 | Caregiver reminder after 60 min, expiry, idle monitor sweep (600 s) |
+| `dose_horizon` | daily 03:45, plus once at startup; no misfire limit, coalesce | 122-133 | Keep every running medicine's doses 30 days ahead; the `doses` stage of `[STARTUP]` (`app/jobs/dose_horizon_job.py`) |
 | `conversation_retention` | daily 03:30 | 67-72 | Delete turns after 30 days (flagged after 180), event notes 30 days after their date, tombstones after 7 days |
 | `dose_videos` | every 2 min, `max_instances=1` | 73-79 | Delete dose-video files, and drop frame buffers idle for more than 20 s (`app/services/dose_video.py:406-462`) |
 | `after_chat_sweep` | every 5 min, `max_instances=1` | 81-87 | Close abandoned chats (15 min), retry post-chat work |
@@ -287,7 +288,7 @@ Auth legend:
 
 | Module | Role |
 |---|---|
-| `face_recognition_service.py` | OpenVINO face detection → landmarks → re-identification; gallery matching ([MODELS.md](MODELS.md#1-face-detection-landmarks-and-re-identification)) |
+| `face_recognition_service.py` | OpenVINO face detection → landmarks → ArcFace (`arcface.py`); gallery matching ([MODELS.md](MODELS.md#1-face-detection-landmarks-and-re-identification)) |
 | `emotion_service.py` | Seed-43 MobileNetV3 emotion ONNX, 7 classes |
 | `landmark_service.py`, `landmarks/{engine,geometry,packets}.py` | Server-side MediaPipe face, hand and pose graphs on ONNX Runtime, for robot frames |
 | `intake_detection.py`, `intake_temporal.py`, `intake_detection_style.py` | Geometric pill-intake detector and its temporal state machine |
@@ -520,7 +521,6 @@ The laptop's `.env` (secret values not read):
 | No liveness check on face login | A photo of the patient may pass (inferred) | research grep of `app/` |
 | Legacy `/auth` routes give a session for a posted name, and register without consent | Any LAN host can open the legacy pages as the patient (section 6.3) | `app/routers/auth.py:69-121` |
 | Robot settings API on `:8042` has no auth | Any LAN device can repoint the robot's `app_url` or token | `reachy_app/medcare_reachy/web.py:18-40` |
-| Schedules are not topped up | Rows end 30 days after the last edit | `app/services/schedule.py:20`; `CLAUDE.md:173` |
 | Single process and in-memory state | One outbox dispatcher; a restart loses sessions, late risk checks and `/tmp` clips | section 4.3 |
 | Quick-tunnel address changes on restart | LINE webhook breaks until `line-tunnel.ps1` is rerun | `CLAUDE.md:292` |
 | Laptop must stay on | The robot fails closed about 10 s after losing the server | `HANDOFF.md:156`; `bridge/session.py:46` |

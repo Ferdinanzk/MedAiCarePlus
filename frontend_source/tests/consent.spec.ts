@@ -128,7 +128,7 @@ for (const viewport of [{ name: 'desktop', width: 1280, height: 900 }, { name: '
       await page.getByRole('button', { name: acceptLabel }).click();
       await navigation;
       await expect(page).toHaveURL(/\/dashboard$/);
-      await expect(page.getByRole('heading', { name: /Today's Medications|今日用藥/ }).first()).toBeVisible();
+      await expect(page.locator('#next-medicine')).toBeVisible();
       await expect(page.getByRole('heading', { name: gateTitle })).toHaveCount(0);
       expect(api.consentPosts).toEqual([{
         kind: 'core', terms_version: '2026-10', language: displayedLanguage,
@@ -197,7 +197,7 @@ for (const conflict of ['stale_terms_version', 'document_hash_mismatch'] as cons
     await page.getByRole('button', { name: acceptLabel }).click();
     await expect.poll(() => api.consentPosts.length).toBe(2);
     expect(api.consentPosts[1].document_sha256).not.toBe(api.consentPosts[0].document_sha256);
-    await expect(page.getByRole('heading', { name: /Today's Medications|今日用藥/ }).first()).toBeVisible();
+    await expect(page.locator('#next-medicine')).toBeVisible();
     await expect(page.getByRole('heading', { name: gateTitle })).toHaveCount(0);
   });
 }
@@ -256,13 +256,20 @@ test('deletion requires confirmation, handles reauthentication, and clears the s
   const api = await mockApi(page, { reauth: true });
   await page.goto('/privacy-settings');
   await page.getByRole('button', { name: deleteLabel }).click();
-  await expect(page.getByText(/Permanently delete|確定要永久刪除/)).toBeVisible();
+  const question = page.getByRole('dialog');
+  await expect(question.getByText(/Permanently delete|確定要永久刪除/)).toBeVisible();
+  await expect(question.getByText(/Enter your password|若帳戶設有密碼/)).toBeVisible();
+  expect(api.deletePosts).toEqual([]);
+  await question.getByRole('button', { name: /Cancel|取消/ }).click();   // the safe answer keeps everything
+  await expect(question).toHaveCount(0);
   expect(api.deletePosts).toEqual([]);
   await page.getByRole('button', { name: deleteLabel }).click();
-  await expect(page.getByRole('alert')).toContainText(/could not confirm your identity|無法確認您的身分/);
+  await question.getByRole('button', { name: deleteLabel }).click();
+  await expect(question.getByRole('alert')).toContainText(/could not confirm your identity|無法確認您的身分/);
+  await expect(question.getByRole('button', { name: /Sign out and sign in again|登出並重新登入/ })).toBeVisible();
   expect(api.deletePosts).toEqual([{}]);
-  await page.getByLabel(/Enter your password|若帳戶設有密碼/).fill('confirmed-password');
-  await page.getByRole('button', { name: deleteLabel }).click();
+  await question.getByLabel(/Password|密碼/).fill('confirmed-password');
+  await question.getByRole('button', { name: deleteLabel }).click();
   await expect(page).toHaveURL(/\/login$/);
   expect(api.deletePosts[1]).toEqual({ password: 'confirmed-password' });
   expect(await page.evaluate(keys => keys.map(key => localStorage.getItem(key)), authKeys)).toEqual(authKeys.map(() => null));
@@ -284,21 +291,100 @@ test('registration renews agreement after a language switch and posts the displa
   await page.getByPlaceholder('your@email.com').fill('consent@example.test');
   await page.locator('input[type="password"]').nth(0).fill('example-password');
   await page.locator('input[type="password"]').nth(1).fill('example-password');
-  await page.getByRole('button', { name: /^(Terms & Conditions|服務條款)$/ }).click();
-  await expect(page.getByRole('dialog').locator('article')).toHaveAttribute('lang', 'zh-TW');
-  await page.getByRole('button', { name: /^(I Agree|我同意)$/ }).click();
-  await expect(page.locator('#agree-terms')).toBeChecked();
+  await page.getByRole('button', { name: '下一步：閱讀條款' }).click();
+  expect(api.registerPosts).toEqual([]);
+  await expect(page.locator('article')).toHaveAttribute('lang', 'zh-TW');
+  const agree = page.getByRole('checkbox', { name: /I agree to the Terms & Conditions and Privacy Policy|我同意服務條款和隱私政策/ });
+  await expect(page.getByRole('button', { name: '建立帳戶' })).toBeDisabled();
+  await agree.check();
+  await expect(page.getByRole('button', { name: '建立帳戶' })).toBeEnabled();
   await page.getByRole('button', { name: '中文', exact: true }).click();
-  await expect(page.locator('#agree-terms')).not.toBeChecked();
-  await expect(page.getByRole('button', { name: 'Next', exact: true })).toBeDisabled();
-  await page.getByRole('button', { name: 'Terms & Conditions', exact: true }).click();
-  await expect(page.getByRole('dialog').locator('article')).toHaveAttribute('lang', 'en');
-  await page.getByRole('button', { name: 'I Agree', exact: true }).click();
-  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await expect(page.locator('article')).toHaveAttribute('lang', 'en');
+  await expect(agree).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Create Account', exact: true })).toBeDisabled();
+  await agree.check();
+  await page.getByRole('button', { name: 'Create Account', exact: true }).click();
   await expect.poll(() => api.registerPosts.length).toBe(1);
   expect(api.registerPosts[0].consent).toEqual({
     terms_version: '2026-10', language: 'en', document_sha256: legalDocument('en').sha256, scopes: { core: true },
   });
+});
+
+async function fillRegister(page: Page) {
+  await page.goto('/register');
+  await page.locator('input[name="name"]').fill('陳志明');
+  await page.locator('input[name="email"]').fill('chen@example.test');
+  await page.locator('input[name="password"]').fill('example-password');
+  await page.locator('input[name="confirmPassword"]').fill('example-password');
+}
+
+test('registration says under each line what is missing, in the language of the page', async ({ page }) => {
+  await mockApi(page);
+  await page.goto('/register');
+  const next = page.getByRole('button', { name: '下一步：閱讀條款' });
+  await next.click();
+  await expect(page.getByRole('alert')).toHaveText(['請填寫您的姓名。', '請填寫您的電子郵件。', '密碼至少要 6 個字元。']);
+  await expect(page.locator('input[name="name"]')).toBeFocused();
+  await page.locator('input[name="name"]').fill('陳志明');
+  await page.locator('input[name="email"]').fill('chen@');
+  await page.locator('input[name="password"]').fill('example-password');
+  await page.locator('input[name="confirmPassword"]').fill('other');
+  await next.click();
+  await expect(page.getByRole('alert')).toHaveText(['請填寫完整的電子郵件。', '兩次輸入的密碼不一樣。']);
+});
+
+for (const [constraint, line, words] of [['user_email_key', 'email', '這個電子郵件已經有帳戶了。請直接登入，或改用另一個電子郵件。'],
+  ['user_face_label_key', 'name', '這個姓名已經有人使用了。請換一個寫法，例如加上稱呼。']] as const) {
+  test(`a ${line} that is taken leads back to its line, in plain words, and the rest stays filled`, async ({ page }) => {
+    await mockApi(page);
+    await page.route('**/api/auth/register', route => route.fulfill({ status: 400,
+      json: { success: false, error: `duplicate key value violates unique constraint "${constraint}"\nDETAIL:  Key already exists.` } }));
+    await fillRegister(page);
+    await page.getByRole('button', { name: '下一步：閱讀條款' }).click();
+    await page.getByRole('checkbox').check();
+    await page.getByRole('button', { name: '建立帳戶' }).click();
+    await expect(page.getByRole('alert')).toHaveText(words);
+    await expect(page.locator(`input[name="${line}"]`)).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.locator('input[name="email"]')).toHaveValue('chen@example.test');
+    await expect(page.locator('main')).not.toContainText('duplicate key');
+  });
+}
+
+test('a finished registration leads to the setup; leaving one asks first', async ({ page }) => {
+  await mockApi(page, { current: true });
+  await fillRegister(page);
+  await page.getByRole('button', { name: '取消' }).click();
+  const question = page.getByRole('dialog', { name: '要離開註冊嗎？' });
+  await question.getByRole('button', { name: '繼續註冊' }).click();
+  await expect(page.locator('input[name="name"]')).toHaveValue('陳志明');
+  await page.getByRole('button', { name: '下一步：閱讀條款' }).click();
+  await page.getByRole('checkbox').check();
+  await page.getByRole('button', { name: '建立帳戶' }).click();
+  await expect(page.getByRole('heading', { name: '帳戶建立成功！' })).toBeVisible();
+  await page.getByRole('button', { name: '繼續設定' }).click();
+  await page.waitForURL('**/onboarding');
+  expect(await page.evaluate(() => localStorage.getItem('face_auth_token'))).toBe('test-face-token');
+});
+
+test('both answers to the terms stay in sight, and the notice is shown word for word', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page);
+  await mockApi(page);
+  await page.goto('/dashboard');
+  await expect(page.locator('article')).toBeVisible();
+  await expect(page.getByRole('button', { name: acceptLabel })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('link', { name: /Not now|暫不同意/ })).toBeInViewport({ ratio: 1 });
+  const { title, what_changed, sections } = legalDocument('zh-TW').document;
+  const plain = (text: string) => text.replaceAll('**', '');
+  const words = [title, ...what_changed, ...sections.flatMap(section => [section.heading, ...section.blocks.flatMap(block =>
+    'text' in block ? [block.text!] : 'items' in block ? block.items! : [...block.header!, ...block.rows!.flat()])])].map(plain);
+  const shown = (await page.locator('article').evaluate(article => article.textContent))!;
+  let from = 0;
+  for (const text of words) {   // everything, and in the notice's own order
+    const at = shown.indexOf(text.trim(), from);
+    expect(at, text).toBeGreaterThanOrEqual(0);
+    from = at;
+  }
 });
 
 test('legal UI translations have matching English and Traditional Chinese keys', () => {

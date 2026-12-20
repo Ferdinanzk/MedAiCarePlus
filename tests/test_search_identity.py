@@ -9,6 +9,7 @@ identity outcome, rate-limited, with numbers only (spec 2026-10-11, B1 and B2).
 
 import asyncio
 import logging
+import types
 
 import cv2
 import numpy as np
@@ -31,10 +32,9 @@ class _OpenVino:
 
     def __init__(self):
         self.faces = [dict(PATIENT)]
-        self.saturated = False
 
-    def identify_faces(self, frame):
-        return {"faces": [dict(face) for face in self.faces], "error": None, "saturated": self.saturated}
+    def identify_faces(self, frame, choose):
+        return {"faces": [dict(face) for face in self.faces], "error": None, "boxes": [face["box"] for face in self.faces]}
 
 
 @pytest.fixture
@@ -118,14 +118,13 @@ def test_a_check_in_search_verifies_the_patient_without_a_mediapipe_face(faces):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("openvino,saturated,status", [
-    ([], True, "searching"),                                                    # 4 or more faces: none is trusted
-    ([PATIENT, {**PATIENT, "box": [55, 55, 30, 30]}], False, "mismatch"),       # two faces labelled as the patient
-    ([{**PATIENT, "label": "bob"}], False, "mismatch"),                         # someone else
+@pytest.mark.parametrize("openvino,status", [
+    ([], "searching"),
+    ([PATIENT, {**PATIENT, "box": [55, 55, 30, 30]}], "mismatch"),       # two faces labelled as the patient
+    ([{**PATIENT, "label": "bob"}], "mismatch"),                         # someone else
 ])
-def test_a_search_session_still_needs_exactly_one_patient_face_among_fewer_than_four(faces, openvino, saturated,
-                                                                                       status):
-    faces.faces, faces.saturated = openvino, saturated
+def test_a_search_session_still_needs_exactly_one_patient_face(faces, openvino, status):
+    faces.faces = openvino
 
     async def scenario():
         registry = MonitorRegistry()
@@ -213,6 +212,37 @@ def test_a_robot_dose_session_switched_to_observe_after_a_record_still_needs_the
     asyncio.run(scenario())
 
 
+# ── A patient whose face is not registered (19 Dec 2026: everybody has to register again with ArcFace) ────────────
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_an_unregistered_patient_is_never_told_to_be_somebody_else(faces, monkeypatch, caplog, registered):
+    """One big face that is not the patient is a stranger, and 小慈 says "you are not <name>, please fetch them". While
+    the patient's own face is not in the gallery, that face may well be the patient. The log says what to do."""
+    gallery = types.SimpleNamespace(database=[types.SimpleNamespace(label="pearl" if registered else "bob")])
+    monkeypatch.setattr(service.FaceRecognitionService, "_available", True)
+    monkeypatch.setattr(service.FaceRecognitionService, "_instance",
+                        types.SimpleNamespace(face_id=types.SimpleNamespace(faces_database=gallery)))
+    faces.faces = [{**PATIENT, "label": "Unknown", "distance": 0.45}]
+
+    async def scenario():
+        registry = MonitorRegistry()
+        state = registry.start(7, None, "Pearl", "Pearl", mode="observe", client_type="reachy")
+        return await _identity_checks(registry, state, [_packet(1), _packet(2)])
+
+    with caplog.at_level(logging.WARNING, logger=service.log.name):
+        result = asyncio.run(scenario())
+    assert result["identity_status"] == "mismatch"
+    assert result["stranger_frame_seq"] == (2 if registered else None)
+    warnings = [r.getMessage() for r in caplog.records if "no usable face vector" in r.getMessage()]
+    assert len(warnings) == (0 if registered else 1)
+    assert all("account 7" in line and "pearl" not in line.lower() for line in warnings)
+
+
+def test_nobody_is_called_unregistered_while_the_models_are_not_loaded(monkeypatch):
+    monkeypatch.setattr(service.FaceRecognitionService, "_available", False)
+    assert service.FaceRecognitionService.knows("pearl") is True
+
+
 # ── B2: the identity log ─────────────────────────────────────────────────────
 
 def test_identity_log_lines_carry_numbers_and_no_names(faces, caplog):
@@ -261,45 +291,3 @@ def test_identity_log_is_rate_limited_per_session_and_robot_only(caplog):
                                           "ov_faces=0 mp_faces=0")
     assert lines[2].getMessage().endswith("status=verifying rule=openvino_only distance=0.290 box_px=43 "
                                           "ov_faces=1 mp_faces=1")
-
-
-# ── config.ROBOT_CROWD_MATCH: the demo booth of 9 Dec 2026 ─────────────────────────────────────────────────────────
-
-class _Crowd(_OpenVino):
-    """identify_faces with its crowd argument: 4 or more faces come back saturated unless crowd is asked for."""
-
-    def __init__(self):
-        super().__init__()
-        self.crowd_calls = []
-
-    def identify_faces(self, frame, crowd=False):
-        self.crowd_calls.append(crowd)
-        saturated = len(self.faces) >= 4 and not crowd
-        return {"faces": [] if saturated else [dict(face) for face in self.faces], "error": None,
-                "saturated": saturated}
-
-
-@pytest.mark.parametrize("switch,client_type,status", [
-    (True, "reachy", "verified"),       # any match, however many faces: the closest patient face, no MediaPipe face
-    (False, "reachy", "searching"),     # the switch off: 5 faces are a crowd, nobody is trusted
-    (True, "browser", "searching"),     # only robot sessions
-])
-def test_crowd_match_verifies_the_closest_patient_face_among_many(monkeypatch, switch, client_type, status):
-    crowd = _Crowd()
-    crowd.faces = [{**PATIENT, "distance": 0.29}, {**PATIENT, "box": [55, 55, 30, 30], "distance": 0.12},
-                   *({**PATIENT, "label": "bob", "box": [5 + 30 * i, 70, 20, 20]} for i in range(3))]
-    monkeypatch.setattr(service.config, "ROBOT_CROWD_MATCH", switch)
-    monkeypatch.setattr(service.IntakeDetectionService, "get_instance", classmethod(lambda cls: _Detector()))
-    monkeypatch.setattr(service.FaceRecognitionService, "get_instance", classmethod(lambda cls: crowd))
-    monkeypatch.setattr(service.EmotionService, "get_instance", classmethod(lambda cls: _Emotion()))
-
-    async def scenario():
-        registry = MonitorRegistry()
-        state = registry.start(7, None, "Pearl", "Pearl", mode="observe", client_type=client_type)
-        result = await _identity_checks(registry, state, [_far(1), _far(2)])
-        assert result["identity_status"] == status
-        if status == "verified":
-            assert result["target_box"] == [0.55, 0.55, 0.3, 0.3]
-        assert crowd.crowd_calls and all(called is (switch and client_type == "reachy")
-                                          for called in crowd.crowd_calls)
-    asyncio.run(scenario())

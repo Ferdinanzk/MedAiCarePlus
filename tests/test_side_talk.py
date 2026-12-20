@@ -3,6 +3,7 @@ from the voice detector with their transcript, Reachy's echo heard as silence, t
 frames dropped rather than waited for, and no listener without the models. The models are fakes; the measured runs
 with the real ones are in models/attention/SOURCE.md."""
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -75,6 +76,11 @@ class FakeVad:
                     self.out.append(FakeSegment(self.start, np.concatenate(self.buffer)))
                     self.start, self.buffer = None, []
         self.fed += len(window)
+
+    def flush(self):
+        if self.start is not None:
+            self.out.append(FakeSegment(self.start, np.concatenate(self.buffer)))
+            self.start, self.buffer = None, []
 
     def is_speech_detected(self):
         return self.start is not None
@@ -168,8 +174,7 @@ def _until(check, wait=2.0):
 
 
 def test_it_is_hearing_from_an_utterance_until_its_segment_is_polled():
-    """The relay's patient_speaking asks it (the Reachy card's End conversation waits): side talk reaches GPT-Live as
-    silence, so only its segment screens it, and an ending before that segment would leave it unscreened."""
+    """The relay's patient_speaking asks it (a reminder waits)."""
     models = FakeModels(names=False)
     release = side_talk.threading.Event()
     transcribe = models.transcribe
@@ -196,6 +201,80 @@ def test_it_is_hearing_from_an_utterance_until_its_segment_is_polled():
     finally:
         release.set()
         listener.close()
+
+
+def test_finishing_ends_the_utterance_under_way_and_returns_its_segment():
+    """End conversation on the web page (live_web_end): nobody has to stop talking for their words to be screened."""
+    listener = side_talk.SideTalk(FakeModels(names=False))
+    now = 400.0
+    try:
+        for _ in range(25):                                        # 1 s of speech, and it goes on
+            now += 0.04
+            listener.feed(_pcm(3000), now, echo=False, side=True)
+        (event,) = asyncio.run(listener.finish())
+        assert event["kind"] == "segment" and event["side"] is True and 399.9 <= event["start"] <= 400.2
+        assert listener.hearing() is False and listener._closed
+    finally:
+        listener.close()
+
+
+def test_finishing_never_loses_an_utterance_that_waits_behind_other_work():
+    """One worker transcribes for every chat: the chat has long ended and closed its listener when this one's turn
+    comes, and its words still come out (19 Dec 2026, a review: they were thrown away after 3 s)."""
+    release = side_talk.threading.Event()
+    busy = side_talk._decode_pool.submit(release.wait, 5)           # somebody else's long transcription
+    listener = side_talk.SideTalk(FakeModels(names=False))
+
+    async def scenario():
+        for index in range(25):
+            listener.feed(_pcm(3000), 500.0 + index * 0.04, echo=False, side=True)
+        finishing = asyncio.create_task(listener.finish())
+        await asyncio.sleep(0.1)
+        listener.close()                                            # the relay's end (LiveRelay.run)
+        await asyncio.sleep(0.1)
+        assert not finishing.done()
+        release.set()
+        return await asyncio.wait_for(finishing, 5)
+
+    try:
+        assert [event["kind"] for event in asyncio.run(scenario())] == ["segment"] and busy.done()
+        assert listener._closed and _until(lambda: not listener._thread.is_alive())
+    finally:
+        release.set()
+
+
+def test_finishing_a_listener_whose_queue_is_full_still_ends_its_utterance():
+    models, release = FakeModels(names=False), side_talk.threading.Event()
+    new_vad = models.new_vad
+    models.new_vad = lambda: (release.wait(5), new_vad())[1]        # its thread is 10 s of frames behind
+    listener = side_talk.SideTalk(models)
+
+    async def scenario():
+        for index in range(side_talk.QUEUE_FRAMES + 5):
+            listener.feed(_pcm(3000), 600.0 + index * 0.04, echo=False, side=True)
+        finishing = asyncio.create_task(listener.finish())
+        await asyncio.sleep(0.1)
+        release.set()
+        return await asyncio.wait_for(finishing, 5)
+
+    assert [event["kind"] for event in asyncio.run(scenario())] == ["segment"]
+
+
+def test_the_utterances_of_a_stretch_of_audio(monkeypatch):
+    """The last words of a chat (live_web_end): each utterance with its place in the audio, the one cut off at the end
+    too; the ones without words are left out; None without the models."""
+    said = iter(["我頭暈", "", "救"])
+    models = side_talk.Models.__new__(side_talk.Models)
+    models.recognizer, models.vad_config = object(), object()
+    models.new_vad, models.transcribe = FakeVad, lambda samples: {"text": next(said)}
+    monkeypatch.setattr(side_talk.Models, "_instance", models)
+    pcm = (_pcm(0, 500) + _pcm(3000, 1000) + _pcm(0, 500) + _pcm(3000, 300) + _pcm(0, 500) + _pcm(3000, 400))
+    spans = asyncio.run(side_talk.utterances(pcm))
+    assert [span["text"] for span in spans] == ["我頭暈", "救"]
+    assert 0.4 <= spans[0]["start"] <= 0.55 and 1.4 <= spans[0]["end"] <= 1.75
+    assert 2.7 <= spans[1]["start"] <= 2.85 and 3.1 <= spans[1]["end"] <= 3.25
+    monkeypatch.setattr(side_talk.Models, "_instance", None)
+    assert asyncio.run(side_talk.utterances(pcm)) is None
 
 
 def test_a_full_queue_drops_frames_instead_of_waiting():

@@ -243,7 +243,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
 test('robot notice consent, pairing shows the key once, and auto-record defaults off', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page);
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await page.getByRole('button', { name: /Read the Reachy notice|閱讀 Reachy 聲明/ }).click();
   await expect(page.getByText('cannot identify')).toBeVisible();
   await page.getByRole('button', { name: /Allow the Reachy camera|允許小慈於服藥時間開啟鏡頭/ }).click();
@@ -254,6 +254,9 @@ test('robot notice consent, pairing shows the key once, and auto-record defaults
   });
   await page.getByRole('button', { name: /Pair a Reachy robot|配對 Reachy 機器人/ }).click();
   await expect(page.getByText('rdv1.secret-token')).toBeVisible();
+  const menu = page.getByRole('navigation', { name: /主要導覽|Main pages/ });
+  await expect(menu).toHaveCount(0);   // shown only once: a wrong tap would lose it
+  await expect(page.getByRole('link', { name: '回首頁' })).toBeVisible();
   const autoRecord = page.getByRole('checkbox', { name: /record doses by itself|讓小慈自行記錄服藥/ });
   await expect(autoRecord).not.toBeChecked();
   // Playwright scrolls minimally; centre it so the fixed mobile nav doesn't cover it.
@@ -263,6 +266,7 @@ test('robot notice consent, pairing shows the key once, and auto-record defaults
   await expect.poll(() => api.settingsPatches).toEqual([{ auto_record: true }]);
   await expect(autoRecord).toBeChecked();
   await page.reload();
+  await expect(menu).toBeVisible();
   await expect(page.getByText('rdv1.secret-token')).toHaveCount(0);
 });
 
@@ -286,10 +290,10 @@ for (const paired of [false, true]) {
     await seedSession(page);
     const keys = await onKebbi(page, 'ready');
     const api = await mockApi(page, { paired, robotConsent: true, online: false });
-    page.on('dialog', dialog => dialog.accept());
-    await page.goto('/settings');
+    await page.goto('/settings/robot');
     await expect(pairButton(page)).toHaveCount(0);
     await kebbiButton(page).click();
+    await answer(page, true);
     const card = reachyCard(page);
     await expect(card.getByText('正在連接 Kebbi… 最多需要一分鐘。')).toBeVisible();
     await expect(kebbiButton(page)).toBeDisabled();
@@ -319,9 +323,9 @@ test('Kebbi that does not use the key in time is reported so, until it does', as
   await seedSession(page);
   await onKebbi(page, 'ready');
   const api = await mockApi(page, { robotConsent: true, online: false });
-  page.on('dialog', dialog => dialog.accept());
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await kebbiButton(page).click();
+  await answer(page, true);
   await expect(reachyCard(page).getByText('正在連接 Kebbi… 最多需要一分鐘。')).toBeVisible();
   await page.clock.runFor(70_000);
   await expect(reachyCard(page).getByRole('alert')).toHaveText('Kebbi 還沒有連接上。如果幾分鐘後仍看到這則訊息，請再按一次。');
@@ -337,11 +341,11 @@ test('a status read that hangs does not keep the card waiting for ever', async (
   await seedSession(page);
   await onKebbi(page, 'ready');
   const api = await mockApi(page, { robotConsent: true, online: false });
-  page.on('dialog', dialog => dialog.accept());
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(kebbiButton(page)).toBeEnabled();
   api.statusGate = new Promise(() => undefined);
   await kebbiButton(page).click();
+  await answer(page, true);
   await expect(reachyCard(page).getByText('正在連接 Kebbi… 最多需要一分鐘。')).toBeVisible();
   await page.clock.runFor(70_000);
   await expect(reachyCard(page).getByRole('alert')).toContainText('Kebbi 還沒有連接上。');
@@ -360,14 +364,13 @@ for (const [state, words] of [['offline', 'Kebbi 連不到家裡的電腦。請�
     await seedSession(page);
     const keys = await onKebbi(page, state);
     const api = await mockApi(page, { paired: true, robotConsent: true });
-    let accept = false;
-    page.on('dialog', dialog => accept ? dialog.accept() : dialog.dismiss());
-    await page.goto('/settings');
+    await page.goto('/settings/robot');
     await kebbiButton(page).click();
+    await answer(page, false);
     await expect(kebbiButton(page)).toBeEnabled();
     await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
-    accept = true;
     await kebbiButton(page).click();
+    await answer(page, true);
     await expect(reachyCard(page).getByRole('alert')).toHaveText(words);
     expect(api.pairings).toBe(0);
     expect(await keys()).toEqual([]);
@@ -377,7 +380,7 @@ for (const [state, words] of [['offline', 'Kebbi 連不到家裡的電腦。請�
 test('anywhere but on Kebbi there is no Kebbi button', async ({ page }) => {
   await seedSession(page);
   await mockApi(page, { robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(pairButton(page)).toBeVisible();
   await expect(kebbiButton(page)).toHaveCount(0);
 });
@@ -408,7 +411,8 @@ const todayDose = (id: number, name: string, minutes: number, dueFromMinutes: nu
 });
 
 async function sendTestAlert(page: Page) {
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
+  await unfold(page, TESTS);
   const button = page.getByRole('button', { name: /Send test alert|發送測試提醒/ });
   await button.evaluate(element => element.scrollIntoView({ block: 'center' }));
   await button.click();
@@ -470,9 +474,9 @@ test('a dose that becomes due while the page is open is offered without a reload
   });
   await page.goto('/intake');
   await expect(page.getByText(/Can be recorded from|起可記錄/)).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Start camera' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Start camera|開啟相機/ })).toHaveCount(0);
   await page.clock.fastForward('01:30');                                  // 06:00:30, no reload
-  await expect(page.getByRole('button', { name: 'Start camera' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Start camera|開啟相機/ })).toBeVisible();
   await expect(page.getByText(/Can be recorded from|起可記錄/)).toHaveCount(0);
 });
 
@@ -481,6 +485,23 @@ test('a dose that becomes due while the page is open is offered without a reload
 const memorySwitch = (page: Page) => page.getByRole('checkbox', { name: /Remember our chats|記住聊天內容/ });
 const checkinSwitch = (page: Page) => page.getByRole('checkbox', { name: /Daily check-ins|每日關心/ });
 const DELETE_ALL = /Also delete everything Reachy remembers|也要刪除小慈記得的所有事/;
+
+/** Answers the app's own "are you sure?" window and gives back its words. */
+async function answer(page: Page, yes: boolean) {
+  const question = page.getByRole('dialog');
+  await expect(question).toBeVisible();
+  const words = await question.evaluate(box => [...box.querySelectorAll('h2, p')].map(part => part.textContent).join('\n'));
+  await question.getByRole('button').nth(yes ? 1 : 0).click();
+  return words.replace('?\n', '? ').replace('\n', '');
+}
+
+/** Opens one of the folds "for family or staff", in either language. */
+async function unfold(page: Page, title: RegExp) {
+  await clickCentred(page.getByRole('button', { name: title }));
+}
+const TESTS = /^(Test and demo|測試和示範)$/;
+const DETAILS = /^(Connection details|連線資料)$/;
+const ANSWERS = /^(When 小慈 answers|小慈什麼時候回答)$/;
 
 async function clickCentred(locator: Locator) {
   // Playwright scrolls minimally; centre it so the fixed mobile nav doesn't cover it.
@@ -522,7 +543,7 @@ const kindsAndScopes = (posts: Record<string, unknown>[]) => posts.map(post => [
 test('memory shows its own notice first and is granted as its own consent kind', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(memorySwitch(page)).toHaveCount(0);             // memory comes with check-ins
   await clickCentred(checkinSwitch(page));
   const memory = memorySwitch(page);
@@ -543,31 +564,28 @@ test('memory shows its own notice first and is granted as its own consent kind',
 test('switching memory off without deleting keeps the notes', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true, memory: true });
-  const dialogs: string[] = [];
-  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(memorySwitch(page)).toBeChecked();
   await clickCentred(memorySwitch(page));
+  expect(await answer(page, false)).toMatch(DELETE_ALL);
   await expect.poll(() => kindsAndScopes(api.consentPosts)).toEqual([['memory', { conversation_memory: false }]]);
   await expect(memorySwitch(page)).not.toBeChecked();
-  expect(dialogs).toEqual([expect.stringMatching(DELETE_ALL)]);
   expect(api.memoryDeletes).toEqual([]);
 });
 
 test('turning check-ins off withdraws memory too and deletes the notes when confirmed', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true, memory: true });
-  const dialogs: string[] = [];
-  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.accept(); });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(memorySwitch(page)).toBeChecked();
   await clickCentred(checkinSwitch(page));
+  expect(await answer(page, true)).toBe('確定要關閉每日關心嗎？記憶功能（記住聊天內容）也會一起關閉。');
+  expect(await answer(page, true)).toMatch(DELETE_ALL);
   await expect.poll(() => api.memoryDeletes).toEqual(['/api/memory?confirm=all']);
   expect(kindsAndScopes(api.consentPosts)).toEqual([
     ['robot', { cloud_voice: false, conversation_analysis: false, safety_alerts: false }],
     ['memory', { conversation_memory: false }],
   ]);
-  expect(dialogs).toEqual(['確定要關閉每日關心嗎？記憶功能（記住聊天內容）也會一起關閉。', expect.stringMatching(DELETE_ALL)]);
   await expect(checkinSwitch(page)).not.toBeChecked();
   await expect(memorySwitch(page)).toHaveCount(0);
 });
@@ -575,15 +593,13 @@ test('turning check-ins off withdraws memory too and deletes the notes when conf
 test('turning the Reachy camera off withdraws memory too', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true, memory: true });
-  const dialogs: string[] = [];
-  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.accept(); });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(memorySwitch(page)).toBeChecked();
   await clickCentred(page.getByRole('button', { name: /Turn off the Reachy camera|關閉 Reachy 鏡頭/ }));
+  expect(await answer(page, true)).toBe('確定要關閉 Reachy 鏡頭嗎？機器人將被取消配對。記憶功能（記住聊天內容）也會一起關閉。');
+  expect(await answer(page, true)).toMatch(DELETE_ALL);
   await expect.poll(() => api.memoryDeletes).toEqual(['/api/memory?confirm=all']);
   expect(kindsAndScopes(api.consentPosts)).toEqual([['robot', { robot_camera: false }], ['memory', { conversation_memory: false }]]);
-  expect(dialogs).toEqual(['確定要關閉 Reachy 鏡頭嗎？機器人將被取消配對。記憶功能（記住聊天內容）也會一起關閉。',
-                           expect.stringMatching(DELETE_ALL)]);
 });
 
 for (const english of [false, true]) {
@@ -591,15 +607,13 @@ for (const english of [false, true]) {
     test(`camera withdrawal names memory only when on (${english ? 'en' : 'zh-TW'}, memory ${memory})`, async ({ page }) => {
       await seedSession(page);
       const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true, memory });
-      await page.goto('/settings');
+      await page.goto('/settings/robot');
       await expect(memorySwitch(page)).toBeVisible();
       if (english) await page.getByRole('button', { name: '中文' }).first().click();
-      const dialogs: string[] = [];
-      page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
       await clickCentred(page.getByRole('button', { name: /Turn off the Reachy camera|關閉 Reachy 鏡頭/ }));
       const base = english ? 'Turn off the Reachy camera? The robot will be unpaired.' : '確定要關閉 Reachy 鏡頭嗎？機器人將被取消配對。';
       const extra = english ? " Memory ('Remember our chats') will be turned off too." : '記憶功能（記住聊天內容）也會一起關閉。';
-      expect(dialogs).toEqual([base + (memory ? extra : '')]);
+      expect(await answer(page, false)).toBe(base + (memory ? extra : ''));
       expect(api.consentPosts).toEqual([]);
       expect(api.paired).toBe(true);
       expect(api.memoryDeletes).toEqual([]);
@@ -609,13 +623,13 @@ for (const english of [false, true]) {
   test(`re-pairing offers memory through its notice (${english ? 'en' : 'zh-TW'})`, async ({ page }) => {
     await seedSession(page);
     const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true });
-    await page.goto('/settings');
+    await page.goto('/settings/robot');
     if (english) await page.getByRole('button', { name: '中文' }).first().click();
     const reminder = reachyCard(page).getByRole('status').filter({ hasText: /Memory is off:|記憶功能目前關閉：/ });
     await expect(memorySwitch(page)).not.toBeChecked();
     await expect(reminder).toHaveCount(0);
-    page.once('dialog', dialog => void dialog.accept());
     await clickCentred(page.getByRole('button', { name: /Turn off the Reachy camera|關閉 Reachy 鏡頭/ }));
+    await answer(page, true);
     await clickCentred(page.getByRole('button', { name: /Read the Reachy notice|閱讀 Reachy 聲明/ }));
     await clickCentred(page.getByRole('button', { name: /Allow the Reachy camera|允許小慈於服藥時間開啟鏡頭/ }));
     await expect(reminder).toHaveText(english ? "Memory is off: 小慈 won't remember your chats." : '記憶功能目前關閉：小慈不會記得你們的聊天。');
@@ -636,11 +650,9 @@ for (const english of [false, true]) {
 test('cancelling check-ins withdrawal leaves check-ins and memory on', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, checkins: true, memory: true });
-  await page.goto('/settings');
-  const dialogs: string[] = [];
-  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.dismiss(); });
+  await page.goto('/settings/robot');
   await clickCentred(checkinSwitch(page));
-  expect(dialogs).toEqual(['確定要關閉每日關心嗎？記憶功能（記住聊天內容）也會一起關閉。']);
+  expect(await answer(page, false)).toBe('確定要關閉每日關心嗎？記憶功能（記住聊天內容）也會一起關閉。');
   await expect(checkinSwitch(page)).toBeChecked();
   await expect(memorySwitch(page)).toBeChecked();
   expect(api.consentPosts).toEqual([]);
@@ -650,7 +662,7 @@ test('cancelling check-ins withdrawal leaves check-ins and memory on', async ({ 
 test('the memory-off reminder can be dismissed without granting memory', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page);
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await clickCentred(page.getByRole('button', { name: /Read the Reachy notice|閱讀 Reachy 聲明/ }));
   await clickCentred(page.getByRole('button', { name: /Allow the Reachy camera|允許小慈於服藥時間開啟鏡頭/ }));
   const reminder = reachyCard(page).getByRole('status').filter({ hasText: '記憶功能目前關閉：' });
@@ -678,19 +690,20 @@ test('the conversations page lists what Reachy remembers and deletes one note', 
         source: 'chat', learned_at: learned, conversation_ids: ['c-1'] },
     ],
   });
-  const dialogs: string[] = [];
-  page.on('dialog', dialog => { dialogs.push(dialog.message()); void dialog.accept(); });
   await page.goto('/conversations');
-  const panel = page.locator('section[aria-labelledby="memory-title"]');
+  await page.getByRole('button', { name: '小慈記得的事' }).click();   // the second half of the page
+  const panel = page.getByRole('region', { name: '小慈記得的事' });
   await expect(panel.getByText('Likes growing flowers on the balcony')).toBeVisible();
   await expect(panel.getByText('Grandma Lin')).toBeVisible();
   await expect(panel.getByText(/You added this|您自己新增/)).toBeVisible();
   await expect(panel.getByText(/From 2 chats|來自 2 次聊天/)).toBeVisible();      // the plural key
-  await expect(panel.getByText(/2026-10-11\s*(From 1 chat|來自 1 次聊天)$/)).toBeVisible();   // the singular one
+  await expect(panel.getByText(/10\/11 的事 · 來自 1 次聊天$/)).toBeVisible();   // the singular one, with the event's day
   const row = panel.getByRole('listitem').filter({ hasText: 'balcony' });
   await clickCentred(row.getByRole('button', { name: /^(Delete|刪除)$/ }));
+  const asked = page.getByRole('dialog', { name: '要刪除這則筆記嗎？' });
+  expect(api.memoryDeletes).toEqual([]);
+  await asked.getByRole('button', { name: '刪除' }).click();
   await expect.poll(() => api.memoryDeletes).toEqual(['/api/memory/fact?kind=like&subject=garden']);
-  expect(dialogs).toEqual([expect.stringMatching(/Delete this note\?|刪除這則筆記/)]);
 });
 
 // ── The robot's camera (robot app 0.7.0): a warning while it is not working, its rate while a session runs ──
@@ -707,12 +720,13 @@ const robotCameraRate = (page: Page) =>
 test('the Reachy card warns when the robot camera is stalled, recovering or unavailable', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, camera: robotCamera('stalled', 4.2) });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
   for (const state of ['stalled', 'recovering', 'unavailable']) {
     // a 10 s average that still counts the frames from before the stall: not shown
     api.camera = robotCamera(state, 4.2);
     await page.reload();
     await expect(reachyCard(page).getByRole('alert')).toHaveText('機器人鏡頭無法使用');   // exact: no English fallback
+    await unfold(page, DETAILS);
     await expect(robotCameraRate(page)).toHaveText('—');
     await expect(reachyCard(page).getByText('4.2 fps')).toHaveCount(0);
   }
@@ -724,13 +738,15 @@ test('the Reachy card warns when the robot camera is stalled, recovering or unav
 test('the Reachy card shows no camera warning when the camera works, the robot is offline or older', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, camera: robotCamera('ok', 9.8) });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
+  await unfold(page, DETAILS);
   await expect(robotCameraRate(page)).toHaveText('9.8 fps');               // the camera's rate while a session runs
   await expect(reachyCard(page).getByText(CAMERA_WARNING)).toHaveCount(0);
 
   api.camera = robotCamera('idle', 0);                                       // no session: no rate, no warning
   await page.reload();
   await expect(reachyCard(page).getByText(/Online|在線/)).toBeVisible();      // the card has its status first, or a count of 0 proves nothing
+  await unfold(page, DETAILS);
   await expect(reachyCard(page).getByText(/Robot camera|機器人鏡頭/)).toHaveCount(0);
   await expect(reachyCard(page).getByRole('alert').filter({ hasText: CAMERA_WARNING })).toHaveCount(0);
 
@@ -744,6 +760,7 @@ test('the Reachy card shows no camera warning when the camera works, the robot i
   api.online = true;
   await page.reload();
   await expect(reachyCard(page).getByText(/Online|在線/)).toBeVisible();
+  await unfold(page, DETAILS);
   await expect(reachyCard(page).getByText(/Robot camera|機器人鏡頭/)).toHaveCount(0);
   await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
 });
@@ -761,7 +778,7 @@ test('when every dose today is closed the test alert says so', async ({ page }) 
 test('the check-ins help names the AI connections card, not a company', async ({ page }) => {
   await seedSession(page);
   await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
   const help = page.locator('label').filter({ has: checkinSwitch(page) });
   await expect(help).toContainText('只有文字會傳送到「AI 連線」卡片上選定的 AI 服務');
   await expect(help).not.toContainText('OpenRouter');
@@ -777,12 +794,12 @@ const nameField = (page: Page) =>
   reachyCard(page).getByRole('textbox', { name: /What should Reachy call you\?|小慈要怎麼稱呼您？/ });
 const saveName = (page: Page) => reachyCard(page).getByRole('button', { name: /^(Save|儲存)$/ });
 const resetName = (page: Page) => reachyCard(page).getByRole('button', { name: /Use my registered name|改用註冊時的姓名/ });
-const liveSwitch = (page: Page) => page.getByRole('checkbox', { name: /Live voice \(test\)|即時語音（測試）/ });
+const LIVE_VOICE = /^(Live voice \(test\)|即時語音（測試）)$/;
 
 test('the name field starts with the registered name and saves only the new name', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
   await expect(nameField(page)).toHaveValue(REGISTERED_NAME);
   await expect(nameField(page)).toHaveAttribute('placeholder', '例如：林奶奶');
   await expect(resetName(page)).toHaveCount(0);                 // the registered name is already in use
@@ -802,7 +819,7 @@ test('the name field starts with the registered name and saves only the new name
 test('a name of their own can go back to the registered name', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, callName: 'Grandma Lin' });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(nameField(page)).toHaveValue('Grandma Lin');
   await clickCentred(resetName(page));
   await expect.poll(() => api.settingsPatches).toEqual([{ call_name: '' }]);
@@ -813,7 +830,7 @@ test('a name of their own can go back to the registered name', async ({ page }) 
 test('a name the server refuses is explained next to the field, in both languages', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
   await nameField(page).evaluate(element => element.scrollIntoView({ block: 'center' }));
   await nameField(page).fill('Dr. Lin 2');
   await clickCentred(saveName(page));
@@ -831,39 +848,35 @@ test('a name the server refuses is explained next to the field, in both language
   expect(api.settingsPatches).toEqual([{ call_name: 'Dr. Lin 2' }, { call_name: 'Grandma Lin' }]);
 });
 
-test('the live voice switch shows only when the server allows the test, and saves only live_voice', async ({ page }) => {
+test('the live voice note shows only when the server allows the test, and is no switch: it is the default then', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');
-  await expect(nameField(page)).toBeVisible();     // the card has loaded, or a count of 0 proves nothing
-  await expect(liveSwitch(page)).toHaveCount(0);
+  await page.goto('/settings/robot');
+  await unfold(page, ANSWERS);
+  await expect(reachyCard(page).getByText(LIVE_VOICE)).toHaveCount(0);
 
   api.liveVoiceTest = true;                        // LIVE_VOICE_TEST=1 in the server's .env
   await page.reload();
-  await expect(liveSwitch(page)).not.toBeChecked();
-  await clickCentred(liveSwitch(page));
-  await expect.poll(() => api.settingsPatches).toEqual([{ live_voice: true }]);
-  await expect(liveSwitch(page)).toBeChecked();      // mirrors the server's answer
-  await clickCentred(liveSwitch(page));
-  await expect.poll(() => api.settingsPatches).toEqual([{ live_voice: true }, { live_voice: false }]);
-  await expect(liveSwitch(page)).not.toBeChecked();
-
+  await unfold(page, ANSWERS);
+  await expect(reachyCard(page).getByText(LIVE_VOICE)).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: LIVE_VOICE })).toHaveCount(0);
   // The help says plainly that the voice itself goes to OpenAI, unlike today's text-only check-ins.
-  const help = page.locator('label').filter({ has: liveSwitch(page) });
-  await expect(help).toContainText('您的聲音會傳送到 OpenAI 的即時語音模型');
+  await expect(reachyCard(page)).toContainText('您的聲音會傳送到 OpenAI 的即時語音模型');
   await page.getByRole('button', { name: '中文' }).first().click();
-  await expect(help).toContainText("your voice is sent to OpenAI's live voice model");
+  await expect(reachyCard(page)).toContainText("your voice is sent to OpenAI's live voice model");
+  expect(api.settingsPatches).toEqual([]);
 });
 
-test('the name field and the live switch fit a phone and a desktop screen', async ({ page }) => {
+test('the name field and the live voice note fit a phone and a desktop screen', async ({ page }) => {
   await seedSession(page);
   await mockApi(page, { paired: true, robotConsent: true, checkins: true, liveVoiceTest: true, callName: '阿嬤' });
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 900 });
-    await page.goto('/settings');
+    await page.goto('/settings/robot');
+    await unfold(page, ANSWERS);
     await expect(nameField(page)).toHaveValue('阿嬤');
     await expect(resetName(page)).toBeVisible();
-    await expect(liveSwitch(page)).toBeVisible();
+    await expect(reachyCard(page).getByText(LIVE_VOICE)).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     expect((await saveName(page).boundingBox())?.height).toBeGreaterThanOrEqual(48);   // min-h-12: easy to press
     if (process.env.REACHY_SCREENSHOTS) {
@@ -882,7 +895,7 @@ const mealRetrySwitch = (page: Page) =>
 test("the meal retry switch defaults off, saves only meal_retry and flips only on the server's answer", async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
   await expect(mealRetrySwitch(page)).not.toBeChecked();
   const help = reachyCard(page).locator('label').filter({ has: mealRetrySwitch(page) });
   await expect(help).toContainText('還沒吃飯時，20 分鐘後再來提醒');
@@ -914,7 +927,7 @@ test("the meal retry switch defaults off, saves only meal_retry and flips only o
 test('the meal retry switch shows the value the server has, in English too', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, mealRetry: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(mealRetrySwitch(page)).toBeChecked();
   await page.getByRole('button', { name: '中文' }).first().click();
   const help = reachyCard(page).locator('label').filter({ has: mealRetrySwitch(page) });
@@ -934,12 +947,14 @@ test("the wake switch shows only with the live voice test, defaults on and saves
   async ({ page }) => {
     await seedSession(page);
     const api = await mockApi(page, { paired: true, robotConsent: true });
-    await page.goto('/settings');   // the app starts in Traditional Chinese
+    await page.goto('/settings/robot');   // the app starts in Traditional Chinese
+    await unfold(page, ANSWERS);
     await expect(nameField(page)).toBeVisible();   // the card has loaded, or a count of 0 proves nothing
     await expect(wakeSwitch(page)).toHaveCount(0);
 
     api.liveVoiceTest = true;                      // LIVE_VOICE_TEST=1 in the server's .env
     await page.reload();
+    await unfold(page, ANSWERS);
     await expect(wakeSwitch(page)).toBeChecked();
     const help = reachyCard(page).locator('label').filter({ has: wakeSwitch(page) });
     await expect(help).toContainText('小慈會一直在機器人上聽有沒有人叫它的名字');
@@ -967,7 +982,8 @@ test('the wake switch shows the value the server has and fits a phone', async ({
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, liveVoiceTest: true, wake: false });
   await page.setViewportSize({ width: 390, height: 900 });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
+  await unfold(page, ANSWERS);
   await expect(wakeSwitch(page)).not.toBeChecked();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(api.settingsPatches).toEqual([]);   // showing the card sends nothing
@@ -989,8 +1005,8 @@ test('the Reachy card translations have the same keys in English and Traditional
     'micSwitch', 'micSwitchHelp', 'micApplying', 'micAtZero',
     'micNowOn', 'micNowOnVolume', 'micNowOff', 'micTurnOff', 'micTurnOn', 'micApplied', 'micSaved',
     'demoDose', 'demoDoseHelp', 'demoDoseSent', 'demoDoseNotPaired', 'demoDoseSlotBusy', 'demoDoseOffline',
-    'endChatRunning', 'endChat', 'endChatHelp', 'endChatDone', 'endChatDoneText', 'endChatGone', 'endChatMedicine',
-    'endChatSpeaking', 'endChatEnding', 'endChatFailed',
+    'endChatRunning', 'endChat', 'endChatPressed', 'endChatHelp', 'endChatDone', 'endChatDoneText', 'endChatGone',
+    'endChatFailed',
   ]));
 });
 
@@ -1004,11 +1020,12 @@ const DEMO_HELP_EN = 'Creates a demo dose of Acetal 500mg (after meals) now. Rea
 test('the demo dose button shows only while a robot is paired', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   const pair = page.getByRole('button', { name: /Pair a Reachy robot|配對 Reachy 機器人/ });
   await expect(pair).toBeVisible();
   await expect(demoButton(page)).toHaveCount(0);
   await clickCentred(pair);
+  await unfold(page, TESTS);
   await expect(demoButton(page)).toBeVisible();   // for every account, not only in test mode
   expect(api.demoPosts).toBe(0);
 });
@@ -1016,7 +1033,8 @@ test('the demo dose button shows only while a robot is paired', async ({ page })
 test('a demo dose press posts once, waits disabled and says Reachy is on the way', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
+  await unfold(page, TESTS);
   await expect(demoButton(page)).toBeVisible();
   await expect(reachyCard(page)).toContainText(DEMO_HELP_ZH);
   let answer = () => {};
@@ -1035,7 +1053,8 @@ test('a demo dose press posts once, waits disabled and says Reachy is on the way
 test("a refused demo dose is explained in the card's own words", async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
+  await unfold(page, TESTS);
   const cases: [number, string, string][] = [
     [409, 'robot_not_paired', '機器人已取消配對，請先重新配對。'],
     [403, 'robot_consent_required', '請先同意 Reachy 聲明。'],
@@ -1059,7 +1078,8 @@ test("a refused demo dose is explained in the card's own words", async ({ page }
 test('the demo dose button in English, on a phone and a desktop screen', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
+  await unfold(page, TESTS);
   await page.getByRole('button', { name: '中文' }).first().click();
   await expect(reachyCard(page)).toContainText(DEMO_HELP_EN);
   api.demoError = { status: 409, detail: 'robot_not_paired' };
@@ -1094,7 +1114,8 @@ const DEMO_OFFLINE_EN = 'Reachy is offline. It comes for a demo dose only once i
 test('a demo dose refused as not paired shows the card unpaired, with its Pair button', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
+  await unfold(page, TESTS);
   await expect(demoButton(page)).toBeVisible();
   // Unpaired meanwhile (another tab): the server refuses the press, and the card must not keep its paired view.
   api.paired = false;
@@ -1108,7 +1129,8 @@ test('a demo dose refused as not paired shows the card unpaired, with its Pair b
 test('while the robot is offline the demo dose button says what a press does', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, online: false });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
+  await unfold(page, TESTS);
   await expect(reachyCard(page).getByText(DEMO_OFFLINE_ZH)).toBeVisible();
   await expect(demoButton(page)).toBeEnabled();   // a press still works: its task waits for the robot
   await page.getByRole('button', { name: '中文' }).first().click();
@@ -1129,6 +1151,7 @@ test('while the robot is offline the demo dose button says what a press does', a
   api.demoError = null;
   api.online = true;
   await page.reload();
+  await unfold(page, TESTS);
   await expect(demoButton(page)).toBeVisible();
   await expect(reachyCard(page).getByText(DEMO_OFFLINE_EN)).toHaveCount(0);
   await expect(reachyCard(page).getByText(DEMO_OFFLINE_ZH)).toHaveCount(0);
@@ -1160,7 +1183,7 @@ const MIC_APPLIED_MS = 4000;     // ReachyCard.tsx: how long "Applied on the rob
 test('the microphone button shows only while a robot is paired', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   const pair = page.getByRole('button', { name: /Pair a Reachy robot|配對 Reachy 機器人/ });
   await expect(pair).toBeVisible();
   await expect(micButton(page)).toHaveCount(0);
@@ -1174,7 +1197,7 @@ test('the microphone button sends only mic_muted, waits disabled, and leaves it 
   async ({ page }) => {
     await seedSession(page);
     const api = await mockApi(page, { paired: true, robotConsent: true, micVolume: 100 });
-    await page.goto('/settings');   // the app starts in Traditional Chinese
+    await page.goto('/settings/robot');   // the app starts in Traditional Chinese
     await expect(micBox(page)).toContainText('機器人麥克風');
     await expect(micBox(page)).toContainText(MIC_HELP_ZH);
     await expect(micState(page, '目前：開啟（音量 100）')).toBeVisible();
@@ -1234,7 +1257,7 @@ test('a press the robot applied at once shows the new state, says so for a few s
     await seedSession(page);
     const api = await mockApi(page, { paired: true, robotConsent: true, micVolume: 100,
                                       micApply: muted => (muted ? 0 : 100) });
-    await page.goto('/settings');
+    await page.goto('/settings/robot');
     await expect(micState(page, '目前：開啟（音量 100）')).toBeVisible();
     const reads = api.statusReads;
     await clickCentred(micButton(page));
@@ -1260,7 +1283,7 @@ test('the microphone button in English, with no volume before one is reported, o
   async ({ page }) => {
     await seedSession(page);
     const api = await mockApi(page, { paired: true, robotConsent: true, micMuted: true });
-    await page.goto('/settings');   // the app starts in Traditional Chinese
+    await page.goto('/settings/robot');   // the app starts in Traditional Chinese
     await expect(micButton(page)).toHaveText('開啟麥克風');
     await expect(micState(page, '目前：已關閉')).toBeVisible();
     // An older robot (or a daemon that did not answer) reports no volume: no applying line.
@@ -1311,7 +1334,7 @@ test('the microphone button in English, with no volume before one is reported, o
 test('switched on with the volume at 0 and no change waiting, the card says where to raise it', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, micVolume: 0 });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
   await expect(micButton(page)).toHaveText('關閉麥克風');
   await expect(micState(page, '目前：開啟（音量 0）')).toBeVisible();
   // The robot app raises only a volume it muted itself, so the switch alone may never bring this back.
@@ -1340,7 +1363,7 @@ test('switched on, the applying line gives way to the volume line once the re-re
   await page.clock.install();
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, micMuted: true, micVolume: 0 });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(micButton(page)).toHaveText('開啟麥克風');
   await expect(reachyCard(page).getByText(MIC_APPLYING)).toHaveCount(0);   // off, and at 0: they agree
   await clickCentred(micButton(page));
@@ -1363,7 +1386,7 @@ test('switched on, the applying line gives way to the volume line once the re-re
 test('an offline robot shows no microphone volume and no applying line', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, online: false, micMuted: true, micVolume: 40 });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(reachyCard(page).getByText('離線', { exact: true })).toBeVisible();
   await expect(micButton(page)).toHaveText('開啟麥克風');
   // Its last report is old: the robot may never apply the switch while it is away.
@@ -1385,7 +1408,7 @@ test('an offline robot shows no microphone volume and no applying line', async (
 test("a microphone re-read sent before another switch's answer never puts that switch back", async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, micVolume: 100 });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(micButton(page)).toHaveText('關閉麥克風');
   await clickCentred(micButton(page));          // off: the card re-reads every 3 s while the robot still reports 100
   await expect(micButton(page)).toHaveText('開啟麥克風');
@@ -1413,15 +1436,15 @@ const END_CHAT_HELP_ZH = '如果小慈沒聽到您說再見，可以按這裡結
 const END_CHAT_HELP_EN = 'If Reachy missed the goodbye, press here to end the chat. Reachy says goodbye and rests. ' +
   'Medicine reminders and records do not change.';
 
-/** A refused press: the reason in plain words right under the button (in view where the press was), the card's only
- *  alert, and the button still there to press again. */
-async function expectRefusal(page: Page, text: string) {
-  const refusal = reachyCard(page).getByRole('alert');
-  await expect(refusal).toHaveText(text);
+/** A failed press: said in plain words right under the button (in view where the press was), the card's only alert, and
+ *  the button still there to press again. */
+async function expectFailure(page: Page, text: string) {
+  const failure = reachyCard(page).getByRole('alert');
+  await expect(failure).toHaveText(text);
   await expect(endChatButton(page)).toBeEnabled();
-  await expect(refusal).toBeInViewport();
+  await expect(failure).toBeInViewport();
   const button = await endChatButton(page).boundingBox();
-  const shown = await refusal.boundingBox();
+  const shown = await failure.boundingBox();
   const gap = shown!.y - (button!.y + button!.height);
   expect(gap).toBeGreaterThanOrEqual(0);
   expect(gap).toBeLessThan(24);   // right under the button
@@ -1430,7 +1453,7 @@ async function expectRefusal(page: Page, text: string) {
 test('End conversation shows only while the server says a chat runs', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   await expect(micButton(page)).toBeVisible();
   await expect(endChatButton(page)).toHaveCount(0);   // no chat running
   api.chatId = 'c-1';
@@ -1444,34 +1467,40 @@ test('End conversation shows only while the server says a chat runs', async ({ p
   await expect(endChatButton(page)).toHaveCount(0);   // no robot, no chat
 });
 
-test('a press ends the live chat, waits disabled, and the button goes once the server answered', async ({ page }) => {
+test('a press ends the live chat: the button says so at once, and goes once the server answered', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
   let answer = () => {};
   api.endGate = new Promise<void>(resolve => { answer = resolve; });
   api.keepChat = true;            // the status still lists the chat while the live relay ends it
   await clickCentred(endChatButton(page));
   await expect.poll(() => api.endPosts).toEqual([{ conversation_id: 'c-1' }]);
-  await expect(endChatButton(page)).toBeDisabled();   // still there until the server answers
-  await endChatButton(page).click({ force: true });   // a second press meanwhile sends nothing
+  const ending = reachyCard(page).getByRole('button', { name: '正在結束對話…' });
+  await expect(ending).toBeDisabled();   // still there until the server answers, and it says what the press did
+  await expect(ending).toBeInViewport();
+  await expect(endChatButton(page)).toHaveCount(0);
+  if (process.env.REACHY_SCREENSHOTS) await page.screenshot({ path: `${process.env.REACHY_SCREENSHOTS}/reachy-end-chat-pressed.png` });
+  await ending.click({ force: true });   // a second press meanwhile sends nothing
   answer();
   await expect(reachyCard(page).getByRole('status').filter({ hasText: '已結束對話，小慈說完再見就會休息。' })).toBeVisible();
+  await expect(ending).toHaveCount(0);
   await expect(endChatButton(page)).toHaveCount(0);
+  if (process.env.REACHY_SCREENSHOTS) await page.screenshot({ path: `${process.env.REACHY_SCREENSHOTS}/reachy-end-chat-done.png` });
   expect(api.endPosts).toEqual([{ conversation_id: 'c-1' }]);
   expect(api.settingsPatches).toEqual([]);
   await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
 });
 
-test('End conversation in English: a text chat, and the refusals in plain words, on a phone and a desktop',
+test('End conversation in English: a text chat, and a failure in plain words, on a phone and a desktop',
   async ({ page }) => {
     await seedSession(page);
     const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-2' });
-    await page.goto('/settings');
+    await page.goto('/settings/robot');
     await page.getByRole('button', { name: '中文' }).first().click();
     await expect(reachyCard(page)).toContainText('Reachy is in a conversation now.');
     await expect(reachyCard(page)).toContainText(END_CHAT_HELP_EN);
-    for (const width of [1280, 390]) {   // the phone last: the refusals below are read there
+    for (const width of [1280, 390]) {   // the phone last: the failures below are read there
       await page.setViewportSize({ width, height: 900 });
       await expect(endChatButton(page)).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -1481,20 +1510,10 @@ test('End conversation in English: a text chat, and the refusals in plain words,
         await page.screenshot({ path: `${process.env.REACHY_SCREENSHOTS}/reachy-end-chat-${width}.png` });
       }
     }
-    // The live chat cannot end safely now: nothing changes, and the card says why, right under the button.
-    for (const [detail, text] of [
-      ['medicine_in_progress', 'Reachy is helping with a medicine or saying a reminder right now. Please try again in a moment.'],
-      ['patient_speaking', 'Reachy is listening to you right now. Please press again in a moment.'],
-      ['chat_ending', 'Reachy is already ending this conversation. If the button is still here in a moment, press it again.'],
-    ]) {
-      api.endError = { status: 409, detail };
-      await clickCentred(endChatButton(page));
-      await expectRefusal(page, text);
-    }
-    // Any other failure is said there too, never only in the card's alert at its bottom.
+    // A failure is said right under the button, never only in the card's alert at its bottom.
     api.endError = { status: 500, detail: 'Internal Server Error' };
     await clickCentred(endChatButton(page));
-    await expectRefusal(page, 'The conversation could not be ended just now. Please press again in a moment.');
+    await expectFailure(page, 'The conversation could not be ended just now. Please press again in a moment.');
     // Today's text chat: ended on the server, and the robot stops at the patient's next words.
     api.endError = null;
     api.endLive = false;
@@ -1515,29 +1534,24 @@ test('End conversation in English: a text chat, and the refusals in plain words,
       .toBeVisible();
     await expect(endChatButton(page)).toHaveCount(0);
     await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
-    expect(api.endPosts).toEqual([...Array(5).fill({ conversation_id: 'c-2' }), { conversation_id: 'c-3' }]);
+    expect(api.endPosts).toEqual([...Array(2).fill({ conversation_id: 'c-2' }), { conversation_id: 'c-3' }]);
   });
 
-test('End conversation refusals in Traditional Chinese show right under the button on a phone', async ({ page }) => {
+test('a failed End conversation in Traditional Chinese shows right under the button on a phone', async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
   await page.setViewportSize({ width: 393, height: 851 });
-  await page.goto('/settings');   // the app starts in Traditional Chinese
-  for (const [status, detail, text] of [
-    [409, 'medicine_in_progress', '小慈正在幫忙吃藥或說提醒，請等一下再結束對話。'],
-    [409, 'patient_speaking', '小慈正在聽您說話，請等一下再按一次。'],
-    [409, 'chat_ending', '小慈已經在結束這段對話了。如果等一下按鈕還在，請再按一次。'],
-    [409, 'conflict', '現在無法結束對話，請等一下再按一次。'],   // any other failure: said there too
-  ] as const) {
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
+  for (const [status, detail] of [[500, 'Internal Server Error'], [409, 'conflict']] as const) {
     api.endError = { status, detail };
     await clickCentred(endChatButton(page));
-    await expectRefusal(page, text);
+    await expectFailure(page, '現在無法結束對話，請等一下再按一次。');
   }
-  api.endError = null;   // pressed again a moment later: it ends, and the refusal goes
+  api.endError = null;   // pressed again a moment later: it ends, and the failure goes
   await clickCentred(endChatButton(page));
   await expect(reachyCard(page).getByRole('status').filter({ hasText: '已結束對話，小慈說完再見就會休息。' })).toBeVisible();
   await expect(reachyCard(page).getByRole('alert')).toHaveCount(0);
-  expect(api.endPosts).toEqual(Array(5).fill({ conversation_id: 'c-1' }));
+  expect(api.endPosts).toEqual(Array(3).fill({ conversation_id: 'c-1' }));
 });
 
 /** Waits until the page has stopped scrolling (the card scrolls a press's answer into view smoothly). */
@@ -1551,37 +1565,35 @@ async function scrollSettled(page: Page) {
   }, { intervals: [150] }).toBe(true);
 }
 
-test("a press just above a phone's bottom bar has its answer scrolled into view, clear of the bar", async ({ page }) => {
+test("a press just above the end of a phone's screen has its answer scrolled into view", async ({ page }) => {
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
-  await page.setViewportSize({ width: 393, height: 727 });   // a Pixel 5's page area
-  await page.goto('/settings');   // the app starts in Traditional Chinese
-  const bar = page.locator('nav.fixed');
-  await expect(bar).toBeVisible();
-  const barTop = (await bar.boundingBox())!.y;
-  for (const [status, detail, text] of [
-    [409, 'medicine_in_progress', '小慈正在幫忙吃藥或說提醒，請等一下再結束對話。'],
-    [500, 'Internal Server Error', '現在無法結束對話，請等一下再按一次。'],
-  ] as const) {
-    api.endError = { status, detail };
-    // The patient scrolled only until the whole button showed (or not at all): it sits right above the bottom bar,
-    // so the words under it would start behind the bar.
+  await page.setViewportSize({ width: 393, height: 844 });
+  await page.goto('/settings/robot');   // the app starts in Traditional Chinese
+  await expect(endChatButton(page)).toBeVisible();
+  const first = (await endChatButton(page).boundingBox())!;
+  const screenEnd = Math.ceil(first.y + first.height) + 4;   // a phone whose screen ends right under the button
+  await page.setViewportSize({ width: 393, height: screenEnd });
+  for (const status of [500, 503]) {
+    api.endError = { status, detail: 'Internal Server Error' };
+    // The patient scrolled only until the whole button showed (or not at all): it sits right at the end
+    // of the screen, so the words under it would start below it.
     await scrollSettled(page);   // the answer before was scrolled into view smoothly
     await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
     const atTop = (await endChatButton(page).boundingBox())!;
     await page.evaluate(by => window.scrollBy({ top: by, behavior: 'instant' }),
-      Math.max(0, atTop.y + atTop.height - (barTop - 4)));
+      Math.max(0, atTop.y + atTop.height - (screenEnd - 4)));
     const button = (await endChatButton(page).boundingBox())!;
-    const gap = barTop - (button.y + button.height);
+    const gap = screenEnd - (button.y + button.height);
     expect(gap).toBeGreaterThanOrEqual(0);
     expect(gap).toBeLessThan(16);
     await endChatButton(page).click();   // where it is: no centring first
-    const refusal = reachyCard(page).getByRole('alert');
-    await expect(refusal).toHaveText(text);
-    await expect(refusal).toBeInViewport({ ratio: 1 });
+    const failure = reachyCard(page).getByRole('alert');
+    await expect(failure).toHaveText('現在無法結束對話，請等一下再按一次。');
+    await expect(failure).toBeInViewport({ ratio: 1 });
     await expect.poll(async () => {
-      const shown = (await refusal.boundingBox())!;
-      return shown.y + shown.height <= barTop;   // above the bar, not behind it
+      const shown = (await failure.boundingBox())!;
+      return shown.y + shown.height <= screenEnd;
     }).toBe(true);
     await expect(endChatButton(page)).toBeInViewport({ ratio: 1 });
   }
@@ -1593,7 +1605,7 @@ test('while the card is open it reads the status again, so End conversation come
     await page.clock.install();
     await seedSession(page);
     const api = await mockApi(page, { paired: true, robotConsent: true });
-    await page.goto('/settings');
+    await page.goto('/settings/robot');
     await expect(micButton(page)).toBeVisible();
     await expect(endChatButton(page)).toHaveCount(0);   // no chat yet
     // "Talk to Reachy now" only queues the check-in: the robot starts the chat later, while the card is open.
@@ -1637,7 +1649,7 @@ test('the notice of an ended chat goes once another chat runs', async ({ page })
   await page.clock.install();
   await seedSession(page);
   const api = await mockApi(page, { paired: true, robotConsent: true, chatId: 'c-1' });
-  await page.goto('/settings');
+  await page.goto('/settings/robot');
   api.endLive = false;
   await clickCentred(endChatButton(page));
   const ended = reachyCard(page).getByRole('status').filter({ hasText: '已結束對話。您下次說話時，小慈就會停下來休息。' });

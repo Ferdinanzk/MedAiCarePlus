@@ -83,7 +83,7 @@ class _Connection:
     async def fetchrow(self, query, *args):
         assert 'FROM "user"' in query
         assert args == (7,)
-        return {"u_id": 7, "face_enrolled": False, "onboarding_complete": False}
+        return {"u_id": 7, "onboarding_complete": False, "count": 0, "before": False, "robot": False}
 
 
 class _Acquire:

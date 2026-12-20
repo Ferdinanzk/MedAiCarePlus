@@ -157,12 +157,20 @@ def test_list_works_in_limited_mode_and_reports_enabled(client_factory):
     assert body["items"][0]["first_said_at"] == NOW.isoformat()
     assert body["items"][0]["last_said_at"] == NOW.isoformat()
     assert body["items"][0]["mentions"] == 1
-    assert body["graph"] is not None
+    assert body["groups"] == [{"kind": "person", "relation": "孫女", "name": "Amy", "notes": [["person", "amy"]]}]
 
     state.update(CORE_ONLY)                 # core alone is not memory consent
     assert client.get("/api/memory").json()["enabled"] is False
     state.update(MEMORY_ON)
     assert client.get("/api/memory").json()["enabled"] is True
+
+
+def test_the_list_survives_a_failure_to_tell_the_people_apart(client_factory, monkeypatch):
+    def fail(facts):
+        raise ValueError("x")
+    monkeypatch.setattr(api_memory.memory_people, "groups", fail)
+    body = client_factory({}, Conn(facts=[_fact("person", "amy", "Amy 是孫女")])).get("/api/memory").json()
+    assert [item["subject"] for item in body["items"]] == ["amy"] and body["groups"] is None
 
 
 def test_add_requires_memory_consent(client_factory):

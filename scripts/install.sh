@@ -13,7 +13,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export ROBOT_DIR="${ROBOT_DIR:-C:/medcareai/medcare-reachy-current}"
 rrun="${ROBOT_RUN:-C:/medcareai/notes/2026-12-01-fps-test/rrun.py}"   # runs a command on the robot (kept outside git)
-base_commit=49ef86a   # the code whose packages and models are in image medcareai2-app:base
+base_commit=b977008   # the code whose packages and models are in image medcareai2-app:base (since 19 Dec 2026 with the ArcFace file: models/face_recognition/arcface/SOURCE.md)
 what="${1:-}"
 check=no watching=no
 for option in "${@:2}"; do
@@ -52,8 +52,9 @@ server_tests() {
     docker exec -i "$name-pg" psql -U postgres -d t -q <"$root/sql/init.sql" >/dev/null 2>&1
     local result=0
     MSYS_NO_PATHCONV=1 docker run --rm --network "$name" --memory 1500m -e RUN_DEMO_DB_TESTS=1 \
-        -e "DATABASE_URL=postgresql://postgres:x@$name-pg:5432/t" -v "$mount:/src" -w /src --entrypoint sh \
-        medcareai2-app:latest -c 'pip install -q pytest httpx 2>/dev/null; python -m pytest tests -q -p no:cacheprovider 2>&1 | grep -E "^(FAILED|ERROR) |passed|failed"; exit ${PIPESTATUS:-0}' \
+        -e "DATABASE_URL=postgresql://postgres:x@$name-pg:5432/t" -e ARCFACE_MODEL_PATH=/models/face_recognition/arcface/w600k_r50.onnx \
+        -v "$mount:/src" -w /src --entrypoint sh \
+        medcareai2-app:base -c 'pip install -q pytest httpx 2>/dev/null; python -m pytest tests -q -p no:cacheprovider 2>&1 | grep -E "^(FAILED|ERROR) |passed|failed"; exit ${PIPESTATUS:-0}' \
         | tee /tmp/medcare-install-tests.txt || result=$?
     docker rm -f "$name-pg" >/dev/null 2>&1 || true
     docker network rm "$name" >/dev/null 2>&1 || true
@@ -67,6 +68,15 @@ SELECT 'a robot visit' FROM reachy_task WHERE status IN ('leased','searching','i
 UNION SELECT 'a chat' FROM conversation WHERE ended_at IS NULL AND started_at > NOW() - INTERVAL '2 hours'
 UNION SELECT 'a dose waiting for family''s answer' FROM dose_confirmation WHERE resolution IS NULL;
 SQL
+}
+
+only_old_face() { # how many active accounts could log in only with their face as the replaced face recognition knew it
+    local sql
+    sql="$(MSYS_NO_PATHCONV=1 docker run --rm -v "$(cygpath -m "$root")/app:/app/app:ro" --entrypoint python \
+        medcareai2-app:base -c 'from app.services import face_vectors; print(face_vectors.LOCKED_OUT_SQL)')" || return 1
+    # Before ArcFace's first start the database has no arcface_vector: an empty temporary one, searched last, stands in.
+    docker exec -i medcareai2-postgres-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atq -v ON_ERROR_STOP=1' \
+        <<<"SET search_path = public, pg_temp; CREATE TEMP TABLE arcface_vector (u_id integer); $sql;"
 }
 
 restart_server() {
@@ -83,7 +93,14 @@ install_server() {
     git -C "$root" diff --quiet "$base_commit" HEAD -- Dockerfile 'requirements*.txt' models \
         || stop "packages or models changed: that needs a full rebuild (scripts/rebuild-app.ps1), then a new base image"
     docker image inspect medcareai2-app:base >/dev/null 2>&1 || stop "image medcareai2-app:base is missing"
-    whole_flow || stop "the whole-flow test failed (see above)"
+    MSYS_NO_PATHCONV=1 docker run --rm -e FACE_REC_BASE=/models/face_recognition -v "$(cygpath -m "$root")/app:/app/app:ro" \
+        --entrypoint python medcareai2-app:base -c \
+        'from app import config; from app.services import arcface; arcface.check_file(config.ARCFACE_MODEL_PATH)' \
+        || stop "image medcareai2-app:base has not the right ArcFace model: make the new base image first (models/face_recognition/arcface/SOURCE.md)"
+    local locked; locked="$(only_old_face)" || stop "the database did not answer"
+    [[ "$locked" == 0 ]] || stop "$locked active account(s) can log in only with a face the new face recognition does not know: give each an email and a password first"
+    # on the image this is built on: latest is the version being replaced
+    TEST_IMAGE=medcareai2-app:base whole_flow || stop "the whole-flow test failed (see above)"
     server_tests || stop "server tests failed (see above)"
     step "Web page"
     local new="medcareai2-app:live-$(git -C "$root" rev-parse --short HEAD)" context; context="$(mktemp -d)"
@@ -97,11 +114,15 @@ install_server() {
     [[ "$check" == no ]] || { echo; echo "All checks passed for the server. Nothing installed (--check)."; return; }
     local busy; busy="$(busy_server)" || stop "the database did not answer"
     [[ -z "$busy" ]] || stop "wait until this is over: $busy"
+    locked="$(only_old_face)" || stop "the database did not answer"   # again: the tests took minutes
+    [[ "$locked" == 0 ]] || stop "$locked active account(s) registered meanwhile with only a face: give each an email and a password first"
     step "Installing $new (about 15 seconds without the server)"
     docker tag medcareai2-app:latest medcareai2-app:previous
     docker tag "$new" medcareai2-app:latest
     # into a variable: under pipefail `curl | grep -q` fails when grep stops reading early
-    if restart_server && health="$(curl -s -m 10 localhost:8080/health)" && [[ "$health" == *'"status":"ok"'* ]]; then
+    # face_recognition: a server that recognises nobody records no dose and finds no patient
+    if restart_server && health="$(curl -s -m 10 localhost:8080/health)" && [[ "$health" == *'"status":"ok"'* ]] \
+        && [[ "$health" == *'"face_recognition":true'* ]]; then
         echo; echo "INSTALLED: the server runs $(git -C "$root" log -1 --format='%h %s')"
         return
     fi

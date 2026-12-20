@@ -60,7 +60,7 @@ def refresh_gallery(face_label: str | None) -> None:
 
     service = FaceRecognitionService.get_instance()
     with service.lock:
-        # The gallery comes from the face_vector rows, so there is no folder to reload here. The cascade deleted the
+        # The gallery comes from the arcface_vector rows, so there is no folder to reload here. The cascade deleted the
         # rows; this drops the identity from memory at once (the route then reloads from the database as well).
         if FaceRecognitionService._available and face_label:
             database = service.face_id.faces_database

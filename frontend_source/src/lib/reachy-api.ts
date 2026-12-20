@@ -126,11 +126,9 @@ export const queueReachyTask = (intkId: number) =>
 export const startCheckin = () =>
   call<{ task_id: string; status: string }>('/api/reachy/checkin', { method: 'POST' });
 
-/** The card's End conversation: 小慈's running check-in chat (status chat_id) ends as after the patient's goodbye.
- *  `live`: the live chat ended at once; false: today's text chat, which the robot stops at its next turn. 409
- *  no_chat_running (it already ended); the live chat's 409 medicine_in_progress (a medicine step or a reminder runs),
- *  patient_speaking (the patient's words are not handled yet) and chat_ending (it is ending or falling back by itself):
- *  press again in a moment. */
+/** The card's End conversation: 小慈's running check-in chat (status chat_id) ends as after the patient's goodbye, at
+ *  the first press. `live`: the live chat ends at once; false: today's text chat, which the robot stops at its next
+ *  turn. The one refusal is 409 no_chat_running: that chat had already ended. */
 export const endCheckin = (conversationId: string) =>
   call<{ ended: boolean; live: boolean }>('/api/reachy/checkin/end',
     { method: 'POST', body: JSON.stringify({ conversation_id: conversationId }) });

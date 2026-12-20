@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, Video } from 'lucide-react';
 import LegalDocument from './LegalDocument';
+import Button from './ui/Button';
+import { ConfirmWindow } from './ui/Dialog';
+import FoldCard, { Fold } from './ui/FoldCard';
+import Icon from './ui/Icon';
+import Notice from './ui/Notice';
+import SwitchRow from './ui/SwitchRow';
 import { fetchLegal, legalLanguage, postConsent, type LegalResponse } from '../lib/consent-api';
 import { getFaceAuthHeaders } from '../lib/face-auth';
 
@@ -25,6 +30,7 @@ export default function DoseVideoCard() {
   const { t, i18n } = useTranslation();
   const [status, setStatus] = useState<DoseVideoStatus | null>(null);
   const [notice, setNotice] = useState<LegalResponse | null>(null);
+  const [stopping, setStopping] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -51,12 +57,13 @@ export default function DoseVideoCard() {
     document_sha256: legal.sha256, scopes: { dose_video: granted }, source: 'settings',
   });
 
-  const toggle = (value: boolean) => run(async () => {
-    if (value) {
-      setNotice(await fetchLegal('video', i18n.language));
-      return;
-    }
-    if (!confirm(t('doseVideo.offConfirm'))) return;
+  const toggle = (value: boolean) => {
+    if (!value) { setStopping(true); return; }
+    void run(async () => setNotice(await fetchLegal('video', i18n.language)));
+  };
+
+  const stop = () => run(async () => {
+    setStopping(false);
     await consent(false, await fetchLegal('video', i18n.language));
     await refresh();
   });
@@ -72,50 +79,46 @@ export default function DoseVideoCard() {
   });
 
   return (
-    <section className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm space-y-4" aria-labelledby="dose-video-title">
-      <div className="flex items-center gap-3">
-        <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center"><Video className="w-5 h-5 text-[#0057B8]" /></div>
-        <div>
-          <h3 id="dose-video-title" className="text-base font-semibold text-gray-900">{t('doseVideo.title')}</h3>
-          <p className="text-xs text-gray-500">{t('doseVideo.subtitle')}</p>
-        </div>
+    <FoldCard icon="videocam" title={t('doseVideo.title')} help={status ? t(status.enabled ? 'doseVideo.isOn' : 'doseVideo.isOff') : undefined}>
+      <div className="flex flex-col gap-gutter-md">
+        {status === null && !error && (
+          <p role="status" className="flex items-center gap-gutter-sm font-body text-body-lg text-on-surface-variant">
+            <Icon name="progress_activity" className="animate-spin text-headline-md text-primary" />{t('common.loading')}
+          </p>
+        )}
+
+        {status && !notice && (
+          <SwitchRow title={t('doseVideo.switch')} help={t('doseVideo.help', { hours: status.max_age_hours })}
+            checked={status.enabled} disabled={busy} onChange={toggle} />
+        )}
+
+        {notice && (
+          <>
+            <div tabIndex={0} role="region" aria-label={t('doseVideo.title')} className="max-h-96 overflow-y-auto rounded-lg bg-surface-container-low p-gutter-md"><LegalDocument document={notice.document} /></div>
+            <Button look="filled" busy={busy} onClick={() => void accept()}>{t('doseVideo.accept')}</Button>
+            <Button onClick={() => setNotice(null)}>{t('common.cancel')}</Button>
+          </>
+        )}
+
+        {status?.enabled && !notice && (
+          <>
+            {!status.public_link && (
+              <div>
+                <Notice role="alert" icon="warning" tone="look">{t('doseVideo.noPublicLink')}</Notice>
+                <Fold title={t('doseVideo.staff')}><p className="font-body text-body-md text-on-surface-variant [overflow-wrap:anywhere]">{t('doseVideo.staffHelp')}</p></Fold>
+              </div>
+            )}
+            <p className="font-body text-body-md text-on-surface-variant">{t('doseVideo.stored', { count: status.stored })}</p>
+          </>
+        )}
+
+        {error && <Notice role="alert" icon="error" tone="error">{t(error)}</Notice>}
       </div>
 
-      {status === null && !error && (
-        <p role="status" className="text-sm text-gray-500 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" />{t('common.loading')}</p>
+      {stopping && (
+        <ConfirmWindow danger title={t('doseVideo.offConfirm')} yes={t('doseVideo.offYes')} no={t('doseVideo.offNo')}
+          onYes={() => void stop()} onNo={() => setStopping(false)}>{t('doseVideo.offHelp')}</ConfirmWindow>
       )}
-
-      {status && !notice && (
-        <label className="flex items-start gap-3 rounded-xl bg-gray-50 p-4">
-          <input type="checkbox" className="mt-1 w-5 h-5" checked={status.enabled} disabled={busy}
-            onChange={event => void toggle(event.target.checked)} />
-          <span>
-            <span className="block text-sm font-medium text-gray-900">{t('doseVideo.switch')}</span>
-            <span className="block text-xs text-gray-500 mt-1">{t('doseVideo.help', { hours: status.max_age_hours })}</span>
-          </span>
-        </label>
-      )}
-
-      {notice && (
-        <div className="space-y-4">
-          <div className="max-h-96 overflow-y-auto rounded-xl border border-gray-100 p-4"><LegalDocument document={notice.document} /></div>
-          <div className="flex flex-col sm:flex-row gap-3">
-            <button onClick={accept} disabled={busy} className="min-h-12 px-5 py-3 rounded-xl bg-[#0057B8] text-white font-semibold disabled:opacity-50">{t('doseVideo.accept')}</button>
-            <button onClick={() => setNotice(null)} className="min-h-12 px-5 py-3 rounded-xl bg-gray-100 text-gray-700 font-medium">{t('common.cancel')}</button>
-          </div>
-        </div>
-      )}
-
-      {status?.enabled && !notice && (
-        <div className="space-y-2 text-sm">
-          {!status.public_link && (
-            <p role="alert" className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-amber-900">{t('doseVideo.noPublicLink')}</p>
-          )}
-          <p className="text-gray-600">{t('doseVideo.stored', { count: status.stored })}</p>
-        </div>
-      )}
-
-      {error && <p role="alert" className="text-sm text-red-600">{t(error)}</p>}
-    </section>
+    </FoldCard>
   );
 }

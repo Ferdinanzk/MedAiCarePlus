@@ -71,7 +71,8 @@ async function mockApi(page: Page, options: { detailsStatus?: number } = {}) {
         has_more: false } });
     }
     if (path === '/api/history/summary') {
-      return route.fulfill({ json: { start: '', end: '', due: 1, taken: 1, adherence: 100, streak_days: 1, days: [] } });
+      return route.fulfill({ json: { start: '', end: '', due: 1, taken: 1, missed: 0, adherence: 100, streak_days: 1, days: [{ day: new Date().toLocaleDateString('sv'),
+        due: 1, taken: 1, missed: 0, skipped: 0, awaiting: 0, overdue: 0 }] } });
     }
     return route.fulfill({ json: [] });
   });
@@ -81,12 +82,12 @@ async function mockApi(page: Page, options: { detailsStatus?: number } = {}) {
 test('a taken dose on the dashboard opens its details in plain sentences (the app starts in Chinese)', async ({ page }) => {
   await seedSession(page);
   const calls = await mockApi(page);
-  await page.goto('/dashboard');
-  const toggle = page.getByRole('button', { name: '查看詳情' });
+  await page.goto('/today');
+  const toggle = page.getByRole('button', { name: '詳情', exact: true });
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   expect(calls).toHaveLength(0);                       // nothing is fetched until the row is opened
   await toggle.click();
-  const panel = page.locator('#dose-details-71');
+  const panel = page.locator('main dl');
   await expect(panel).toContainText('比預定時間晚 8 分鐘');
   await expect(panel).toContainText('媽媽 在 LINE 確認');
   await expect(panel).toContainText('88%（高）');
@@ -100,7 +101,7 @@ test('a taken dose on the dashboard opens its details in plain sentences (the ap
   await expect(panel).toContainText('Mom 已觀看');
   await panel.scrollIntoViewIfNeeded();
   await page.screenshot({ path: 'test-results/dose-details-dashboard.png', fullPage: true });
-  await page.getByRole('button', { name: '收起詳情' }).click();
+  await toggle.click();
   await expect(panel).toHaveCount(0);
 });
 
@@ -109,12 +110,13 @@ test('the history page opens the same details, and a failed load can be retried'
   await mockApi(page, { detailsStatus: 500 });
   await page.goto('/history');
   await page.getByRole('button', { name: '中文' }).click();     // to English
-  await page.getByRole('button', { name: /Show details/ }).click();
+  await page.getByRole('button', { name: /today, not over yet/ }).click();   // one day at a time
+  await page.getByRole('button', { name: /Details$/ }).click();
   await expect(page.getByRole('alert')).toContainText('Could not load the details');
   await page.unroute('**/api/**');
   await mockApi(page);
   await page.getByRole('button', { name: 'Try again' }).click();
-  const panel = page.locator('#dose-details-71');
+  const panel = page.locator('main dl');
   await expect(panel).toContainText('Mom on LINE');
   await expect(panel).toContainText('8 min after its time');
   await expect(panel).toContainText('88% (high)');

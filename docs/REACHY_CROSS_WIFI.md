@@ -14,7 +14,7 @@ See [Cloudflare's tunnel connection parameters](https://developers.cloudflare.co
 
 ## Current deployment
 
-- Robot server address: `https://your-tunnel.example.com`.
+- Robot server address: `https://line.example.com`.
 - HTTPS `/api/device/*` goes through the existing tunnel to the family proxy,
   then to `app:8001` inside Docker. Live voice and family calls use WSS on the same path.
 - The robot's saved pairing key authenticates HTTP and WebSocket requests. The

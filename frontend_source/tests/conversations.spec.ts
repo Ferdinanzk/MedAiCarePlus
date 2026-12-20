@@ -86,8 +86,7 @@ const column = (page: Page, text: string) =>
 async function openChat(page: Page) {
   await seedSession(page);
   await mockApi(page);
-  await page.goto('/conversations');
-  await page.getByRole('button', { name: /聊到今天有點累/ }).click();
+  await page.goto('/conversations');   // the newest chat stands open
   await expect(page.getByText(NO_VOICE, { exact: true })).toBeVisible();
 }
 
@@ -124,5 +123,214 @@ for (const width of [390, 1280]) {
     await page.getByRole('button', { name: '中文' }).first().click();
     await expect(page.getByText('Voice sounds a little sad', { exact: true })).toBeVisible();
     await transcript.screenshot({ path: testInfo.outputPath(`conversations-voice-${width}-en.png`) });
+  });
+}
+
+// ── The list of chats and the one that is open (the user's design of 20 Dec 2026) ──
+
+const many = (count: number) => Array.from({ length: count }, (_, index) => ({ ...item, id: `c${index}`, summary: `第 ${index + 1} 次聊天`, mood: 'happy',
+  started_at: new Date(Date.now() - (index + 1) * 5 * 3600_000).toISOString(), ended_at: new Date(Date.now() - (index + 1) * 5 * 3600_000 + 60_000).toISOString() }));
+
+async function openMany(page: Page, { count = 9, fail = [] as string[], risk = false, timings = false } = {}) {
+  /** With `hold` each deletion waits: `held[0](false)` then answers the first one with a failure. */
+  const server = { chats: many(count), fail, deleted: [] as string[], asked: [] as string[], hold: false, held: [] as ((works: boolean) => void)[] };
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedSession(page);
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url()), path = url.pathname;
+    if (server.hold && route.request().method() === 'DELETE' && !await new Promise<boolean>(resolve => { server.held.push(resolve); })) {
+      return route.fulfill({ status: 503, json: {} });
+    }
+    if (server.fail.includes(`${route.request().method()} ${path}`)) return route.fulfill({ status: 503, json: {} });
+    if (path === '/api/consent/status') return route.fulfill({ json: { terms_version: '2026-10', core_current: true, robot_current: true, scopes: {} } });
+    if (path === '/api/conversations') {
+      const offset = Number(url.searchParams.get('offset')), limit = Number(url.searchParams.get('limit'));
+      return route.fulfill({ json: { items: server.chats.slice(offset, offset + limit), total: server.chats.length, has_more: false } });
+    }
+    if (path === '/api/conversations/metrics/summary') {
+      return route.fulfill({ json: { days: 7, turns: 2, stages: timings ? { llm_ms: { count: 2, median_ms: 1180, p90_ms: 2400 } } : {}, fallback_rate: null, models: [] } });
+    }
+    const id = path.split('/').pop()!;
+    if (route.request().method() === 'DELETE') {
+      server.deleted.push(id);
+      server.chats = server.chats.filter(chat => chat.id !== id);
+      return route.fulfill({ json: { deleted: id } });
+    }
+    if (path.startsWith('/api/conversations/')) {
+      server.asked.push(id);
+      const say = (index: number) => ({ ...(index % 2 ? patient(`${id} 我說 ${index}`, emotion(null)) : { ...reachy(`${id} 小慈說 ${index}`), metrics: { server: { llm_ms: 1040 } } }), flagged: risk && index === 1 });
+      return route.fulfill({ json: { ...server.chats.find(chat => chat.id === id), risk_flag: risk, model: 'm', turns: Array.from({ length: id === 'c1' ? 30 : 3 }, (_, index) => say(index)) } });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.goto('/conversations');
+  return server;
+}
+
+const thread = (page: Page) => page.getByRole('article', { name: '與小慈的對話' });
+const cards = (page: Page) => page.getByRole('region', { name: /對話$/ }).getByRole('button', { name: /次聊天/ });
+
+test('the newest chat stands open; another one is pressed and comes into view, four at a time', async ({ page }) => {
+  await openMany(page);
+  await expect(cards(page)).toHaveCount(4);
+  await expect(cards(page).first()).toHaveAttribute('aria-pressed', 'true');
+  await expect(thread(page)).toContainText('c0 小慈說 0');
+  await cards(page).nth(1).click();
+  await expect(cards(page).nth(1)).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('heading', { name: '與小慈的對話' })).toBeFocused();
+  await expect(page.getByRole('heading', { name: '與小慈的對話' })).toBeInViewport();
+  // 30 sentences: the first 12, and the rest when asked for
+  await expect(thread(page).getByText(/^c1 /)).toHaveCount(12);
+  await page.getByRole('button', { name: '看完整的對話（共 30 句）' }).click();
+  await expect(thread(page).getByText(/^c1 /)).toHaveCount(30);
+
+  await page.getByRole('button', { name: '較早的' }).click();
+  await expect(page.getByRole('heading', { name: '更早的對話' })).toBeInViewport();
+  await expect(thread(page)).toContainText('c4 小慈說 0');
+  await page.getByRole('button', { name: '較早的' }).click();
+  await expect(cards(page)).toHaveCount(1);
+  await expect(page.getByRole('button', { name: '較早的' })).toHaveCount(0);
+  await page.getByRole('button', { name: '較新的' }).click();
+  await expect(cards(page)).toHaveCount(4);
+});
+
+test('deleting a chat asks first, says when it failed, and an emptied page goes back to the one before', async ({ page }) => {
+  const server = await openMany(page, { count: 5, fail: ['DELETE /api/conversations/c4'] });
+  await page.getByRole('button', { name: '較早的' }).click();
+  await expect(thread(page)).toContainText('c4 小慈說 0');
+  await page.getByRole('button', { name: '刪除這段對話' }).click();
+  const asked = page.getByRole('dialog', { name: '要刪除這段對話和摘要嗎？' });
+  await asked.getByRole('button', { name: '保留' }).click();
+  await page.getByRole('button', { name: '刪除這段對話' }).click();
+  await asked.getByRole('button', { name: '刪除' }).click();
+  await expect(asked.getByRole('alert')).toHaveText('沒有刪除成功，請再試一次。');
+  server.fail = [];
+  await asked.getByRole('button', { name: '刪除' }).click();
+  await expect(asked).toHaveCount(0);
+  expect(server.deleted).toEqual(['c4']);
+  await expect(cards(page)).toHaveCount(4);
+  await expect(page.getByRole('heading', { name: '最近對話' })).toBeVisible();
+});
+
+test('a list or a chat that cannot be read says so and can be tried again', async ({ page }) => {
+  const server = await openMany(page, { fail: ['GET /api/conversations'] });
+  await expect(page.getByRole('alert')).toContainText('現在讀不到聊天紀錄');
+  await expect(page.getByText('目前還沒有聊天紀錄')).toHaveCount(0);
+  server.fail = ['GET /api/conversations/c0'];
+  await page.getByRole('button', { name: '再試一次' }).click();
+  await expect(cards(page)).toHaveCount(4);
+  await expect(page.getByRole('alert')).toContainText('這段對話打不開');
+  server.fail = [];
+  await page.getByRole('button', { name: '再試一次' }).click();
+  await expect(thread(page)).toContainText('c0 小慈說 0');
+});
+
+test('the safety mark is in words; the response times are for staff and only there when asked for', async ({ page }) => {
+  await openMany(page, { risk: true, timings: true });
+  await expect(thread(page)).toContainText('已發出安全提醒');
+  await expect(column(page, 'c0 我說 1')).toContainText('這句話發出了安全提醒');
+  await expect(page.getByText(/回覆 1\.0 秒|1\.2 秒/)).toHaveCount(0);
+  await page.getByRole('button', { name: '顯示回應時間（工作人員用）' }).click();
+  await expect(thread(page).getByText('回覆 1.0 秒')).toHaveCount(2);
+  await page.getByRole('button', { name: /^回應時間（最近 7 天）/ }).click();
+  await expect(page.getByRole('row', { name: /AI 撰寫回覆 1\.2 秒 2\.4 秒/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: '下載時間紀錄（CSV）' })).toBeVisible();
+});
+
+for (const late of ['failed', 'done'] as const) {
+  test(`a deletion under way keeps its window; without an answer it can be left, and the late answer (${late}) stays with its own chat`, async ({ page }) => {
+    await page.clock.install();
+    const server = await openMany(page, { count: 3 });
+    server.hold = true;
+    await expect(thread(page)).toContainText('c0 小慈說 0');
+    await page.getByRole('button', { name: '刪除這段對話' }).click();
+    const asked = page.getByRole('dialog', { name: '要刪除這段對話和摘要嗎？' });
+    await asked.getByRole('button', { name: '刪除' }).click();
+    // Being deleted: no way out, with the button, the keyboard or a press beside the window
+    await expect(asked.getByRole('button', { name: '保留' })).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Tab');
+    await page.mouse.click(5, 500);
+    await expect(asked).toBeVisible();
+    expect(await asked.evaluate(box => box.contains(document.activeElement))).toBe(true);
+    // No answer: it says so, and can be left
+    await page.clock.fastForward(11_000);
+    await expect(asked.getByRole('alert')).toContainText('還沒收到回覆');
+    await asked.getByRole('button', { name: '關閉' }).click();   // not "保留": nobody knows whether it was kept
+    await expect(asked).toHaveCount(0);
+
+    await cards(page).nth(1).click();
+    await expect(thread(page)).toContainText('c1 小慈說 0');
+    await page.getByRole('button', { name: '刪除這段對話' }).click();
+    const answered = page.waitForResponse(response => response.request().method() === 'DELETE');
+    server.held[0](late === 'done');
+    await answered;
+    await page.clock.runFor(500);
+    await expect(asked).toBeVisible();   // still c1's question
+    await expect(asked.getByRole('alert')).toHaveCount(0);
+    await expect(cards(page)).toHaveCount(late === 'failed' ? 3 : 2);
+    await expect(thread(page)).toContainText('c1 小慈說 0');
+  });
+}
+
+test('pressed again after no answer, a chat that is already gone counts as deleted', async ({ page }) => {
+  await page.clock.install();
+  const server = await openMany(page, { count: 2 });
+  server.hold = true;
+  await page.getByRole('button', { name: '刪除這段對話' }).click();
+  const asked = page.getByRole('dialog');
+  await asked.getByRole('button', { name: '刪除' }).click();
+  await page.clock.fastForward(11_000);
+  await expect(asked.getByRole('alert')).toContainText('還沒收到回覆');
+  server.hold = false;
+  server.chats = server.chats.slice(1);   // the first request did arrive
+  await page.route('**/api/conversations/c0', route => (route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 404, json: { detail: 'Conversation not found' } }) : route.fallback()));
+  await asked.getByRole('button', { name: '刪除' }).click();
+  await expect(asked).toHaveCount(0);
+  await expect(cards(page)).toHaveCount(1);
+});
+
+for (const order of ['the second one worked', 'the first one worked after all'] as const) {
+  test(`pressed again after no answer, only the newest press may say that it failed (${order})`, async ({ page }) => {
+    await page.clock.install();
+    const server = await openMany(page, { count: 3 });
+    server.hold = true;
+    await page.getByRole('button', { name: '刪除這段對話' }).click();
+    const asked = page.getByRole('dialog', { name: '要刪除這段對話和摘要嗎？' });
+    const press = () => asked.getByRole('button', { name: '刪除' }).click();
+    const answer = async (which: number, works: boolean) => {
+      const answered = page.waitForResponse(response => response.request().method() === 'DELETE');
+      server.held[which](works);
+      await answered;
+      await page.clock.runFor(300);
+    };
+    await press();
+    await page.clock.fastForward(11_000);
+    await press();
+    await expect.poll(() => server.held.length).toBe(2);
+    if (order === 'the second one worked') {
+      await answer(0, false);   // the first press failed at last, while the second is under way: nothing is said
+      await expect(asked.getByRole('alert')).toHaveCount(0);
+      await expect(asked.getByRole('button', { name: '保留' })).toBeDisabled();
+      await answer(1, true);
+    } else {
+      await answer(1, false);   // the newest press failed: that is said, and it can be pressed again
+      await expect(asked.getByRole('alert')).toHaveText('沒有刪除成功，請再試一次。');
+      await expect(asked.getByRole('button', { name: '保留' })).toBeEnabled();
+      await answer(0, true);
+    }
+    await expect(asked).toHaveCount(0);
+    await expect(cards(page)).toHaveCount(2);
+  });
+}
+
+for (const onKebbi of [true, false]) {
+  test(`the response times can be downloaded ${onKebbi ? 'elsewhere, as Kebbi says' : 'on a phone or computer'}`, async ({ page }) => {
+    if (onKebbi) await page.addInitScript(() => { Object.assign(window, { Kebbi: { state: () => 'ready', connect: () => true } }); });
+    await openMany(page, { timings: true });
+    await page.getByRole('button', { name: /^回應時間（最近 7 天）/ }).click();
+    await expect(page.getByRole('button', { name: '下載時間紀錄（CSV）' })).toHaveCount(onKebbi ? 0 : 1);
+    await expect(page.getByText('請用手機或電腦登入後下載。')).toHaveCount(onKebbi ? 1 : 0);
   });
 }

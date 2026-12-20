@@ -85,23 +85,3 @@ def test_recall_includes_up_to_three_prior_in_use_versions():
                                "散步", date(2026, 11, 18))
     assert [item["text"] for item in ranked[0]["earlier"]] == [row["text"] for row in older[:3]]
     assert ranked[0]["mentions"] == 5
-
-
-def test_graph_has_hubs_mentions_and_same_chat_links():
-    chat = uuid4()
-    person = fact("person", "daughter", "女兒是我的家人", source="chat", conversation_id=chat)
-    like = fact("like", "eating", "女兒陪我吃巧克力", source="chat", conversation_id=chat)
-    result = asyncio.run(memory_graph.graph(Conn([person, like]), 7))
-    assert {node["id"] for node in result["nodes"]} >= {"me", "person:daughter", "group:likes",
-                                                         str(person["memory_id"]), str(like["memory_id"])}
-    assert {link["type"] for link in result["links"]} >= {"has", "about", "mentions", "same_chat"}
-    assert {"source": str(like["memory_id"]), "target": "person:daughter", "type": "mentions"} in result["links"]
-
-
-def test_graph_caps_fact_nodes_at_forty():
-    current = [fact("like", f"like_{i}", f"喜歡散步{i}", i) for i in range(41)]
-    result = asyncio.run(memory_graph.graph(Conn(current), 7))
-    ids = {str(row["memory_id"]) for row in current}
-    fact_nodes = [node for node in result["nodes"] if node["id"] in ids]
-    assert len(fact_nodes) == 40
-    assert fact_nodes[0]["id"] == str(current[0]["memory_id"])

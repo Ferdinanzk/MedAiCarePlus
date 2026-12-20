@@ -2,6 +2,8 @@
 // medication-create payload for each one the user keeps. Pure functions (no i18n, no fetch), so
 // tests/scan.unit.ts runs them with `node --experimental-strip-types --test tests/scan.unit.ts`.
 
+import { atOwnTimes, clockTimes } from './when-taken.ts';
+
 export type DoseForm = 'solid_oral' | 'liquid' | 'inhaler' | 'injection' | 'topical' | 'other';
 export const DOSE_FORMS: DoseForm[] = ['solid_oral', 'liquid', 'inhaler', 'injection', 'topical', 'other'];
 
@@ -94,6 +96,8 @@ export interface Renewal {
   medId: number; addPills: number; oldPills: number; oldLastDay: string; newLastDay: string;
   /** The new last day was worked out from the paper's days, so it is a course end (not a printed date). */
   fromDays: boolean;
+  /** The paper's dose times at the clock times the patient has set (when-taken.atOwnTimes), when one is not the usual. */
+  ownTimes?: Partial<Record<TimeSlot, boolean>> & { custom_times?: string[] };
 }
 
 /** One editable medicine card. Number fields are kept as the text the user typed. */
@@ -339,7 +343,8 @@ export function activeMedicineOf(row: unknown): ActiveMedicine {
 }
 
 /**
- * Whether a card takes the medicine as the patient's list does: form, amount, as needed, times, dose days,
+ * Whether a card takes the medicine as the patient's list does: form, amount, as needed, times (a part of the day
+ * the paper names is the time the patient has set for it), dose days,
  * strength, and a limit the paper states (a number other than the stored one; a stored null is the default). A
  * limit the card does not state changes nothing. A medicine taken only on some days of the week is always
  * 'changed': a paper cannot say so.
@@ -347,7 +352,7 @@ export function activeMedicineOf(row: unknown): ActiveMedicine {
 export function sameWay(draft: MedicineDraft, medicine: ActiveMedicine): 'same' | 'changed' | 'unknown' {
   const schedule = medicine.schedule_time;
   const strength = sameStrength(draft.dosage, medicine.dosage ?? '');
-  const times = (list: string[]) => JSON.stringify([...list].sort());
+  const ownTimes = atOwnTimes({ ...draft.slots, custom_times: draft.customTimes }, schedule);
   const weekdays = schedule?.weekdays;
   const someDays = Array.isArray(weekdays) && ![1, 2, 3, 4, 5, 6, 7].every((day) => weekdays.includes(day));
   const limits = doseLimits(draft);
@@ -356,8 +361,8 @@ export function sameWay(draft: MedicineDraft, medicine: ActiveMedicine): 'same' 
   const changed = draft.doseForm !== (medicine.dose_form ?? 'solid_oral')
     || Number(draft.unitsPerDose || 1) !== (medicine.units_per_dose ?? 1)
     || draft.asNeeded !== (medicine.prescription_meta?.as_needed === true)
-    || SLOTS.some((slot) => draft.slots[slot] !== (schedule?.[slot] === true))
-    || times(draft.customTimes) !== times(schedule?.custom_times ?? [])
+    || MEAL_SLOTS.some((slot) => draft.slots[slot] !== (schedule?.[slot] === true))
+    || clockTimes(ownTimes).join() !== clockTimes(schedule).join()
     || someDays
     || strength === 'different'
     || otherLimit;
@@ -409,6 +414,9 @@ export function renewalFor(draft: MedicineDraft, medicine: ActiveMedicine, resul
       newLastDay = '';
     }
   }
+  const { morning, noon, night, bedtime } = draft.slots;
+  const times = { morning, noon, night, bedtime, custom_times: draft.customTimes };
+  const ownTimes = atOwnTimes(times, medicine.schedule_time);
   return {
     medId: medicine.id,
     addPills: Number.isFinite(stock) && stock > 0 ? stock : 0,
@@ -416,6 +424,7 @@ export function renewalFor(draft: MedicineDraft, medicine: ActiveMedicine, resul
     oldLastDay: medicine.use_before ?? '',
     newLastDay,
     fromDays,
+    ...(ownTimes !== times && { ownTimes }),
   };
 }
 
@@ -618,11 +627,16 @@ export function medicationPayload(draft: MedicineDraft, result: ScanResult) {
 
 /**
  * The card as the medicine would stand after its renewal: its new last day in place of the paper's, marked a course
- * end only when it was worked out from the days (a printed date is never one, though the card has days).
+ * end only when it was worked out from the days (a printed date is never one, though the card has days), and its dose
+ * times at the patient's own clock times.
  */
 export function renewalPayload(draft: MedicineDraft, result: ScanResult): ReturnType<typeof medicationPayload> {
   const renewal = draft.renewal;
   const body = medicationPayload({ ...draft, lastDay: renewal?.newLastDay ?? '' }, result);
   const courseEnd = renewal?.fromDays ? renewal.newLastDay : undefined;
-  return { ...body, prescription_meta: { ...body.prescription_meta, course_end: courseEnd } };
+  return {
+    ...body,
+    schedule_time: body.schedule_time && { ...body.schedule_time, ...renewal?.ownTimes },
+    prescription_meta: { ...body.prescription_meta, course_end: courseEnd },
+  };
 }

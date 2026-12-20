@@ -672,6 +672,26 @@ def test_post_chat_work_waits_for_a_late_risk_check_still_running(world):
     assert world.model_calls == [] and world.chat["mood"] == "unknown"
 
 
+def test_post_chat_work_waits_for_the_last_words_however_long_they_take(world, monkeypatch):
+    """The last words of a chat ended on the web page (live_web_end) belong in its summary, and their risk check, which
+    reading them brings, comes first: a fixed limit let the summary go ahead without them."""
+    monkeypatch.setattr(after_chat, "risk_check_wait", lambda: 0.1)
+
+    async def scenario():
+        async def judged():
+            await asyncio.sleep(0.05)
+            world.chat["risk_flag"] = True
+
+        async def read():
+            await asyncio.sleep(0.3)
+            after_chat.track_risk_check(CID, asyncio.create_task(judged()))
+
+        after_chat.track_reading(CID, asyncio.create_task(read()))
+        return await after_chat.process(CID, 7), after_chat._reading
+
+    assert asyncio.run(scenario()) == ("skipped", {}) and world.model_calls == []
+
+
 def test_the_wait_for_a_late_risk_check_is_bounded(world, monkeypatch):
     monkeypatch.setattr(after_chat, "risk_check_wait", lambda: 0.1)
 

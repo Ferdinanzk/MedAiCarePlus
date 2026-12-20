@@ -137,6 +137,8 @@ async def vision(session_id: str = Form(...), generation: str = Form(...),
 async def outcome(payload: OutcomePayload, account: dict = Depends(current_account)):
     state = get_session(account, payload.session_id, payload.generation)
     async with state.lock:
+        if state.ended:   # while it waited: once /end has answered, nothing of the session records a dose any more
+            raise HTTPException(409, "Session expired or belongs to another account")
         candidate = state.candidate
         if not candidate or candidate["event_id"] != payload.event_id:
             raise HTTPException(409, "Event does not belong to the current session")

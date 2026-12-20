@@ -708,6 +708,8 @@ ALTER TABLE line_photo_draft ADD CONSTRAINT line_photo_draft_status_check
     CHECK (status IN ('reading', 'pending', 'saved', 'failed', 'refused', 'discarded'));
 
 -- Face vectors (8 Nov 2026): face login keeps the 256 numbers of each registration photo, never the photo.
+-- Since 19 Dec 2026 only the previous server version reads this table (services/face_vectors.py): it is kept as it is
+-- so that that version can come back.
 CREATE TABLE IF NOT EXISTS face_vector (
     vector_id BIGSERIAL PRIMARY KEY,
     u_id INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,
@@ -717,3 +719,25 @@ CREATE TABLE IF NOT EXISTS face_vector (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_face_vector_user ON face_vector(u_id, created_at DESC);
+
+-- ArcFace vectors (19 Dec 2026, services/arcface.py): the 512 numbers of each registration photo. A table of its own,
+-- because the numbers of two models must never be compared; the account's label is "user".face_label.
+CREATE TABLE IF NOT EXISTS arcface_vector (
+    vector_id BIGSERIAL PRIMARY KEY,
+    u_id INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,
+    vector BYTEA NOT NULL CHECK (octet_length(vector) = 2048),
+    source VARCHAR(10) NOT NULL CHECK (source IN ('enroll', 'photo')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_arcface_vector_user ON arcface_vector(u_id);
+
+-- What a person saved once (20 Dec 2026, services/save_once.py): a page without an answer asks again with the same id, and
+-- gets the first answer instead of a second medicine or refill. Kept 400 days (conversation_retention_job).
+CREATE TABLE IF NOT EXISTS saved_request (
+    u_id INTEGER NOT NULL REFERENCES "user"(u_id) ON DELETE CASCADE,
+    request_id UUID NOT NULL,
+    kind VARCHAR(40) NOT NULL,                       -- what was added, and to which medicine
+    answer JSONB,                                    -- written in the same transaction
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (u_id, request_id)
+);

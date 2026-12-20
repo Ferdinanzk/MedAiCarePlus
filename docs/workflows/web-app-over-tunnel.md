@@ -10,7 +10,7 @@ Line numbers below are from the working tree of 15 Nov.
 The web app runs on one laptop at home. Before 15 Nov it could only be opened on the same Wi-Fi, over plain `http`,
 and a phone's browser refuses to open the camera on a plain `http` page, so face login and the Scan camera did not
 work on a phone. Now the Cloudflare tunnel that already carries LINE's webhook has a second hostname,
-`medcareplus.ferexpro.my.id`, that leads to the whole web app. It gives the app a fixed `https` address that works
+`medcare.example.com`, that leads to the whole web app. It gives the app a fixed `https` address that works
 from any network. Cloudflare Access (part of "Zero Trust") stands in front of it: a visitor first proves an allowed
 email address with a one-time code, and only then sees the app's own login page. The LINE hostname is unchanged: it
 still reaches only the webhook and the dose-video links. The robot's port (8001) is not part of this door. Since
@@ -19,7 +19,7 @@ far: [robot-over-tunnel.md](robot-over-tunnel.md).
 
 ## The flow
 
-1. **The phone opens `https://medcareplus.ferexpro.my.id`**, typed by hand or through the 「打開 App Open the app」
+1. **The phone opens `https://medcare.example.com`**, typed by hand or through the 「打開 App Open the app」
    button that LINE sends after 「修改 Change items」 (`app/services/line_photo.py:224`).
 2. **Cloudflare Access checks the visitor first.** With no Access session in that browser, Cloudflare answers 302
    to its own login page. The visitor types an email address and presses "Send login code". Cloudflare sends a code
@@ -46,7 +46,7 @@ far: [robot-over-tunnel.md](robot-over-tunnel.md).
 
 ```mermaid
 flowchart TD
-    P["Phone or other computer"] -->|"https://medcareplus.ferexpro.my.id"| A{"Cloudflare Access:<br/>session for an allowed email?"}
+    P["Phone or other computer"] -->|"https://medcare.example.com"| A{"Cloudflare Access:<br/>session for an allowed email?"}
     A -- no --> O["Access login page:<br/>email, then a one-time code"]
     O --> A
     A -- yes --> T["Cloudflare tunnel route:<br/>http://line-webhook-proxy:8081"]
@@ -54,7 +54,7 @@ flowchart TD
     C --> N{"nginx, server on port 8081"}
     N -- "/api/device/*, /docs, /redoc, /openapi.json" --> X["404"]
     N -- everything else --> APP["app:8000, the web app<br/>(its own login and consent)"]
-    L["LINE's servers"] -->|"https://line.ferexpro.my.id"| T2["route: http://line-webhook-proxy:8080"]
+    L["LINE's servers"] -->|"https://line.example.com"| T2["route: http://line-webhook-proxy:8080"]
     T2 --> C
     C --> N2{"nginx, server on port 8080"}
     N2 -- "webhook, dose-video links" --> APP
@@ -155,7 +155,7 @@ def change_messages(draft_id: str) -> list[dict]:
     return messages
 ```
 
-`.env` has `APP_LINK_URL=https://medcareplus.ferexpro.my.id` since 15 Nov. The app reads it only at start. With it
+`.env` has `APP_LINK_URL=https://medcare.example.com` since 15 Nov. The app reads it only at start. With it
 set, the answer to 「修改 Change items」 has the 「打開 App Open the app」 button, and a Save all that leaves
 medicines out ends with `<APP_LINK_URL>/scan`.
 
@@ -163,12 +163,12 @@ medicines out ends with `<APP_LINK_URL>/scan`.
 
 | Setting | Where | Value on 15 Nov | What it does |
 |---|---|---|---|
-| Tunnel route for the app | Cloudflare dashboard, the tunnel's published application routes | `medcareplus.ferexpro.my.id` to `http://line-webhook-proxy:8081` | Sends the app hostname to the proxy's second server. Cloudflare creates the DNS record (a CNAME to the tunnel). |
-| Tunnel route for LINE | same place | `line.ferexpro.my.id` to `http://line-webhook-proxy:8080` | Unchanged. See [line-tunnel.md](line-tunnel.md). |
+| Tunnel route for the app | Cloudflare dashboard, the tunnel's published application routes | `medcare.example.com` to `http://line-webhook-proxy:8081` | Sends the app hostname to the proxy's second server. Cloudflare creates the DNS record (a CNAME to the tunnel). |
+| Tunnel route for LINE | same place | `line.example.com` to `http://line-webhook-proxy:8080` | Unchanged. See [line-tunnel.md](line-tunnel.md). |
 | One-time PIN | Cloudflare dashboard, Zero Trust, Integrations, Identity providers | added | Lets Access send login codes by email. A new Zero Trust organization has only the "Cloudflare" login method, which lets in members of the Cloudflare account only. |
-| Access application | Cloudflare dashboard, Zero Trust, Access, Applications | self-hosted, hostname `medcareplus.ferexpro.my.id`, login method One-time PIN | Puts the Access login in front of every path of the hostname. |
+| Access application | Cloudflare dashboard, Zero Trust, Access, Applications | self-hosted, hostname `medcare.example.com`, login method One-time PIN | Puts the Access login in front of every path of the hostname. |
 | Access policy | inside that application | Allow, Emails: the addresses that may open the app | Who gets a code. The addresses are kept in the dashboard only, not in this repository. |
-| `APP_LINK_URL` | `.env` | `https://medcareplus.ferexpro.my.id` | The address in LINE's 「打開 App」 button. Empty: the answer has no button. |
+| `APP_LINK_URL` | `.env` | `https://medcare.example.com` | The address in LINE's 「打開 App」 button. Empty: the answer has no button. |
 | `CLOUDFLARE_TUNNEL_TOKEN` | `.env` | secret | Unchanged: one tunnel carries both hostnames. Never print or commit it. |
 
 ## Set it up again (a new domain, a new Cloudflare account, another laptop)
@@ -215,9 +215,9 @@ Expected on 15 Nov: 200, 404, 404. Also 200 for `/` and `/scan`, 401 for `/api/l
 **From outside** (any computer; `-D -` prints the answer's headers):
 
 ```powershell
-curl.exe -s -D - -o NUL https://medcareplus.ferexpro.my.id/health
-curl.exe -s -o NUL -w "%{http_code}`n" -X POST -H "Content-Type: application/json" -d "{}" https://line.ferexpro.my.id/api/notify/webhook/line
-curl.exe -s -o NUL -w "%{http_code}`n" https://line.ferexpro.my.id/health
+curl.exe -s -D - -o NUL https://medcare.example.com/health
+curl.exe -s -o NUL -w "%{http_code}`n" -X POST -H "Content-Type: application/json" -d "{}" https://line.example.com/api/notify/webhook/line
+curl.exe -s -o NUL -w "%{http_code}`n" https://line.example.com/health
 ```
 
 - With Access on, the first answers **302** with a `Location` on `<team>.cloudflareaccess.com`, for every path

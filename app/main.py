@@ -81,46 +81,13 @@ async def lifespan(app: FastAPI):
         check_ai_settings(ai_settings.current())
         await register_documents(conn)   # after the AI settings: the notices name the services in use
     FaceRecognitionService.get_instance()
-    try:   # face login's gallery: the face_vector rows (the photo folder is no longer read); counts only, no labels
-        labels = await face_vectors.reload()
-        log.info("[FaceRecognition] gallery loaded from the face vectors: %d label(s)", labels)
-    except Exception as error:
-        log.warning("[FaceRecognition] the face vectors were not loaded (%s): the gallery is empty",
-                    type(error).__name__)
-    try:
-        unconverted = await face_vectors.photos_without_vectors()
-        if unconverted:
-            log.warning("[FaceRecognition] %d face photo(s) in the photo folder have no face vectors (not converted "
-                        "yet, or skipped by the conversion), so face login, the robot and the intake monitor do not "
-                        "recognise them", unconverted)
-    except Exception as error:
-        log.warning("[FaceRecognition] the photo folder check failed (%s)", type(error).__name__)
+    await start_faces()
     EmotionService.get_instance()
     OCRService.get_instance()
     LineService.get_instance()
     IntakeDetectionService.get_instance()
     LandmarkService.get_instance()
-    models = {name: bool(getattr(service, "_available", False)) for name, service in (
-        ("face_recognition", FaceRecognitionService), ("emotion", EmotionService), ("ocr", OCRService),
-        ("intake_detection", IntakeDetectionService), ("landmarks", LandmarkService))}
-    # The speech-emotion model (services/voice_emotion.py) is optional: loaded now so the first utterance does not
-    # wait for it, reported on the same line, and never what makes this stage fail
-    from app.services.voice_emotion import VoiceEmotionModel
-    voice = await asyncio.get_running_loop().run_in_executor(None, VoiceEmotionModel.get)
-    # The attention gate's listener (services/side_talk.py: name spotter, SenseVoice) is optional too, and only for
-    # live chats, family calls (which hear the patient's answer with it) and the wake call's name check (services/
-    # wake.py, with LIVE_VOICE_TEST whatever LIVE_ATTENTION says): loaded now so none waits for it, and the heartbeat's
-    # wake_call (wake.models_ready) is true from the start
-    attention_models = "off"
-    if config.LIVE_VOICE_TEST or config.FAMILY_CALL:
-        from app.services.side_talk import Models as AttentionModels
-        loaded = await asyncio.get_running_loop().run_in_executor(None, AttentionModels.get)
-        attention_models = "ok" if loaded.names and loaded.words else ("partial" if loaded.names or loaded.words
-                                                                       else "missing")
-    startup_report.mark("models", all(models.values()),
-                        ", ".join(f"{name} {'ok' if ok else 'MISSING'}" for name, ok in models.items())
-                        + f", voice_emotion {'ok' if voice.available else 'off'}"
-                        + f", attention {attention_models}", warn=True)
+    await mark_models()
     liveness = LivenessService.get_instance()
     liveness.warm_up()
     startup_report.mark("liveness", *startup_report.liveness(liveness), warn=True)
@@ -143,10 +110,68 @@ async def lifespan(app: FastAPI):
     from app.services import demo_medicine
     demo_medicine.start()
     yield
+    from app.services import live_web_end
+    await live_web_end.settle()   # the last words of a chat ended a moment ago are still being checked
     await demo_medicine.stop()
     await stop_dispatcher()
     stop_scheduler()
     await close_pool()
+
+
+async def start_faces() -> None:
+    """The gallery from the stored face vectors and the `faces` stage: at the start, and again when a missing model file
+    has come (app/serve.py)."""
+    try:   # face login's gallery: the arcface_vector rows (never photos); counts only, no labels
+        labels = await face_vectors.reload()
+        log.info("[FaceRecognition] gallery loaded from the face vectors: %d label(s)", labels)
+    except Exception as error:
+        log.warning("[FaceRecognition] the face vectors were not loaded (%s): the gallery is empty",
+                    type(error).__name__)
+        FaceRecognitionService.problem = "the stored face vectors could not be read"   # the start-up stage says it
+    try:
+        unconverted = await face_vectors.photos_without_vectors()
+        if unconverted:
+            log.warning("[FaceRecognition] %d face photo(s) in the photo folder have no face vectors (not converted "
+                        "yet, or skipped by the conversion), so face login, the robot and the intake monitor do not "
+                        "recognise them", unconverted)
+    except Exception as error:
+        log.warning("[FaceRecognition] the photo folder check failed (%s)", type(error).__name__)
+    try:
+        to_ask, locked_out = await face_vectors.to_ask(), await face_vectors.locked_out()
+    except Exception as error:
+        to_ask, locked_out = None, 0
+        log.warning("[FaceRecognition] who must register a face could not be read (%s)", type(error).__name__)
+    if to_ask:
+        log.warning("[FaceRecognition] account(s) %s have no usable face vector: 小慈 cannot find them at medicine time "
+                    "and face login does not know them until they register their face in the app",
+                    ", ".join(map(str, to_ask)))
+    startup_report.mark("faces", *startup_report.faces(FaceRecognitionService, to_ask, locked_out),
+                        warn=getattr(FaceRecognitionService, "problem", None) is None)
+
+
+async def mark_models() -> None:
+    """The `models` stage: what is loaded now. Called when start_faces is."""
+    models = {name: bool(getattr(service, "_available", False)) for name, service in (
+        ("face_recognition", FaceRecognitionService), ("emotion", EmotionService), ("ocr", OCRService),
+        ("intake_detection", IntakeDetectionService), ("landmarks", LandmarkService))}
+    # The speech-emotion model (services/voice_emotion.py) is optional: loaded now so the first utterance does not
+    # wait for it, reported on the same line, and never what makes this stage fail
+    from app.services.voice_emotion import VoiceEmotionModel
+    voice = await asyncio.get_running_loop().run_in_executor(None, VoiceEmotionModel.get)
+    # The attention gate's listener (services/side_talk.py: name spotter, SenseVoice) is optional too, and only for
+    # live chats, family calls (which hear the patient's answer with it) and the wake call's name check (services/
+    # wake.py, with LIVE_VOICE_TEST whatever LIVE_ATTENTION says): loaded now so none waits for it, and the heartbeat's
+    # wake_call (wake.models_ready) is true from the start
+    attention_models = "off"
+    if config.LIVE_VOICE_TEST or config.FAMILY_CALL:
+        from app.services.side_talk import Models as AttentionModels
+        loaded = await asyncio.get_running_loop().run_in_executor(None, AttentionModels.get)
+        attention_models = "ok" if loaded.names and loaded.words else ("partial" if loaded.names or loaded.words
+                                                                       else "missing")
+    startup_report.mark("models", all(models.values()),
+                        ", ".join(f"{name} {'ok' if ok else 'MISSING'}" for name, ok in models.items())
+                        + f", voice_emotion {'ok' if voice.available else 'off'}"
+                        + f", attention {attention_models}", warn=True)
 
 
 app = FastAPI(title="MedAiCarePlus", version="1.0.0", lifespan=lifespan)

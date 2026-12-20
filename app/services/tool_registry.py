@@ -53,7 +53,7 @@ EMOTION_RECENT_SECONDS = 30.0    # get_current_emotion averages the server's unc
                                  # pools the patient's voice reading and words this recent with them)
 DETECTOR_CONFIDENCE = 0.70       # record without the patient's word needs the detector at least this sure
 DEFAULT_WATCH_SECONDS = 30
-# A watch this long past its window (until) no longer holds the Reachy card's End conversation (watch_unreported):
+# A watch this long past its window (until) no longer counts as a medicine step under way (watch_unreported):
 # nothing may ever ask for its result again (GPT-Live paused, the talk moved on), and the chat's end reports it to
 # family as unresolved anyway (close)
 WATCH_STALE_GRACE_SECONDS = 15.0
@@ -858,7 +858,7 @@ class ServerCareBackend:
     def watch_unreported(self) -> bool:
         """Whether a watch is open whose reading has not gone to family yet: the chat's end would report it to them as
         unresolved (close). Not once its window ended more than WATCH_STALE_GRACE_SECONDS ago: a watch nobody polls
-        again would otherwise hold the card's End conversation for the rest of the chat."""
+        again would otherwise count as a medicine step for the rest of the chat."""
         watch = self._watch
         return (watch is not None and watch.get("reported") is None
                 and self.monotonic() <= watch["until"] + WATCH_STALE_GRACE_SECONDS)
@@ -1222,6 +1222,8 @@ class ToolRegistry:
         self._calls: dict[object, tuple[float, float]] = {}     # every run going on -> (started, until), call_due
         self._last_call = (float("-inf"), float("-inf"))        # the last run that ended: (started, ended), monotonic
         self.last_dose_check: dict | None = None  # this chat only; context for a spoken medicine offer
+        # End conversation on the web page: every record not yet made asks it whether the claim stands (live_web_end)
+        self.record_gate = None
 
     def hold(self, run: asyncio.Future, *names: str, queued: bool = False) -> None:
         """A FINISH_ON_CLOSE call (a record, a note to family or an alert) that closing GPT-Live leaves to finish
@@ -1298,7 +1300,7 @@ class ToolRegistry:
 
     def watch_unreported(self) -> bool:
         """A camera watch whose reading has not gone to family yet, until WATCH_STALE_GRACE_SECONDS after its window
-        (ServerCareBackend.watch_unreported): the Reachy card's End conversation waits for it
+        (ServerCareBackend.watch_unreported): a medicine step under way
         (live_session.LiveRelay.medicine_busy). The chat's end reports a watch to family as unresolved also after that
         (close)."""
         return self.backend.watch_unreported()
@@ -1405,6 +1407,10 @@ class ToolRegistry:
         step = object()
         self._steps[step] = self.monotonic() + TIMEOUTS.get(name, 10.0)
         try:
+            if name == "record_medication_taken" and self.record_gate is not None and not await self.record_gate():
+                log.warning("live agent tool %s: not recorded; what was said right before End conversation leaves the "
+                            "patient's claim in doubt, or could not be read in time", name)
+                return {"ok": False, "tool": name, "error": "claim_in_doubt"}
             return await self._call(name, args)
         finally:
             del self._steps[step]

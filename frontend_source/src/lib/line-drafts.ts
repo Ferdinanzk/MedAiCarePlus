@@ -1,3 +1,5 @@
+import { fetchWithin } from './api-deadline';
+
 /** Medicine photos the patient sent on LINE, read and waiting: one row is one session (app/routers/api_line_drafts.py). */
 export interface LineDraftRow {
   id: string;
@@ -10,14 +12,8 @@ export interface LineDraftRow {
 /** The waiting LINE lists, newest first; [] when there are none or the list can't be read. */
 export async function lineDraftRows(headers: Record<string, string>): Promise<LineDraftRow[]> {
   if (!headers.Authorization) return [];
-  try {
-    const res = await fetch('/api/line-drafts', { headers });
-    if (!res.ok) return [];
-    const list: unknown = await res.json();
-    return Array.isArray(list) ? (list as LineDraftRow[]) : [];
-  } catch {
-    return [];
-  }
+  const { ok, body } = await fetchWithin('/api/line-drafts', { headers });
+  return ok && Array.isArray(body) ? (body as LineDraftRow[]) : [];
 }
 
 /** Whole hours and minutes until `expiresAt`; null when it is missing, unreadable or already past. */

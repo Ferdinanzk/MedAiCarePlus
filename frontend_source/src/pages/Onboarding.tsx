@@ -1,16 +1,18 @@
 import { useState, useRef, useEffect } from 'react';
-import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { aiApi } from '../lib/ai-api';
 import { getFaceAuthHeaders, getFaceSession, faceLogout } from '../lib/face-auth';
 import { LINE_BOT_QR } from '../lib/line-bot';
-import {
-  Camera,
-  Users,
-  CheckCircle2,
-  ChevronRight,
-  Loader2,
-} from 'lucide-react';
+import { putOffFaceAgain } from '../lib/face-again';
+import Button from '../components/ui/Button';
+import Card, { Panel } from '../components/ui/Card';
+import Disc from '../components/ui/Disc';
+import { TextField } from '../components/ui/Field';
+import { PageTitle } from '../components/ui/Heading';
+import Icon from '../components/ui/Icon';
+import Notice from '../components/ui/Notice';
+import { Steps } from '../components/ui/Steps';
+import { useConfirm } from '../components/ui/useConfirm';
 
 type Step = 1 | 2 | 3;
 
@@ -62,12 +64,61 @@ function setStorage(key: string, value: string) {
 
 const STAGE_ORDER = ['front', 'left', 'right'] as const;
 type PoseDir = 'front' | 'left' | 'right';
+/** The direction the server answers for each of the person's own turns: it names them as the camera sees them
+ *  (get_face_direction: 'left' is a nose towards the picture's left), which is the person's other side. */
+const CAMERA_SEES: Record<PoseDir, PoseDir> = { front: 'front', left: 'right', right: 'left' };
+const POSE_TEXT = { front: 'register.lookStraightAhead', left: 'register.turnLeft', right: 'register.turnRight' } as const;
+
+const HEADING = 'font-headline text-headline-md text-balance text-on-surface';
+const LINE = 'font-body text-body-lg text-pretty text-on-surface-variant';
+
+/** One of the three photos: taken (the photo itself, as a mirror shows it), the next one, or still to come. */
+function PhotoSlot({ photo, next, children }: { photo?: string; next: boolean; children: string }) {
+  return (
+    <li className={`flex min-w-0 flex-col items-center gap-gutter-xs rounded-lg border-2 px-gutter-xs py-gutter-md text-center font-label text-label-md ${
+      photo ? 'border-primary bg-surface-container-lowest text-on-surface'
+        : next ? 'border-dashed border-tertiary bg-tertiary-container/40 text-tertiary'
+          : 'border-dashed border-outline-variant bg-surface-container-lowest text-on-surface-variant'}`}>
+      {photo ? <img src={photo} alt="" className="h-16 w-16 rounded-md object-cover [transform:scaleX(-1)]" />
+        : <Icon name="photo_camera" className="text-headline-md" />}
+      <span className="inline-flex max-w-full flex-wrap items-center justify-center gap-gutter-xs [overflow-wrap:anywhere]">
+        {photo && <Icon name="check_circle_fill" className="text-title-md text-primary" />}{children}
+      </span>
+    </li>
+  );
+}
+
+/** The end of a task, large: what is done, and the way on. */
+function Finished({ title, body }: { title: string; body: string }) {
+  const { t } = useTranslation();
+  return (
+    <Card raised role="status" className="mx-auto w-full max-w-xl items-center text-center">
+      <Disc icon="verified_fill" tone="full" size="lg" />
+      <h2 className="font-headline text-headline-lg text-balance text-on-surface">{title}</h2>
+      <p className={LINE}>{body}</p>
+      <Button look="filled" className="w-full" onClick={() => { window.location.href = '/dashboard'; }}>{t('setup.goHome')}</Button>
+    </Card>
+  );
+}
 
 export default function Onboarding() {
   const { t } = useTranslation();
+  const { ask, confirmWindow } = useConfirm();
+  /** The server's refusal (save_enrollment, in English, photos counted from 0) in the person's own language. */
+  const enrollError = (text = ''): string => {
+    const reason = /^No face/.test(text) ? 'noFace' : /^Two faces/.test(text) ? 'twoFaces'
+      : /^Face too small/.test(text) ? 'tooSmall' : /unavailable/i.test(text) ? 'unavailable' : 'enrollFailed';
+    return t(`setup.${reason}`, { photo: t(`register.${STAGE_ORDER[Number(text.match(/photo (\d)/)?.[1] ?? 0)] ?? 'front'}`) });
+  };
   const videoRef = useRef<HTMLVideoElement>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement>(null);
-  const [step, setStep] = useState<Step>(getSavedStep());
+  // Only the face, for an account that has finished setup before (FaceAgainBanner): registered again, or at last
+  const [faceOnly] = useState(() => {
+    const ask = new URLSearchParams(window.location.search).get('face');
+    return ask === 'again' || ask === 'first' ? ask : null;
+  });
+  const [faceSaved, setFaceSaved] = useState(false);
+  const [step, setStep] = useState<Step>(() => (faceOnly ? 1 : getSavedStep()));
   const [loading, setLoading] = useState(false);
   const [hasContacts, setHasContacts] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -81,6 +132,7 @@ export default function Onboarding() {
   const [countdown, setCountdown] = useState<number | null>(null);  // 3,2,1 or null
   const [enrolling, setEnrolling] = useState(false);
   const [faceError, setFaceError] = useState('');
+  const viewRef = useRef<HTMLDivElement>(null);
   // The server refused the photos (409, nothing saved): this face is already another account's
   // ('face_already_registered'), or it is in the face gallery with no account behind it
   // ('face_registered_without_account': face login cannot sign it in either).
@@ -96,6 +148,11 @@ export default function Onboarding() {
   useEffect(() => {
     poseStageIdxRef.current = poseStageIdx;
   }, [poseStageIdx]);
+
+  // The words, the picture and the refusal under the header, where the person looks.
+  useEffect(() => {
+    if (cameraOn || faceError) viewRef.current?.scrollIntoView({ block: 'start' });
+  }, [cameraOn, faceError]);
 
   // Step 2: Family contact
   const [familyName, setFamilyName] = useState('');
@@ -151,6 +208,7 @@ export default function Onboarding() {
           if (face.enrolled) setStorage('onboarding_face_done', '1');
         }
       } catch { /* offline — fall back to localStorage */ }
+      if (faceOnly) return;
 
       // Whole wizard already finished on a previous device/session?
       let serverComplete = false;
@@ -196,7 +254,7 @@ export default function Onboarding() {
       setStep(getSavedStep());
     };
     checkBackend();
-  }, []);
+  }, [faceOnly]);
 
   // Cleanup camera on unmount
   useEffect(() => {
@@ -339,7 +397,7 @@ export default function Onboarding() {
           setProximity(null);
         }
 
-        const targetDir = STAGE_ORDER[poseStageIdxRef.current] as PoseDir;
+        const targetDir = CAMERA_SEES[STAGE_ORDER[poseStageIdxRef.current] as PoseDir];
 
         if (result.stub) {
           // Stub mode: use pixel-diff stability
@@ -379,7 +437,11 @@ export default function Onboarding() {
       setFaceError('');
       setFaceTaken('');
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
-      if (videoRef.current) videoRef.current.srcObject = stream;
+      if (!videoRef.current) {   // left or skipped while the phone still asked whether the camera is allowed
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      videoRef.current.srcObject = stream;
       setCameraOn(true);
       stagePhotosRef.current = [];
       setCapturedPhotos([]);
@@ -389,7 +451,7 @@ export default function Onboarding() {
       // Start pose detection loop after camera stabilizes
       setTimeout(() => startPoseLoop(), 1500);
     } catch {
-      alert('Camera access denied. Please allow camera permissions.');
+      setFaceError(t('setup.cameraDenied'));
     }
   };
 
@@ -432,23 +494,29 @@ export default function Onboarding() {
         return;
       }
       if (result.error || !result.saved || result.saved.length !== 3) {
-        throw new Error(result.error || 'Face enrollment did not save all three photos. Please try again.');
+        throw new Error(result.error);
       }
       setStorage('onboarding_face_done', '1');
       stopCamera();
-      setStep(2);
+      if (faceOnly) setFaceSaved(true);
+      else setStep(2);
     } catch (cause) {
-      setFaceError(cause instanceof Error ? cause.message : 'Face enrollment failed. Please try again.');
-      // Keep the camera available for a retry, while clearing the old poses.
+      setFaceError(enrollError(cause instanceof Error ? cause.message : undefined));
+      // Keep the camera available for a retry, while clearing the old poses. The next photos wait for the press
+      // (retake), so there is time to read why.
       stagePhotosRef.current = [];
       setCapturedPhotos([]);
       setPoseStageIdx(0);
       holdStartRef.current = null;
       prevFrameRef.current = null;
-      startPoseLoop();
     } finally {
       setEnrolling(false);
     }
+  };
+
+  const retake = () => {
+    setFaceError('');
+    startPoseLoop();
   };
 
   // ── Family ─────────────────────────────────────────────────────────────────
@@ -461,7 +529,7 @@ export default function Onboarding() {
     try {
       const headers = getAuthHeaders();
       if (!headers.Authorization) {
-        setFamilyError('Not logged in. Please complete face registration first.');
+        setFamilyError(t('setup.notLoggedIn'));
         setLoading(false);
         return;
       }
@@ -481,7 +549,7 @@ export default function Onboarding() {
       }
 
       if (!res.ok || !data.code) {
-        setFamilyError(data.detail || 'Could not generate code. Please try again.');
+        setFamilyError(t('setup.codeFailed'));
         setLoading(false);
         return;
       }
@@ -490,312 +558,171 @@ export default function Onboarding() {
       setStorage('onboarding_family_done', '1');
       setHasContacts(true);
     } catch {
-      setFamilyError('Network error. Please check your connection.');
+      setFamilyError(t('settings.networkError'));
     }
 
     setLoading(false);
   };
 
-  // ── Steps config ───────────────────────────────────────────────────────────
-
-  const steps = [
-    { num: 1, label: 'Face', icon: Camera },
-    { num: 2, label: 'Family', icon: Users },
-    { num: 3, label: 'Done', icon: CheckCircle2 },
-  ];
+  // "Skip": the first setup asks once, because 小慈 does not know the person without photos; "Not now" of a person who
+  // was only asked for new photos goes back to the first page.
+  const skipFace = async () => {
+    if (!faceOnly && !await ask(t('setup.skipConfirm'), { yes: t('setup.skip'), no: t('setup.keepGoing') })) return;
+    stopCamera();
+    if (faceOnly) { putOffFaceAgain(); window.location.href = '/dashboard'; return; }
+    setStorage('onboarding_face_done', '1');
+    setStep(2);
+  };
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
+  const pose = STAGE_ORDER[poseStageIdx] ?? 'right';
+  const hint = countdown !== null ? 'holdStill' : proximity === 'too_close' ? 'moveBack' : proximity === 'too_far' ? 'comeCloser'
+    : poseResult?.detected ? 'turnToPose' : 'faceInOval';
+
+  // Nothing on this page works any more without a session: one sentence, one way on.
+  if (sessionExpired) {
+    return (
+      <Card role="alert" raised className="mx-auto w-full max-w-xl items-center text-center">
+        <Disc icon="lock" tone="look" size="lg" />
+        <h1 className="font-headline text-headline-md text-balance text-on-surface">{t('setup.sessionExpired')}</h1>
+        <Button look="filled" icon="login" className="w-full" onClick={handleLogoutAndLogin}>{t('setup.logInAgain')}</Button>
+      </Card>
+    );
+  }
+  if (faceSaved) return <Finished title={t('faceEnroll.savedTitle')} body={t('faceEnroll.savedBody')} />;
+
   return (
-    <div className="min-h-screen bg-[#f8f9ff] flex flex-col">
-      <header className="bg-white border-b border-[#dce9ff] sticky top-0 z-50">
-        <div className="max-w-lg mx-auto px-4 h-14 flex items-center justify-center">
-          <span className="font-semibold text-[#0b1c30]">Setup Wizard</span>
-        </div>
-      </header>
+    <div className="flex flex-col gap-section">
+      <div className="flex flex-col gap-gutter-md">
+        <PageTitle>{t(faceOnly ? `faceEnroll.${faceOnly}Title` : 'setup.title')}</PageTitle>
+        {!faceOnly && <Steps label={t('setup.title')} now={step - 1}
+          steps={[{ label: t('setup.stepPhotos') }, { label: t('setup.stepLine') }, { label: t('register.step3Done') }]} />}
+      </div>
 
-      <main className="flex-1 max-w-lg mx-auto w-full px-4 py-6">
-        {/* Session expired banner */}
-        {sessionExpired && (
-          <div className="mb-4 p-4 bg-amber-50 border border-amber-300 rounded-xl flex flex-col gap-3">
-            <p className="text-sm font-medium text-amber-800">Session expired. Please log in again to continue.</p>
-            <button
-              onClick={handleLogoutAndLogin}
-              className="w-full py-2 bg-amber-500 text-white rounded-xl font-medium hover:bg-amber-600 transition-colors"
-            >
-              Log in again
-            </button>
-          </div>
-        )}
-
-        {/* Step indicators */}
-        <div className="flex justify-between mb-6">
-          {steps.map(({ num, label }) => (
-            <div key={num} className={`flex flex-col items-center gap-1 ${step >= num ? 'text-[#006d36]' : 'text-[#6d7b6d]'}`}>
-              <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold ${
-                step > num ? 'bg-[#006d36] text-white' : step === num ? 'bg-[#4ade80] text-[#006d36]' : 'bg-[#eff4ff]'
-              }`}>
-                {step > num ? <CheckCircle2 className="w-4 h-4" /> : num}
-              </div>
-              <span className="text-sm">{label}</span>
+      {step === 1 && (
+        <Card soft raised className="mx-auto w-full max-w-2xl">
+          {!cameraOn && !faceTaken && (
+            <div className="flex flex-col gap-gutter-xs">
+              <h2 className={HEADING}>{t('setup.photosTitle')}</h2>
+              {faceOnly === 'again' && <p className={LINE}>{t('faceEnroll.againWhy')}</p>}
+              <p className={LINE}>{t('setup.faceIntro')}</p>
             </div>
-          ))}
-        </div>
+          )}
 
-        {/* ── Step 1: Face Enrollment ── */}
-        {step === 1 && (
-          <div className="space-y-4">
-            <h2 className="text-xl font-semibold text-[#0b1c30]">Face Enrollment</h2>
-            <p className="text-sm text-[#3d4a3e]">We'll capture 3 photos to recognize you at login.</p>
+          {faceTaken === 'face_registered_without_account' && (
+            <Notice role="alert" icon="error" tone="look" title={t('faceEnroll.noAccountTitle')}>{t('faceEnroll.noAccountBody')}</Notice>
+          )}
 
-            {faceTaken === 'face_registered_without_account' && (
-              <div role="alert" className="p-4 bg-amber-50 border border-amber-300 rounded-xl space-y-3">
-                <p className="text-base font-semibold text-amber-900">{t('faceEnroll.noAccountTitle')}</p>
-                <p className="text-sm text-amber-900">{t('faceEnroll.noAccountBody')}</p>
-              </div>
+          {faceTaken === 'face_already_registered' && (
+            <>
+              <Notice role="alert" icon="error" tone="look" title={t('faceEnroll.takenTitle')}>{t('faceEnroll.takenBody')}</Notice>
+              <Button look="filled" icon="face" onClick={handleLogoutAndLogin}>{t('faceEnroll.goToFaceLogin')}</Button>
+              <Notice icon="info" action={<Button look="link" to="/privacy-settings" end="chevron_right">{t('faceEnroll.privacy')}</Button>}>
+                {t('faceEnroll.takenThisAccount')}
+              </Notice>
+            </>
+          )}
+
+          <div ref={viewRef} className={`flex-col gap-gutter-md ${cameraOn || faceError ? 'flex' : 'hidden'}`}>
+            {faceError && <Notice role="alert" icon="error" tone="error" title={faceError} />}
+            {faceError && cameraOn && <Button look="filled" icon="photo_camera" onClick={retake}>{t('setup.retake')}</Button>}
+
+            {/* The words are above and below the picture, not on it: they stay readable on a bright camera picture. */}
+            {cameraOn && !faceError && (
+              <p aria-live="polite" className={`flex min-h-[48px] items-center justify-center gap-gutter-sm text-center ${HEADING} ${enrolling ? 'invisible' : ''}`}>
+                {pose === 'left' && <Icon name="arrow_back" className="text-[2.75rem] text-primary" />}
+                {t(POSE_TEXT[pose])}
+                {pose === 'right' && <Icon name="arrow_forward" className="text-[2.75rem] text-primary" />}
+              </p>
             )}
 
-            {faceTaken === 'face_already_registered' && (
-              <div role="alert" className="p-4 bg-amber-50 border border-amber-300 rounded-xl space-y-3">
-                <p className="text-base font-semibold text-amber-900">{t('faceEnroll.takenTitle')}</p>
-                <p className="text-sm text-amber-900">{t('faceEnroll.takenBody')}</p>
-                <button
-                  type="button"
-                  onClick={handleLogoutAndLogin}
-                  className="w-full py-3 bg-[#006d36] text-white text-base font-semibold rounded-xl hover:bg-[#005229] transition-colors"
-                >
-                  {t('faceEnroll.goToFaceLogin')}
-                </button>
-                <p className="text-sm text-amber-800">{t('faceEnroll.takenThisAccount')}</p>
-                <Link to="/privacy-settings" className="inline-block py-2 text-sm text-[#0057B8] font-medium underline">
-                  {t('faceEnroll.privacy')}
-                </Link>
-              </div>
-            )}
-
-            {/* Camera view */}
-            <div className="relative aspect-square bg-[#213145] rounded-2xl overflow-hidden">
-              <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
+            {/* Like a mirror, so the arrow, the picture and the person's own left are the same side. */}
+            <div className={`relative mx-auto aspect-square w-full max-w-[min(28rem,50vh)] overflow-hidden rounded-lg bg-on-surface ${cameraOn ? '' : 'hidden'}`}>
+              {/* absolute: with a height in percent Chrome 88 leaves the lowest quarter of the square empty */}
+              <video ref={videoRef} autoPlay playsInline muted className="absolute inset-0 h-full w-full object-cover [transform:scaleX(-1)]" />
               <canvas ref={sampleCanvasRef} width="80" height="60" className="hidden" />
-
-              {!cameraOn ? (
-                <div className="absolute inset-0 flex flex-col items-center justify-center text-white gap-4">
-                  <Camera className="w-12 h-12 opacity-60" />
-                  <button
-                    onClick={startCamera}
-                    className="px-6 py-3 bg-[#006d36] text-white text-base font-semibold rounded-xl hover:bg-[#005229] transition-colors"
-                  >
-                    Start Camera
-                  </button>
-                </div>
-              ) : (
-                <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                  {/* Direction instruction */}
-                  <div className="absolute top-4 left-0 right-0 flex justify-center z-10">
-                    <div className="px-4 py-2 bg-black/70 rounded-xl">
-                      <p className="text-white text-2xl font-bold text-center">
-                        {poseStageIdx === 0 ? 'Look straight ahead' :
-                         poseStageIdx === 1 ? 'Turn slightly LEFT' :
-                                              'Turn slightly RIGHT'}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Oval guide — 2:3 portrait crop indicator */}
-                  <div
-                    className={`w-48 h-[288px] rounded-full border-4 transition-colors duration-300 ${
-                      countdown !== null
-                        ? 'border-green-400'
-                        : proximity === 'too_close'
-                        ? 'border-red-400'
-                        : proximity === 'too_far'
-                        ? 'border-orange-400'
-                        : proximity === 'good'
-                        ? 'border-green-400'
-                        : 'border-white/60'
-                    }`}
-                    style={{ boxShadow: '0 0 0 9999px rgba(0,0,0,0.4)' }}
-                  />
-
-                  {/* Countdown */}
-                  {countdown !== null && (
-                    <div className="absolute text-7xl font-bold text-white drop-shadow-xl">
-                      {countdown === 0 ? '📸' : countdown}
-                    </div>
-                  )}
-
-                  {/* Status bar */}
-                  <div className="absolute bottom-4 left-0 right-0 flex justify-center">
-                    <div className={`px-4 py-2 rounded-xl transition-colors ${
-                      countdown !== null
-                        ? 'bg-green-600/80'
-                        : proximity === 'too_close'
-                        ? 'bg-red-600/80'
-                        : proximity === 'too_far'
-                        ? 'bg-orange-500/80'
-                        : 'bg-black/60'
-                    }`}>
-                      <p className="text-white text-base font-medium text-center">
-                        {countdown !== null
-                          ? 'Hold still...'
-                          : proximity === 'too_close'
-                          ? '↔ Move back a little'
-                          : proximity === 'too_far'
-                          ? '→ Come closer to camera'
-                          : poseResult?.detected
-                            ? 'Face detected — turn to position'
-                            : 'Position your face in the oval'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Photo progress thumbnails */}
-            <div className="flex gap-3 justify-center">
-              {['Front', 'Left', 'Right'].map((label, i) => (
-                <div key={i} className="flex flex-col items-center gap-1">
-                  {capturedPhotos[i] ? (
-                    <img
-                      src={capturedPhotos[i]}
-                      alt={label}
-                      className="w-16 h-16 rounded-lg object-cover border-2 border-[#006d36]"
-                    />
-                  ) : (
-                    <div className={`w-16 h-16 rounded-lg border-2 border-dashed flex items-center justify-center ${
-                      poseStageIdx === i && cameraOn ? 'border-[#006d36] bg-green-50' : 'border-gray-300 bg-gray-100'
-                    }`}>
-                      <Camera className="w-5 h-5 text-gray-300" />
-                    </div>
-                  )}
-                  <span className="text-sm text-gray-500">{label}</span>
-                </div>
-              ))}
-            </div>
-
-            {/* Skip option for face enrollment */}
-            <button
-              type="button"
-              onClick={() => {
-                setStorage('onboarding_face_done', '1');
-                stopCamera();
-                setStep(2);
-              }}
-              className="w-full py-3 bg-gray-100 text-gray-600 rounded-xl font-medium hover:bg-gray-200 transition-colors"
-            >
-              Skip for now
-            </button>
-
-            {enrolling && (
-              <div className="flex items-center justify-center gap-2 py-2">
-                <Loader2 className="w-5 h-5 animate-spin text-[#006d36]" />
-                <span className="text-base text-gray-600">Enrolling face...</span>
-              </div>
-            )}
-
-            {faceError && (
-              <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700">
-                {faceError}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* ── Step 2: Family Contact ── */}
-        {step === 2 && (
-          <div className="space-y-4">
-            <h2 className="text-lg font-semibold text-[#0b1c30]">Step 2: Link Your LINE</h2>
-            <p className="text-sm text-[#3d4a3e]">Sync your own LINE to receive medication reminders.</p>
-
-            {verificationCode ? (
-              <div className="bg-[#f8f9ff] rounded-xl p-6 text-center space-y-4">
-                <p className="text-base font-medium text-[#3d4a3e]">
-                  1. Scan this QR code with your LINE to add the bot:
-                </p>
-                <img
-                  src={LINE_BOT_QR}
-                  alt="LINE Bot QR Code"
-                  className="w-44 h-44 mx-auto rounded-xl border border-[#dce9ff] shadow-sm"
-                />
-                <p className="text-base font-medium text-[#3d4a3e]">
-                  2. Then send this code to the bot:
-                </p>
-                <div className="bg-white border-2 border-[#006d36] rounded-2xl p-4">
-                  <p className="text-4xl font-bold text-[#006d36] tracking-[0.3em]">{verificationCode}</p>
-                </div>
-                <p className="text-sm text-[#6d7b6d]">
-                  Once you send this code, your LINE will be linked automatically.
-                </p>
-                <button
-                  onClick={() => setStep(3)}
-                  className="w-full py-4 bg-[#006d36] text-white text-base font-semibold rounded-xl hover:bg-[#005229] transition-colors flex items-center justify-center gap-2"
-                >
-                  Continue <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            ) : hasContacts ? (
-              <div className="bg-green-50 border border-green-200 rounded-xl p-6 text-center space-y-4">
-                <p className="text-sm font-medium text-green-800">Family contact already linked</p>
-                <button
-                  onClick={() => setStep(3)}
-                  className="w-full py-3 bg-[#006d36] text-white rounded-xl font-medium hover:bg-[#005227] transition-colors flex items-center justify-center gap-2"
-                >
-                  Next <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            ) : (
-              <>
-                <input
-                  type="text"
-                  value={familyName}
-                  onChange={(e) => setFamilyName(e.target.value)}
-                  placeholder="Your name"
-                  className="w-full px-4 py-3 border border-[#bccabb] rounded-xl focus:ring-2 focus:ring-[#006d36] outline-none"
-                />
-                <button
-                  onClick={handleFamily}
-                  disabled={!familyName || loading}
-                  className="w-full py-3 bg-[#006d36] text-white rounded-xl font-medium hover:bg-[#005227] transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-                >
-                  {loading ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Generate Code'}
-                </button>
-
-                {familyError && (
-                  <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-600">
-                    {familyError}
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                {/* Oval guide — 2:3 portrait crop indicator: a whole line once the face is at the right distance */}
+                <div className={`aspect-[2/3] h-[82%] rounded-full border-4 transition-colors duration-300 ${
+                  countdown !== null || proximity === 'good' ? 'border-on-primary-container'
+                    : proximity ? 'border-dashed border-secondary-container' : 'border-dashed border-on-primary/80'}`}
+                  style={{ boxShadow: '0 0 0 9999px rgba(0,0,0,0.4)' }} />
+                {countdown !== null && (
+                  <div className="absolute font-display text-[6rem] font-bold leading-none text-on-primary drop-shadow-xl">
+                    {countdown === 0 ? <Icon name="photo_camera" /> : countdown}
                   </div>
                 )}
+              </div>
+            </div>
 
-                {/* Skip option */}
-                <button
-                  onClick={() => { setStorage('onboarding_family_done', '1'); setStorage('onboarding_complete', '1'); setStep(3); }}
-                  className="w-full py-3 bg-gray-100 text-gray-600 rounded-xl font-medium hover:bg-gray-200 transition-colors"
-                >
-                  Skip for now
-                </button>
-              </>
+            {cameraOn && !enrolling && !faceError && (
+              <p aria-live="polite" className={`flex min-h-[72px] items-center justify-center rounded-md px-gutter-md py-gutter-sm text-center font-title text-title-lg ${
+                countdown !== null ? 'bg-primary text-on-primary' : 'bg-secondary-container text-on-secondary-container'}`}>
+                {t(`setup.${hint}`)}
+              </p>
+            )}
+            {enrolling && (
+              <p role="status" className="flex min-h-[72px] items-center justify-center gap-gutter-sm font-title text-title-lg text-on-surface">
+                <Icon name="progress_activity" className="animate-spin text-headline-md text-primary" />{t('setup.saving')}
+              </p>
             )}
           </div>
-        )}
 
-        {/* ── Step 3: Done ── */}
-        {step === 3 && (
-          <div className="text-center space-y-4 py-8">
-            <div className="w-16 h-16 bg-green-100 rounded-full flex items-center justify-center mx-auto">
-              <CheckCircle2 className="w-8 h-8 text-green-600" />
-            </div>
-            <h2 className="text-xl font-bold text-[#0b1c30]">Setup Complete!</h2>
-            <p className="text-[#3d4a3e]">You're ready to start tracking your medications.</p>
-            <button
-              onClick={() => { window.location.href = '/dashboard'; }}
-              className="w-full py-3 bg-[#006d36] text-white rounded-xl font-medium hover:bg-[#005227] transition-colors"
-            >
-              Go to Dashboard
-            </button>
+          <ul className="grid grid-cols-3 gap-gutter-sm">
+            {STAGE_ORDER.map((name, i) => (
+              <PhotoSlot key={name} photo={capturedPhotos[i]} next={poseStageIdx === i}>{t(`register.${name}`)}</PhotoSlot>
+            ))}
+          </ul>
+
+          <div className="flex flex-col gap-gutter-sm sm:flex-row">
+            {!cameraOn && <Button look={faceTaken ? 'outlined' : 'filled'} icon="photo_camera" onClick={startCamera} className="sm:flex-1">{t('setup.startCamera')}</Button>}
+            <Button onClick={() => void skipFace()} className={cameraOn ? 'w-full' : ''}>{t(faceOnly ? 'faceEnroll.notNow' : 'setup.skip')}</Button>
           </div>
-        )}
-      </main>
+        </Card>
+      )}
+
+      {step === 2 && (
+        <Card soft raised className="mx-auto w-full max-w-2xl">
+          <div className="flex flex-col gap-gutter-xs">
+            <h2 className={HEADING}>{t('setup.lineTitle')}</h2>
+            <p className={LINE}>{t('setup.lineIntro')}</p>
+          </div>
+
+          {verificationCode ? (
+            <>
+              <Panel white>
+                <p className="font-title text-title-md text-on-surface">{t('setup.lineScan')}</p>
+                <img src={LINE_BOT_QR} alt={t('setup.lineQr')} className="mx-auto h-auto w-56 max-w-full rounded-lg" />
+              </Panel>
+              <Panel white>
+                <p className="font-title text-title-md text-on-surface">{t('setup.lineSend')}</p>
+                <p className="py-gutter-sm text-center font-display text-[min(2rem,11vw)] font-bold leading-tight tracking-[0.2em] tabular-nums text-primary">{verificationCode}</p>
+                <p className="font-body text-body-md text-on-surface-variant">{t('setup.lineAuto')}</p>
+              </Panel>
+              <Button look="filled" onClick={() => setStep(3)}>{t('register.next')}</Button>
+            </>
+          ) : hasContacts ? (
+            <>
+              <Notice icon="check_circle" tone="fine" title={t('setup.lineLinked')} />
+              <Button look="filled" onClick={() => setStep(3)}>{t('register.next')}</Button>
+            </>
+          ) : (
+            <>
+              <TextField label={t('setup.yourName')} value={familyName} onChange={(e) => setFamilyName(e.target.value)} error={familyError} />
+              <div className="flex flex-col gap-gutter-sm sm:flex-row">
+                <Button look="filled" onClick={handleFamily} disabled={!familyName} busy={loading} className="sm:flex-1">{t('setup.getCode')}</Button>
+                <Button onClick={() => { setStorage('onboarding_family_done', '1'); setStorage('onboarding_complete', '1'); setStep(3); }}>
+                  {t('setup.skip')}
+                </Button>
+              </div>
+            </>
+          )}
+        </Card>
+      )}
+
+      {step === 3 && <Finished title={t('setup.doneTitle')} body={t('setup.doneBody')} />}
+      {confirmWindow}
     </div>
   );
 }

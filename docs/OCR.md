@@ -185,9 +185,42 @@ the top level never carries it).
 
 ## The Scan page
 
-- One card per medicine, each with a tick box "Add this medicine". Every field the medication API stores can be
+**Three steps, one thing at a time (19 Dec 2026).** Only the layout changed: the rules (`scan.ts`), the payloads and the
+order of the calls are the ones described below. `pages/Scan.tsx` keeps the state and the calls; the parts are in
+`components/scan/`.
+
+1. **The photo** (`PhotoStep`): the camera, or a picture already taken (`lib/picture.ts` makes it the same kind of JPEG).
+   After a failed reading the page offers first what helps: a new photo when the photo was the problem, else another
+   reading of the same one.
+2. **Check** (`MedicineCheck`): one medicine per screen. What was not read, or only assumed (one tablet when no amount
+   was printed, a course counted from today when no date was read), is marked "Not read" and asked as one question at a
+   time (`MedicineQuestion`); the owner of which question comes next is `lib/scan-questions.ts`. An answer is about one
+   medicine only, "the bag does not say" and "it starts today" included. **Every value on the page comes from the body its
+   post sends** (`scan-cards.sentBody`), so what the patient confirms is what is stored; the words read from the photo
+   stand only in their own box ("Read from the photo", `printedText`). The strength always has a line of its own, also when
+   the name seems to hold it. Dose times made from a count alone (一天3次) say that they
+   are a suggestion (`timesSuggested`). A new medicine without a dose time is asked about until it has one or the patient
+   answers "only when needed" (`when-taken.lacksTime`, the rule of the Medications form too): nothing else saves a
+   medicine nobody is reminded of. Then the patient compares with the bag: "Yes, add
+   it", "No, change it" (pick the wrong line; the fields are in `MedicineFields`) or "Do not add". The tick of
+   the rules below is this answer: a new medicine starts ticked by the rules, but nothing is saved before every ticked
+   medicine was looked at, and a medicine that was edited, or that the list turned into something else, has to be looked
+   at again. A medicine that cannot be ticked says why and has no "add" button. The answer buttons wait half a second
+   after each change of screen (`hooks/useSettled.ts`), so a double tap never answers for the next medicine.
+3. **Save** (`SaveStep`): each medicine in one line with what will happen to it ("Will be added", "Will be renewed",
+   "Can be renewed: you decide", "Not added", "Cannot be added: ..."), the one save button, and afterwards what happens
+   next. Reminders are promised only for medicines with dose times (`hasDoseTimes`). A line opens its medicine again.
+   "Card" below means a medicine in step 2 and its line in step 3.
+
+The phone's back button goes one step back inside the page (the medicine before, then step 1, where "Go on checking" leads
+to the kept answers) and leaves it only from step 1: each step forward has an entry in the browser's history (`Step` in
+`Scan.tsx`).
+
+- Every field the medication API stores can be
   edited: name, strength, dose form, amount on hand, amount per dose, times a day (which sets the usual times),
-  "only when needed", the six time and meal boxes, other times, days and the last day.
+  "only when needed", the four parts of the day with their clock times, before or after meals (one choice, with "not
+  written, or not sure"), other times, days and the last day. The words and the clock times are the Medications page's
+  (`lib/when-words.ts`, `lib/when-taken.ts`); a time is changed there ("Change time").
 - **Last day** (saved as `use_before`, which ends the generated reminders): the dispensing date (else the visit
   date, else today) plus the days, minus one; without days, a printed use-before date. The card's
   `prescription_meta` keeps `course_end` (when the date is the course's end, not the printed use-before) and
@@ -213,21 +246,24 @@ the top level never carries it).
   `POST /api/medications/{id}/renew`), or a renewal to check first. How each is decided:
   `docs/workflows/line-medicine-photo.md`, first section. The check before saving also catches a save whose
   answer was lost but which the server stored.
-- "Add N medicines" saves each ticked new card through `POST /api/medications` and each ticked renewal card through
+- "Save N medicines" saves each ticked new card through `POST /api/medications` and each ticked renewal card through
   `POST /api/medications/{id}/renew`, one after the other. Each card sends a token of its own with its post
   (`prescription_meta.scan_token`, since 30 Nov): random for a camera scan's card, and for a line of a LINE list
   the list's id and a fingerprint of the line as read (with `#2`, `#3`, ... for a second or third line of the list
   read the same), the same each time the list is opened. A card that fails says so in the page's language (sign in again,
   accept the terms, or "could not be saved"); the server's text goes to the browser console only. A new card stays
-  ticked; pressing the button again saves only what is not saved yet. A renewal card whose answer is not OK is
+  ticked; pressing the button again saves only what is not saved yet. A renewal card that is refused is
   unticked instead (since 29 Nov), so it is never posted again by itself; one refused as the same bag says so and
   counts as settled, not failed. After the saves, and before the next save, the page reads the list again: a card
-  whose token is now on its own medicine was stored after all and is shown as saved, as it was sent (with a note
-  when the patient changed it after that post). Only when that list cannot be read does a
-  renewal with no answer say that its outcome is unknown and ask the patient to check the pills before ticking
-  again. A renewal ticked again sends the same token, which the server refuses as the same bag when the first post
-  was stored (`app/routers/api_medications.py:656-660`); a second camera scan of an undated bag gives new tokens,
-  and then only both dispensing dates let the server refuse it (`:652-655`).
+  whose token is now on its own medicine was stored after all and is shown as saved.
+- **No answer** (since 20 Dec): each card also sends a `request_id` of its own, the same at every retry, and the server
+  adds the thing once for each id (`app/services/save_once.py`, table `saved_request`). A card without an answer within
+  10 seconds, or with a 5xx, may be stored: it says so, keeps its tick, cannot be changed, and the next press sends the
+  same request again (`src/lib/unanswered.ts`). It is remembered while the page is loaded: the same line of a LINE list,
+  or the same medicine in the same strength on another photo, comes back as it was sent. "Stop waiting and fill it in
+  again" reads the list first; a medicine that is not in it can be changed, and unchanged values still go with the same
+  id. A bag that was stored and is photographed again without a dispensing date gives a new token and id, and then only
+  both dispensing dates let the server refuse it (`renew_medication`).
 - All labels are in English and 繁體中文 (`scan.*` in `frontend_source/src/i18n.ts`); the logic is in
   `frontend_source/src/lib/scan.ts`.
 - The old Jinja page `/ocr` still shows and saves only the first medicine (it now says how many more the paper
