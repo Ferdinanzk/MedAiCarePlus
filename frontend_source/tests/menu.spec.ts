@@ -59,6 +59,8 @@ test('on a phone every page has the five tabs, and the fifth opens all nine page
   }
   await page.goto('/history');
   await bar(page).getByRole('button', { name: '選單' }).click();
+  const box = (await sheet(page).boundingBox())!, height = page.viewportSize()!.height;
+  expect(Math.abs(box.y + box.height - height), 'on a phone it comes from the bottom edge').toBeLessThanOrEqual(1);
   for (const name of PAGES) {
     const row = sheet(page).getByRole('link', { name, exact: true });
     expect((await row.boundingBox())!.height, name).toBeGreaterThanOrEqual(56);
@@ -364,6 +366,13 @@ test('on Kebbi\'s screen the sheet shows every page and the way out at once, the
   await expect(page.getByRole('main').getByRole('button', { name: '登出' })).toHaveCount(1);
   await bar(page).getByRole('button', { name: '選單' }).click();
   await expect(sheet(page).getByRole('link')).toHaveText(PAGES);
+  // A window in the middle, whole, with room around it: a sheet from the bottom edge stopped half-way up and looked cut
+  // off on Kebbi (the user, 21 Dec 2026)
+  const box = (await sheet(page).boundingBox())!;
+  expect(box.y, 'room above').toBeGreaterThanOrEqual(8);
+  expect(KEBBI.height - (box.y + box.height), 'room below').toBeGreaterThanOrEqual(8);
+  expect(Math.abs(box.y + box.height / 2 - KEBBI.height / 2), 'in the middle').toBeLessThanOrEqual(2);
+  expect(Math.abs(box.x + box.width / 2 - KEBBI.width / 2), 'in the middle').toBeLessThanOrEqual(2);
   for (const row of [...await sheet(page).getByRole('link').all(), sheet(page).getByRole('button', { name: '登出' })]) {
     await expect(row).toBeInViewport({ ratio: 1 });
     expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(56);

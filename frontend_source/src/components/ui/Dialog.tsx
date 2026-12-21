@@ -142,7 +142,10 @@ export function Sheet({ title, onClose, children }: {
 }) {
   const id = useId();
   return (
-    <Window id={id} light back place="items-end pt-page-margin" onClose={onClose} className="safe-area-bottom max-w-xl overflow-hidden rounded-t-xl">
+    // From a phone's bottom edge; on a tablet or Kebbi's wide, low screen a window in the middle: a sheet that stops
+    // half-way up looks cut off there
+    <Window id={id} light back place="items-end pt-page-margin lg:items-center lg:p-page-margin" onClose={onClose}
+      className="safe-area-bottom max-w-xl overflow-hidden rounded-t-xl lg:rounded-xl">
       {(close) => (
         <>
           <Head id={id} title={title} onClose={() => close()} />

@@ -273,10 +273,15 @@ export default function Scan() {
   const rewind = () => {
     if (stepRef.current && openRef.current) navigate(-stepRef.current.depth);
   };
-  // An entry of an earlier paper (or of this page before it was loaded again) has nothing to show.
-  useEffect(() => {
+  // An entry of an earlier paper (or of this page before it was loaded again) has nothing to show: the page goes back to
+  // step 1's own entry, and shows nothing until it is there. Step 1 shown on the old entry invited a back press meanwhile,
+  // which the browser added to this way back: one step too far, out of the app.
+  const leftOver = (() => {
     const step = stepOf(location.state);
-    if (navigationType === 'POP' && step && (!parsed || step.paper !== paper)) navigate(-step.depth);
+    return navigationType === 'POP' && step !== undefined && (!parsed || step.paper !== paper) ? step : undefined;
+  })();
+  useEffect(() => {
+    if (leftOver) navigate(-leftOver.depth);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.key]);
 
@@ -878,6 +883,8 @@ export default function Scan() {
       {t('scan.title')}
     </PageTitle>
   );
+
+  if (leftOver) return <Loading />;
 
   if (step === 'photo') {
     // On Kebbi's low screen the picture and its buttons stand beside each other

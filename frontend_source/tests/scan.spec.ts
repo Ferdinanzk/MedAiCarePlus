@@ -618,6 +618,20 @@ test('back to a paper that is no longer open shows step 1, never an empty step: 
   await expect(page).toHaveURL(/\/medications$/);
 });
 
+test('on the screen with the rail too, a reload on a checking step and one back leave the page, never more', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 540 });
+  await seedSession(page);
+  await mockApi(page, receiptScan(isoDaysAgo(0)));
+  await page.goto('/medications');
+  await scanPaper(page);
+  await checkAll(page, { until: 1 });
+  await page.reload();
+  await expect(page.getByRole('button', { name: '打開相機' })).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/medications$/);
+  await expect(page.getByRole('heading', { level: 1, name: '我的藥物' })).toBeVisible();
+});
+
 test('the menu over a paper that is being checked: back only closes it, its own page changes nothing, another page leaves as before', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await seedSession(page);
